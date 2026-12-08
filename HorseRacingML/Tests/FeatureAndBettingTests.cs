@@ -25,6 +25,69 @@ namespace HorseRacingML.Tests
             Assert.Equal(expected, FeatureText.NormalizeSurface(input));
         }
 
+        [Theory]
+        [InlineData("Good)", "good")]
+        [InlineData("Soft) ", "soft")]
+        [InlineData("Good to Firm)", "good to firm")]
+        [InlineData("Good - Firm", "good to firm")]
+        [InlineData("Yielding - Soft", "yielding to soft")]
+        [InlineData("Standard / Slow", "standard / slow")]
+        [InlineData("good race 2. 1340 1440 0840", "unknown")]
+        public void GoingValuesAreCanonicalised(string input, string expected)
+        {
+            Assert.Equal(expected, FeatureText.NormalizeGoing(input));
+        }
+
+        [Theory]
+        [InlineData("4yo", "4yo")]
+        [InlineData("4YO only", "4yo")]
+        [InlineData("4yo+", "4yo+")]
+        [InlineData("4YO plus", "4yo+")]
+        [InlineData("4-6yo", "4yo-6yo")]
+        [InlineData("4YO to 6YO", "4yo-6yo")]
+        [InlineData("10YO plus", "10yo+")]
+        [InlineData("", "unknown")]
+        public void AgeRestrictionsPreserveOnlyVersusOpen(string input, string expected)
+        {
+            Assert.Equal(expected, FeatureText.NormalizeAgeRestriction(input));
+        }
+
+        [Fact]
+        public void HeadgearComponentsAreCanonicalised()
+        {
+            Assert.Equal(
+                "blinkers, tongue strap",
+                FeatureText.NormalizeHeadgear("Tongue Strap, Blinkers"));
+            Assert.Equal("unknown", FeatureText.NormalizeHeadgear(""));
+        }
+
+        [Theory]
+        [InlineData("", "Betting Ladies Handicap Chase", "Turf", "chase")]
+        [InlineData("", "Maiden Hurdle", "Turf", "hurdle")]
+        [InlineData("", "Bumper", "Turf", "nh flat")]
+        [InlineData("", "Class 4 Handicap", "All Weather", "flat")]
+        [InlineData("Flat", "Class 4 Handicap", "Turf", "flat")]
+        [InlineData("", "Unlabelled race", "", "unknown")]
+        public void RaceTypesAreDerived(
+            string stored,
+            string title,
+            string surface,
+            string expected)
+        {
+            Assert.Equal(expected, FeatureText.DeriveRaceType(stored, title, surface));
+        }
+
+        [Theory]
+        [InlineData("Class 3 Handicap", 3)]
+        [InlineData("Cl. 5", 5)]
+        [InlineData("Grade 1", null)]
+        [InlineData("Class 9", null)]
+        [InlineData("", null)]
+        public void RaceClassIsParsedFromTitles(string title, int? expected)
+        {
+            Assert.Equal(expected, (int?)FeatureText.TryParseRaceClass(title));
+        }
+
         [Fact]
         public void HorseNamesIgnoreBracketedSuffixes()
         {
@@ -87,6 +150,8 @@ namespace HorseRacingML.Tests
         [InlineData("GoingWeatherDelta")]
         [InlineData("TrainerWinRate")]
         [InlineData("AgeRelative")]
+        [InlineData("BeatenLengthsAvgLast5")]
+        [InlineData("BeatenLengthsHasHistory")]
         public void LiveAvailableFeaturesAreKept(string key)
         {
             Assert.True(HyperparameterTrainer.IsLiveAvailableFeature(key));
@@ -103,6 +168,10 @@ namespace HorseRacingML.Tests
                 FeatureBlocks.Pace | FeatureBlocks.FormContext,
                 FeatureBlockNames.Parse("pace,form"));
             Assert.Equal(FeatureBlocks.None, FeatureBlockNames.Parse("none"));
+            Assert.True(FeatureBlockNames.Parse("beaten").HasFlag(FeatureBlocks.BeatenLengths));
+            Assert.Equal(
+                "BeatenLengths",
+                FeatureBlockNames.Format(FeatureBlocks.BeatenLengths));
 
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("TrainerWinRate", FeatureBlocks.Pace));
             Assert.True(HyperparameterTrainer.IsFeatureEnabled("TrainerWinRate", FeatureBlocks.TrainerForm));
@@ -118,7 +187,17 @@ namespace HorseRacingML.Tests
             Assert.True(HyperparameterTrainer.IsFeatureEnabled("RaceContextMeetingDay", FeatureBlocks.RaceContext));
 
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("MarketMoveRangeLog", FeatureBlocks.Pace));
-            Assert.True(HyperparameterTrainer.IsFeatureEnabled("MarketMoveRangeLog", FeatureBlocks.MarketMovement));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled("MarketMoveRangeLog", FeatureBlocks.MarketMovement));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("MarketMoveOpeningMissing", FeatureBlocks.MarketMovement));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled("MedicationFlag", FeatureBlocks.PriceData));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled("MarketProbGapToLeader", FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("SaddleclothRelative", FeatureBlocks.PriceData));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("SaddleclothDiffFromMean", FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("HasJockey", FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("WeightMissing", FeatureBlocks.PriceData));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("AvgSpeedLast5", FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("SpeedStdDev", FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("FieldMeanAvgSpeedLast5", FeatureBlocks.Pace));
 
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("OfficialRating", FeatureBlocks.Pace));
             Assert.True(HyperparameterTrainer.IsFeatureEnabled("OfficialRating", FeatureBlocks.PriceData));
@@ -133,8 +212,16 @@ namespace HorseRacingML.Tests
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("TrackGeometryStraight", FeatureBlocks.Pace));
             Assert.True(HyperparameterTrainer.IsFeatureEnabled("TrackGeometryStraight", FeatureBlocks.TrackGeometry));
 
-            Assert.False(HyperparameterTrainer.IsFeatureEnabled("DeepFormH2HStarts", FeatureBlocks.Pace));
-            Assert.True(HyperparameterTrainer.IsFeatureEnabled("DeepFormH2HStarts", FeatureBlocks.DeepForm));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled("DeepFormH2HWins", FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("DeepFormH2HWins", FeatureBlocks.DeepForm));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled("DeepFormPeakSpeedRatio", FeatureBlocks.DeepForm));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled("DeepFormLastRunSpeedRatio", FeatureBlocks.DeepForm));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled("DeepFormH2HStarts", FeatureBlocks.DeepForm));
+            Assert.False(HyperparameterTrainer.IsFeatureInBlock("DeepFormH2HStarts", FeatureBlocks.DeepForm));
+            Assert.Equal(5, FeatureBlockCatalog.DeepForm.Length);
+
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled("BeatenLengthsAvgLast5", FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("BeatenLengthsAvgLast5", FeatureBlocks.BeatenLengths));
 
             // LastTrainer* was already in the pre-block schema and must stay
             // there when only Pace is selected.
@@ -186,6 +273,7 @@ namespace HorseRacingML.Tests
             Assert.Equal(0.5f, Convert.ToSingle(winner["Last1NormPos"]), 3);
             Assert.Equal(0f, Convert.ToSingle(winner["DistanceBeatenLengths"]), 3);
             Assert.False(Convert.ToBoolean(winner["DistanceBeatenKnown"]));
+            Assert.False(Convert.ToBoolean(winner["BeatenLengthsHasHistory"]));
 
             var loser = raceOne[1];
             Assert.Equal(2f, Convert.ToSingle(loser["DistanceBeatenLengths"]), 3);
@@ -204,6 +292,29 @@ namespace HorseRacingML.Tests
             Assert.True(Convert.ToBoolean(horseOne["HasLastWin"]));
             Assert.Equal(1f, Convert.ToSingle(horseOne["Last1NormPos"]), 3);
             Assert.Equal(1f, Convert.ToSingle(horseOne["DaysSinceLastRace"]), 3);
+            Assert.True(Convert.ToBoolean(horseOne["BeatenLengthsHasHistory"]));
+            Assert.Equal(1, Convert.ToInt32(horseOne["BeatenLengthsStarts"]));
+            Assert.Equal(0f, Convert.ToSingle(horseOne["BeatenLengthsLast"]), 3);
+            Assert.False(Convert.ToBoolean(raceTwo[1]["BeatenLengthsHasHistory"]));
+
+            var raceThree = new List<Dictionary<string, object?>>
+            {
+                CreateRunner(raceId: 3, horseId: 1, finishPos: 1, beatenText: null, day: 3),
+                CreateRunner(raceId: 3, horseId: 3, finishPos: 2, beatenText: "4", day: 3)
+            };
+
+            processRace.Invoke(state, new object?[] { raceThree, true, true });
+
+            // Horse 3 was beaten 1 length at its previous run. Its own 4-length
+            // defeat in race three must not be visible until the next race.
+            var horseThree = raceThree[1];
+            Assert.True(Convert.ToBoolean(horseThree["BeatenLengthsHasHistory"]));
+            Assert.Equal(1, Convert.ToInt32(horseThree["BeatenLengthsStarts"]));
+            Assert.Equal(1f, Convert.ToSingle(horseThree["BeatenLengthsLast"]), 3);
+            Assert.Equal(1f, Convert.ToSingle(horseThree["BeatenLengthsAvgLast5"]), 3);
+            Assert.Equal(1f, Convert.ToSingle(horseThree["BeatenLengthsBestLast5"]), 3);
+            Assert.Equal(1f, Convert.ToSingle(horseThree["BeatenLengthsWorstLast5"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(horseThree["BeatenLengthsTrendLast5"]), 3);
         }
 
         [Fact]

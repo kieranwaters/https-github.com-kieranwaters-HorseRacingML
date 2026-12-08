@@ -34,6 +34,12 @@ namespace HorseRacingML.Models
         public int? WinningTimeMs { get; set; }
         public string? WinningTimeText { get; set; }
         public decimal? Purse { get; set; }
+
+        /// <summary>
+        /// Winner's share of the prize fund. Racing TV racecards expose this
+        /// figure but not the total prize money stored in <see cref="Purse"/>.
+        /// </summary>
+        public decimal? FirstPrize { get; set; }
         public string? Source { get; set; }
         public string? SourceRaceId { get; set; }
         public string? BetfairMarketId { get; set; }
@@ -98,10 +104,7 @@ namespace HorseRacingML.Models
         public decimal? MarketAnchorPrice { get; set; }
         /// <summary>UTC timestamp of <see cref="MarketAnchorPrice"/>.</summary>
         public DateTime? MarketAnchorCapturedUtc { get; set; }
-        public decimal? BetfairTradedVolume { get; set; }
         public decimal? BetfairProjectedSP { get; set; }
-        public decimal? BetfairAvailableToBack { get; set; }
-        public decimal? BetfairAvailableToLay { get; set; }
         public string? Comment { get; set; }
         public string? Going { get; set; }
         public string? Surface { get; set; }

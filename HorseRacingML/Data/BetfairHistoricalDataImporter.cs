@@ -202,6 +202,7 @@ namespace HorseRacingML.Data
             bool dryRun,
             ImportSummaryBuilder summary)
         {
+            var pending = new List<BetfairMarketUpdate>();
             TarEntry? entry;
             while ((entry = reader.GetNextEntry()) is not null)
             {
@@ -213,29 +214,41 @@ namespace HorseRacingML.Data
 
                 var entryName = entry.Name ?? "entry";
                 var sourceName = $"{fileName}:{entryName}";
-                if (entryName.EndsWith(".bz2", StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    // TarReader owns the entry stream; do not close it while
-                    // moving to the next entry.
-                    using var bzip = new BZip2InputStream(entry.DataStream)
+                    if (entryName.EndsWith(".bz2", StringComparison.OrdinalIgnoreCase))
                     {
-                        IsStreamOwner = false
-                    };
-                    ImportStream(bzip, sourceName, dryRun, summary);
+                        // TarReader owns the entry stream; do not close it while
+                        // moving to the next entry.
+                        using var bzip = new BZip2InputStream(entry.DataStream)
+                        {
+                            IsStreamOwner = false
+                        };
+                        ImportStream(bzip, sourceName, dryRun, summary, pending);
+                    }
+                    else if (entryName.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
+                    {
+                        using var gzip = new GZipStream(
+                            entry.DataStream,
+                            CompressionMode.Decompress,
+                            leaveOpen: true);
+                        ImportStream(gzip, sourceName, dryRun, summary, pending);
+                    }
+                    else
+                    {
+                        ImportStream(entry.DataStream, sourceName, dryRun, summary, pending);
+                    }
                 }
-                else if (entryName.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
+                catch (Exception ex)
                 {
-                    using var gzip = new GZipStream(
-                        entry.DataStream,
-                        CompressionMode.Decompress,
-                        leaveOpen: true);
-                    ImportStream(gzip, sourceName, dryRun, summary);
-                }
-                else
-                {
-                    ImportStream(entry.DataStream, sourceName, dryRun, summary);
+                    // One malformed market file must not discard the other
+                    // ~30,000 markets in a monthly archive.
+                    Log($"[betfair] {sourceName} failed: {ex.Message}");
+                    summary.Failures++;
                 }
             }
+
+            FlushPending(pending, dryRun, summary);
         }
 
         /// <summary>
@@ -285,7 +298,8 @@ namespace HorseRacingML.Data
             Stream stream,
             string sourceName,
             bool dryRun,
-            ImportSummaryBuilder summary)
+            ImportSummaryBuilder summary,
+            List<BetfairMarketUpdate>? pending = null)
         {
             var parsed = ParseMarkets(stream, sourceName);
             summary.LinesRead += parsed.LinesRead;
@@ -310,9 +324,57 @@ namespace HorseRacingML.Data
                 batch.Add(update);
             }
 
-            if (!dryRun && batch.Count > 0)
+            if (dryRun || batch.Count == 0)
+            {
+                return;
+            }
+
+            if (pending is null)
             {
                 _repository.SaveBatch(batch);
+                return;
+            }
+
+            pending.AddRange(batch);
+            if (pending.Count >= 100)
+            {
+                FlushPending(pending, dryRun, summary);
+            }
+        }
+
+        private void FlushPending(
+            List<BetfairMarketUpdate> pending,
+            bool dryRun,
+            ImportSummaryBuilder summary)
+        {
+            if (dryRun || pending.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _repository.SaveBatch(pending);
+            }
+            catch (Exception ex)
+            {
+                Log($"[betfair] batch of {pending.Count} markets failed: {ex.Message}");
+                foreach (var market in pending)
+                {
+                    try
+                    {
+                        _repository.SaveBatch(new[] { market });
+                    }
+                    catch (Exception inner)
+                    {
+                        summary.Failures++;
+                        Log($"[betfair] market {market.MarketId} failed: {inner.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                pending.Clear();
             }
         }
 
@@ -359,9 +421,7 @@ namespace HorseRacingML.Data
                     PreOffHigh = runner.PreOffHigh,
                     PreOffLow = runner.PreOffLow,
                     TradedVolume = ResolveTradedVolume(runner),
-                    ProjectedSp = runner.ProjectedSp,
-                    AvailableToBack = ResolveAvailable(runner, isBack: true),
-                    AvailableToLay = ResolveAvailable(runner, isBack: false)
+                    ProjectedSp = runner.ProjectedSp
                 });
             }
 
@@ -544,69 +604,6 @@ namespace HorseRacingML.Data
             {
                 runner.ProjectedSp = projectedSp;
             }
-
-            if (change.TryGetProperty("batb", out var bestBack) &&
-                bestBack.ValueKind == JsonValueKind.Array)
-            {
-                ApplyBestAvailable(runner, bestBack, isBack: true);
-            }
-            if (change.TryGetProperty("batl", out var bestLay) &&
-                bestLay.ValueKind == JsonValueKind.Array)
-            {
-                ApplyBestAvailable(runner, bestLay, isBack: false);
-            }
-
-            if (change.TryGetProperty("atb", out var allBack) &&
-                allBack.ValueKind == JsonValueKind.Array)
-            {
-                ApplyLadder(runner.BackLadder, allBack);
-            }
-            if (change.TryGetProperty("atl", out var allLay) &&
-                allLay.ValueKind == JsonValueKind.Array)
-            {
-                ApplyLadder(runner.LayLadder, allLay);
-            }
-        }
-
-        private static void ApplyBestAvailable(
-            RunnerAccumulator runner,
-            JsonElement updates,
-            bool isBack)
-        {
-            foreach (var update in updates.EnumerateArray())
-            {
-                if (update.ValueKind != JsonValueKind.Array)
-                {
-                    continue;
-                }
-
-                var values = update.EnumerateArray().ToList();
-                if (values.Count < 3)
-                {
-                    continue;
-                }
-
-                var level = TryGetDecimal(values[0]);
-                if (!level.HasValue || level.Value != 0m)
-                {
-                    continue;
-                }
-
-                var volume = TryGetDecimal(values[2]);
-                if (!volume.HasValue)
-                {
-                    continue;
-                }
-
-                if (isBack)
-                {
-                    runner.AvailableToBack = volume.Value > 0m ? volume : null;
-                }
-                else
-                {
-                    runner.AvailableToLay = volume.Value > 0m ? volume : null;
-                }
-            }
         }
 
         private static void ApplyLadder(
@@ -659,20 +656,41 @@ namespace HorseRacingML.Data
                 return null;
             }
 
-            var local = ToLocalTime(market.MarketTimeUtc.Value, market.TimeZone);
+            var marketUtc = market.MarketTimeUtc.Value;
+            var local = ToLocalTime(marketUtc, market.TimeZone);
             var course = ResolveCourse(market.Venue);
             if (course is null)
             {
                 return null;
             }
 
-            if (!_raceCache.TryGetValue((course.CourseId, local.Date), out var races))
+            // Race.ScheduledOff is UTC for 2017+ but local wall-clock time for
+            // the older archive. Try both interpretations instead of applying
+            // the venue timezone unconditionally, which left every BST month
+            // unmatched.
+            var races = new List<BetfairRaceCandidate>();
+            foreach (var raceDate in new[] { local.Date, marketUtc.Date }.Distinct())
             {
-                races = _repository.GetRaces(course.CourseId, local.Date);
-                _raceCache[(course.CourseId, local.Date)] = races;
+                if (!_raceCache.TryGetValue((course.CourseId, raceDate), out var dayRaces))
+                {
+                    dayRaces = _repository.GetRaces(course.CourseId, raceDate);
+                    _raceCache[(course.CourseId, raceDate)] = dayRaces;
+                }
+                races.AddRange(dayRaces);
             }
 
-            var race = ResolveRace(races, local.TimeOfDay);
+            races = races
+                .GroupBy(race => race.RaceId)
+                .Select(group => group.First())
+                .ToList();
+
+            var preferredOffTime = marketUtc.Year >= 2017
+                ? marketUtc.TimeOfDay
+                : local.TimeOfDay;
+            var alternateOffTime = marketUtc.Year >= 2017
+                ? local.TimeOfDay
+                : marketUtc.TimeOfDay;
+            var race = ResolveRace(races, preferredOffTime, alternateOffTime);
             if (race is null)
             {
                 return null;
@@ -729,10 +747,7 @@ namespace HorseRacingML.Data
                     LastTradedPrice = runner.LastTradedPrice,
                     MarketAnchorPrice = runner.MarketAnchorPrice,
                     MarketAnchorCapturedUtc = runner.MarketAnchorCapturedUtc,
-                    TradedVolume = runner.TradedVolume,
-                    ProjectedSp = runner.ProjectedSp,
-                    AvailableToBack = runner.AvailableToBack,
-                    AvailableToLay = runner.AvailableToLay
+                    ProjectedSp = runner.ProjectedSp
                 });
             }
 
@@ -811,33 +826,6 @@ namespace HorseRacingML.Data
             return runner.TradedDeltaTotal > 0m ? runner.TradedDeltaTotal : null;
         }
 
-        private static decimal? ResolveAvailable(RunnerAccumulator runner, bool isBack)
-        {
-            if (isBack)
-            {
-                return runner.AvailableToBack ??
-                       BestLadderVolume(runner.BackLadder, preferHigherPrice: true);
-            }
-
-            return runner.AvailableToLay ??
-                   BestLadderVolume(runner.LayLadder, preferHigherPrice: false);
-        }
-
-        private static decimal? BestLadderVolume(
-            IReadOnlyDictionary<decimal, decimal> ladder,
-            bool preferHigherPrice)
-        {
-            if (ladder.Count == 0)
-            {
-                return null;
-            }
-
-            var best = preferHigherPrice
-                ? ladder.Keys.Max()
-                : ladder.Keys.Min();
-            return ladder.TryGetValue(best, out var volume) && volume > 0m ? volume : null;
-        }
-
         private BetfairCourseRow? ResolveCourse(string venue)
         {
             var normalized = NormalizeName(venue);
@@ -881,7 +869,8 @@ namespace HorseRacingML.Data
 
         private static BetfairRaceCandidate? ResolveRace(
             IReadOnlyList<BetfairRaceCandidate> races,
-            TimeSpan offTime)
+            TimeSpan preferredOffTime,
+            TimeSpan alternateOffTime)
         {
             if (races.Count == 0)
             {
@@ -889,20 +878,23 @@ namespace HorseRacingML.Data
             }
 
             const int toleranceMinutes = 20;
-            var best = races
-                .Where(race => race.ScheduledOff.HasValue)
-                .Select(race => new
-                {
-                    Race = race,
-                    Difference = Math.Abs((race.ScheduledOff!.Value - offTime).TotalMinutes)
-                })
-                .Where(candidate => candidate.Difference <= toleranceMinutes)
-                .OrderBy(candidate => candidate.Difference)
-                .FirstOrDefault();
-
-            if (best is not null)
+            foreach (var offTime in new[] { preferredOffTime, alternateOffTime })
             {
-                return best.Race;
+                var best = races
+                    .Where(race => race.ScheduledOff.HasValue)
+                    .Select(race => new
+                    {
+                        Race = race,
+                        Difference = Math.Abs((race.ScheduledOff!.Value - offTime).TotalMinutes)
+                    })
+                    .Where(candidate => candidate.Difference <= toleranceMinutes)
+                    .OrderBy(candidate => candidate.Difference)
+                    .FirstOrDefault();
+
+                if (best is not null)
+                {
+                    return best.Race;
+                }
             }
 
             return races.Count == 1 ? races[0] : null;
@@ -1147,13 +1139,9 @@ namespace HorseRacingML.Data
             public decimal? PreOffHigh { get; set; }
             public decimal? PreOffLow { get; set; }
             public decimal? ProjectedSp { get; set; }
-            public decimal? AvailableToBack { get; set; }
-            public decimal? AvailableToLay { get; set; }
             public bool SawTradedLadder { get; set; }
             public decimal TradedDeltaTotal { get; set; }
             public Dictionary<decimal, decimal> TradedLadder { get; } = new();
-            public Dictionary<decimal, decimal> BackLadder { get; } = new();
-            public Dictionary<decimal, decimal> LayLadder { get; } = new();
         }
 
         private sealed class ImportSummaryBuilder

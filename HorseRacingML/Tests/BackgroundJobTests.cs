@@ -50,6 +50,32 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void QueuePositionCountsTheRunningJobAndEarlierQueuedJobs()
+        {
+            var store = new BackgroundJobStore();
+
+            var running = store.TryCreate(BackgroundJobKind.TrainAI, "train");
+            Assert.NotNull(running);
+            store.MarkRunning(running!.Id);
+
+            var simulator = store.TryCreate(BackgroundJobKind.SimulatorPrepare, "simulator");
+            var scrape = store.TryCreate(BackgroundJobKind.ScrapeRaceResults, "scrape");
+            Assert.NotNull(simulator);
+            Assert.NotNull(scrape);
+
+            Assert.Same(running, store.GetRunningJob());
+            Assert.Equal(1, store.GetQueuePosition(simulator!.Id));
+            Assert.Equal(2, store.GetQueuePosition(scrape!.Id));
+            Assert.Equal(0, store.GetQueuePosition(running.Id));
+
+            store.MarkSucceeded(running.Id);
+            store.Release(running.Id);
+
+            Assert.Null(store.GetRunningJob());
+            Assert.Equal(1, store.GetQueuePosition(simulator.Id));
+        }
+
+        [Fact]
         public void QueueCarriesThePayloadAndOnlyAcceptsOneJobPerKind()
         {
             var store = new BackgroundJobStore();

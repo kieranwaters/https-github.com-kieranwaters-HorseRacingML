@@ -110,21 +110,15 @@ namespace HorseRacingML.Tests
             var (state, processRace) = CreateState(FeatureBlocks.Pace | FeatureBlocks.MarketLiquidity);
             var runners = CreateRace();
             runners[0]["BetfairTotalMatched"] = 10000m;
-            runners[0]["BetfairTradedVolume"] = 1000m;
             runners[0]["BetfairPreOffHigh"] = 5.0m;
             runners[0]["BetfairPreOffLow"] = 2.5m;
             runners[0]["BetfairProjectedSP"] = 3.0m;
-            runners[0]["BetfairAvailableToBack"] = 100m;
-            runners[0]["BetfairAvailableToLay"] = 50m;
 
             processRace.Invoke(state, new object?[] { runners, true, true });
 
             Assert.Equal(MathF.Log(10001f), Convert.ToSingle(runners[0]["BetfairMarketMatchedLog"]), 3);
-            Assert.Equal(MathF.Log(1001f), Convert.ToSingle(runners[0]["BetfairRunnerVolumeLog"]), 3);
-            Assert.Equal(0.1f, Convert.ToSingle(runners[0]["BetfairRunnerVolumeShare"]), 3);
             Assert.Equal(MathF.Log(2f), Convert.ToSingle(runners[0]["BetfairPreOffRangeLog"]), 3);
             Assert.Equal(MathF.Log(3f), Convert.ToSingle(runners[0]["BetfairProjectedSPLog"]), 3);
-            Assert.Equal(1f / 3f, Convert.ToSingle(runners[0]["BetfairBookPressure"]), 3);
             Assert.False(Convert.ToBoolean(runners[0]["BetfairLiquidityMissing"]));
             Assert.False(Convert.ToBoolean(runners[0]["BetfairExchangeRangeMissing"]));
             Assert.False(Convert.ToBoolean(runners[0]["BetfairProjectedSPMissing"]));

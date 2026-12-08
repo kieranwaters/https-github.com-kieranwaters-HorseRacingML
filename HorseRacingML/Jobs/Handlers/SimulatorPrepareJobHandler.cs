@@ -19,6 +19,7 @@ namespace HorseRacingML.Jobs
                 : (JsonSerializer.Deserialize<SimulatorRunRequest>(requestJson) ?? new SimulatorRunRequest());
 
             var service = context.Services.GetRequiredService<SimulatorSnapshotService>();
+            context.Report("Preparing simulator snapshot", 0);
             var (success, error, _) = await service.PrepareAndStoreAsync(
                 request,
                 context.Report,

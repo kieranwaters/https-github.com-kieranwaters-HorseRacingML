@@ -55,10 +55,6 @@ namespace HorseRacingML.Services
             decimal maxDailyStakePercent = Math.Clamp(filter.MaxDailyStakePercent, 0m, 100m) / 100m;
             decimal maxDailyLossPercent = Math.Clamp(filter.MaxDailyLossPercent, 0m, 100m) / 100m;
 
-            bool isBaselineStrategy =
-                filter.SelectionStrategy is SimulatorSelectionStrategy.MarketFavourite
-                    or SimulatorSelectionStrategy.ModelTopPick;
-
             var bets = new List<SimulatorBet>();
             var equity = new List<SimulatorEquityPoint>
             {
@@ -111,8 +107,7 @@ namespace HorseRacingML.Services
 
                     double rawMin = rows.Min(row => row.RawProbability);
                     double rawMax = rows.Max(row => row.RawProbability);
-                    if (!isBaselineStrategy &&
-                        rawMax - rawMin < (double)filter.MinProbabilitySpread)
+                    if (rawMax - rawMin < (double)filter.MinProbabilitySpread)
                     {
                         // Match the live normaliser: do not turn an
                         // uninformative near-uniform vector into bets.
@@ -139,31 +134,28 @@ namespace HorseRacingML.Services
                             continue;
                         }
 
-                        if (!isBaselineStrategy)
+                        if (candidate.Edge < (double)minEdge)
                         {
-                            if (candidate.Edge < (double)minEdge)
-                            {
-                                continue;
-                            }
+                            continue;
+                        }
 
-                            if (maxEdge.HasValue && candidate.Edge > (double)maxEdge.Value)
-                            {
-                                continue;
-                            }
+                        if (maxEdge.HasValue && candidate.Edge > (double)maxEdge.Value)
+                        {
+                            continue;
+                        }
 
-                            if ((decimal)candidate.Probability < minAiProbability ||
-                                (maxAiProbability.HasValue &&
-                                 (decimal)candidate.Probability > maxAiProbability.Value))
-                            {
-                                continue;
-                            }
+                        if ((decimal)candidate.Probability < minAiProbability ||
+                            (maxAiProbability.HasValue &&
+                             (decimal)candidate.Probability > maxAiProbability.Value))
+                        {
+                            continue;
+                        }
 
-                            if (candidate.DecimalOdds < filter.MinOdds ||
-                                (filter.MaxOdds.HasValue &&
-                                 candidate.DecimalOdds > filter.MaxOdds.Value))
-                            {
-                                continue;
-                            }
+                        if (candidate.DecimalOdds < filter.MinOdds ||
+                            (filter.MaxOdds.HasValue &&
+                             candidate.DecimalOdds > filter.MaxOdds.Value))
+                        {
+                            continue;
                         }
 
                         candidates.Add(candidate);

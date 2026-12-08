@@ -199,6 +199,8 @@ namespace HorseRacingML.Services
             filter.MaxDailyLossPercent = 100m;
             filter.SelectionStrategy = strategy;
             filter.BetsPerRace = 1;
+            // The engine applies value filters to every strategy, so the
+            // baselines must explicitly neutralise them to stay unfiltered.
             filter.MinEdgePercent = -100m;
             filter.MaxEdgePercent = null;
             filter.MinAiProbabilityPercent = 0m;

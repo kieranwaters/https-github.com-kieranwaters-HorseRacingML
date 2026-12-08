@@ -52,14 +52,16 @@ namespace HorseRacingML.Services
             DateTime toDate,
             bool includeSectionals,
             bool includeBreeding,
+            bool includeRacecardData,
             bool force,
             int? maxDays,
             Action<string>? log,
             CancellationToken cancellationToken = default)
         {
-            if (!includeSectionals && !includeBreeding)
+            if (!includeSectionals && !includeBreeding && !includeRacecardData)
             {
-                throw new ArgumentException("At least one of sectionals or breeding must be selected.");
+                throw new ArgumentException(
+                    "At least one of sectionals, breeding or racecard data must be selected.");
             }
 
             var summary = new RacingTvBackfillSummary();
@@ -91,6 +93,7 @@ namespace HorseRacingML.Services
                         date,
                         includeSectionals,
                         includeBreeding,
+                        includeRacecardData,
                         force,
                         summary,
                         log,
@@ -110,6 +113,7 @@ namespace HorseRacingML.Services
             log?.Invoke(
                 $"[racingtv] finished: {summary.DaysProcessed} days, {summary.RacesMatched} races matched, " +
                 $"{summary.SectionalRowsUpserted} sectional rows, {summary.PedigreeRowsUpserted} pedigree rows, " +
+                $"{summary.RacecardRacesUpdated} racecard rows, {summary.DrawsUpdated} draws, " +
                 $"{summary.RacesWithoutSourceData} races without source data, {summary.Warnings} warnings.");
             return summary;
         }
@@ -118,6 +122,7 @@ namespace HorseRacingML.Services
             DateTime date,
             bool includeSectionals,
             bool includeBreeding,
+            bool includeRacecardData,
             bool force,
             RacingTvBackfillSummary summary,
             Action<string>? log,
@@ -137,6 +142,16 @@ namespace HorseRacingML.Services
                 return;
             }
 
+            if (includeRacecardData && !includeSectionals && !includeBreeding && !force)
+            {
+                var coverage = _repository.GetRacecardCoverage(date);
+                if (coverage.RacesMissingPrizeOrClass == 0 && coverage.RunnersMissingDraw == 0)
+                {
+                    summary.DaysSkipped++;
+                    return;
+                }
+            }
+
             var sectionalCoverage = includeSectionals
                 ? _repository.GetSectionalCoverage(date)
                 : new Dictionary<int, (int Rows, int Finishers)>();
@@ -146,7 +161,11 @@ namespace HorseRacingML.Services
 
             int daySectionalRows = 0;
             int dayPedigreeRows = 0;
+            int dayRacecardRaces = 0;
+            int dayDraws = 0;
             int dayMatchedRaces = 0;
+            var dayRaceUpdates = new List<RaceRacecardUpdate>();
+            var dayRunnerUpdates = new List<RunnerDrawUpdate>();
             var usedRaceIds = new HashSet<int>();
 
             foreach (var meeting in results.Meetings)
@@ -183,6 +202,10 @@ namespace HorseRacingML.Services
                         continue;
                     }
 
+                    List<RaceRunnerReference>? runners = null;
+                    List<RaceRunnerReference> DbRunners()
+                        => runners ??= _repository.GetRunnersForRace(matchedRace.RaceId).ToList();
+
                     // A race is only complete when every finisher has a sectional
                     // row. Checking "any row exists" left races that were interrupted
                     // mid-field, or where a runner was temporarily unmatched, stuck
@@ -196,34 +219,92 @@ namespace HorseRacingML.Services
                     bool needsBreeding = includeBreeding &&
                         (force || !pedigreeCoverage.TryGetValue(matchedRace.RaceId, out var pedigree) ||
                          pedigree.Runners == 0 || pedigree.WithPedigree < pedigree.Runners);
-                    if (!needsSectionals && !needsBreeding)
+                    bool needsRacecardData = includeRacecardData &&
+                        (force ||
+                         matchedRace.FirstPrize is null ||
+                         matchedRace.Class is null);
+                    bool needsDraw = includeRacecardData &&
+                        (force || DbRunners().Any(runner => !runner.Draw.HasValue));
+                    if (!needsSectionals && !needsBreeding && !needsRacecardData && !needsDraw)
                     {
                         continue;
                     }
 
                     dayMatchedRaces++;
                     summary.RacesMatched++;
-                    List<RaceRunnerReference>? runners = null;
-                    List<RaceRunnerReference> DbRunners()
-                        => runners ??= _repository.GetRunnersForRace(matchedRace.RaceId).ToList();
 
                     try
                     {
-                        if (needsBreeding)
+                        RacingTvRacecard? racecard = null;
+                        if (needsBreeding || needsRacecardData || needsDraw)
                         {
-                            var racecard = await _client.GetRacecardAsync(
+                            racecard = await _client.GetRacecardAsync(
                                 date,
                                 track.Slug,
                                 RacingTvDataParser.FormatLocalTime(sourceRace.StartTimeScheduled.Value),
                                 cancellationToken).ConfigureAwait(false);
-                            if (racecard is not null)
+                        }
+
+                        if (needsBreeding && racecard is not null)
+                        {
+                            var pedigreeRows = BuildPedigreeRows(racecard, DbRunners());
+                            if (pedigreeRows.Count > 0)
                             {
-                                var pedigreeRows = BuildPedigreeRows(racecard, DbRunners());
-                                if (pedigreeRows.Count > 0)
+                                int written = _repository.UpsertHorsePedigree(pedigreeRows);
+                                dayPedigreeRows += written;
+                                summary.PedigreeRowsUpserted += written;
+                            }
+                        }
+
+                        if (racecard?.Race is not null && (needsRacecardData || needsDraw))
+                        {
+                            if (needsRacecardData)
+                            {
+                                decimal? firstPrize = racecard.Race.FirstPrize?.Amount;
+                                byte? raceClass = ParseClass(racecard.Race.RaceClass);
+                                if (firstPrize.HasValue || raceClass.HasValue)
                                 {
-                                    int written = _repository.UpsertHorsePedigree(pedigreeRows);
-                                    dayPedigreeRows += written;
-                                    summary.PedigreeRowsUpserted += written;
+                                    dayRaceUpdates.Add(new RaceRacecardUpdate
+                                    {
+                                        RaceId = matchedRace.RaceId,
+                                        FirstPrize = firstPrize,
+                                        Class = raceClass
+                                    });
+                                }
+                            }
+
+                            if (needsDraw)
+                            {
+                                foreach (var sourceRunner in racecard.Runners)
+                                {
+                                    if (sourceRunner is null ||
+                                        sourceRunner.Withdrawn ||
+                                        !sourceRunner.BarrierNumber.HasValue)
+                                    {
+                                        continue;
+                                    }
+
+                                    int draw = sourceRunner.BarrierNumber.Value;
+                                    if (draw <= 0 || draw > byte.MaxValue)
+                                    {
+                                        continue;
+                                    }
+
+                                    var databaseRunner = RunnerMatcher.FindRunner(
+                                        DbRunners(),
+                                        sourceRunner.ClothNumber,
+                                        sourceRunner.HorseName);
+                                    if (databaseRunner is null)
+                                    {
+                                        continue;
+                                    }
+
+                                    dayRunnerUpdates.Add(new RunnerDrawUpdate
+                                    {
+                                        RaceId = matchedRace.RaceId,
+                                        HorseId = databaseRunner.HorseId,
+                                        Draw = (byte)draw
+                                    });
                                 }
                             }
                         }
@@ -273,17 +354,42 @@ namespace HorseRacingML.Services
                 }
             }
 
+            if (dayRaceUpdates.Count > 0 || dayRunnerUpdates.Count > 0)
+            {
+                var (raceCount, drawCount) = _repository.UpdateRacecardData(
+                    dayRaceUpdates,
+                    dayRunnerUpdates);
+                dayRacecardRaces = raceCount;
+                dayDraws = drawCount;
+                summary.RacecardRacesUpdated += raceCount;
+                summary.DrawsUpdated += drawCount;
+            }
+
             if (dayMatchedRaces > 0)
             {
                 summary.DaysProcessed++;
                 log?.Invoke(
                     $"[racingtv] {date:yyyy-MM-dd}: {dayMatchedRaces} races, " +
-                    $"{daySectionalRows} sectional rows, {dayPedigreeRows} pedigree rows.");
+                    $"{daySectionalRows} sectional rows, {dayPedigreeRows} pedigree rows, " +
+                    $"{dayRacecardRaces} racecard rows, {dayDraws} draws.");
             }
             else
             {
                 summary.DaysSkipped++;
             }
+        }
+
+        private static byte? ParseClass(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return null;
+            }
+
+            var digits = new string(value.Where(char.IsDigit).Take(2).ToArray());
+            return byte.TryParse(digits, out var parsed) && parsed >= 1 && parsed <= 7
+                ? parsed
+                : (byte?)null;
         }
 
         private static List<HorsePedigree> BuildPedigreeRows(

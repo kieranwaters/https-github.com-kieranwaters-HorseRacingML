@@ -97,12 +97,6 @@ BEGIN
 END;
 GO
 
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Horse_Name' AND object_id = OBJECT_ID(N'dbo.Horse', N'U'))
-BEGIN
-    CREATE INDEX IX_Horse_Name ON dbo.Horse(Name);
-END;
-GO
-
 /* ------------------------------------------------------------------------- */
 /* Race results                                                              */
 /* ------------------------------------------------------------------------- */
@@ -116,7 +110,7 @@ BEGIN
         RaceDate        DATE          NOT NULL,
         ScheduledOff    TIME(0)       NULL,
         ActualOff       TIME(0)       NULL,
-        Title           NVARCHAR(512) NULL,
+        Title           VARCHAR(1024) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
         RaceType        NVARCHAR(128) NULL,
         Class           TINYINT       NULL,
         AgeRestriction  NVARCHAR(64)  NULL,
@@ -128,9 +122,10 @@ BEGIN
         Status          NVARCHAR(64)  NULL,
         WinningTimeMs   INT           NULL,
         WinningTimeText NVARCHAR(64)  NULL,
-        Purse           DECIMAL(12,2) NULL,
+        Purse           DECIMAL(9,2)  NULL,
+        FirstPrize      DECIMAL(9,2)  NULL,
         Source          NVARCHAR(32)  NULL,
-        SourceRaceId    NVARCHAR(128) NULL,
+        SourceRaceId    VARCHAR(384)  COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
         BetfairMarketId NVARCHAR(32)  NULL,
         BetfairMarketName NVARCHAR(512) NULL,
         BetfairTotalMatched DECIMAL(18,2) NULL,
@@ -142,7 +137,11 @@ END;
 GO
 
 IF COL_LENGTH(N'dbo.Race', N'Purse') IS NULL
-    ALTER TABLE dbo.Race ADD Purse DECIMAL(12,2) NULL;
+    ALTER TABLE dbo.Race ADD Purse DECIMAL(9,2) NULL;
+GO
+
+IF COL_LENGTH(N'dbo.Race', N'FirstPrize') IS NULL
+    ALTER TABLE dbo.Race ADD FirstPrize DECIMAL(9,2) NULL;
 GO
 
 IF COL_LENGTH(N'dbo.Race', N'BetfairMarketId') IS NULL
@@ -153,12 +152,6 @@ IF COL_LENGTH(N'dbo.Race', N'BetfairTotalMatched') IS NULL
     ALTER TABLE dbo.Race ADD BetfairTotalMatched DECIMAL(18,2) NULL;
 IF COL_LENGTH(N'dbo.Race', N'BetfairBspReconciled') IS NULL
     ALTER TABLE dbo.Race ADD BetfairBspReconciled BIT NULL;
-GO
-
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Race_RaceDate' AND object_id = OBJECT_ID(N'dbo.Race', N'U'))
-BEGIN
-    CREATE INDEX IX_Race_RaceDate ON dbo.Race(RaceDate);
-END;
 GO
 
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Race_CourseId_RaceDate' AND object_id = OBJECT_ID(N'dbo.Race', N'U'))
@@ -184,7 +177,7 @@ BEGIN
         OfficialRating        SMALLINT      NULL,
         Headgear              NVARCHAR(128) NULL,
         Medication            NVARCHAR(128) NULL,
-        FinishPos             SMALLINT      NULL,
+        FinishPos             TINYINT       NULL,
         OutcomeCode           NVARCHAR(32)  NULL,
         DistanceBeatenText    NVARCHAR(64)  NULL,
         DistanceBeatenLengths DECIMAL(9,2)  NULL,
@@ -194,20 +187,17 @@ BEGIN
         OpeningFraction       NVARCHAR(32)  NULL,
         TouchedHighFraction   NVARCHAR(32)  NULL,
         TouchedLowFraction    NVARCHAR(32)  NULL,
-        BetfairSelectionId    BIGINT        NULL,
+        BetfairSelectionId    INT           NULL,
         BetfairSP             DECIMAL(9,2)  NULL,
         BetfairPreOffHigh     DECIMAL(9,2)  NULL,
         BetfairPreOffLow      DECIMAL(9,2)  NULL,
         BetfairLastTradedPrice DECIMAL(9,2) NULL,
         MarketAnchorPrice     DECIMAL(9,2)  NULL,
         MarketAnchorCapturedUtc DATETIME2(0) NULL,
-        BetfairTradedVolume   DECIMAL(18,2) NULL,
         BetfairProjectedSP    DECIMAL(9,2)  NULL,
-        BetfairAvailableToBack DECIMAL(18,2) NULL,
-        BetfairAvailableToLay DECIMAL(18,2) NULL,
-        Comment               NVARCHAR(MAX) NULL,
+        Comment               VARCHAR(MAX)  COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
         Source                NVARCHAR(32)  NULL,
-        SourceRunnerId        NVARCHAR(128) NULL,
+        SourceRunnerId        VARCHAR(384)  COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
         IngestedUtc           DATETIME2(0)  NOT NULL CONSTRAINT DF_RunnerResult_IngestedUtc DEFAULT SYSUTCDATETIME(),
         CONSTRAINT FK_RunnerResult_Race    FOREIGN KEY (RaceId)    REFERENCES dbo.Race(RaceId),
         CONSTRAINT FK_RunnerResult_Horse   FOREIGN KEY (HorseId)   REFERENCES dbo.Horse(HorseId),
@@ -224,7 +214,7 @@ IF COL_LENGTH(N'dbo.RunnerResult', N'Headgear') IS NULL
 IF COL_LENGTH(N'dbo.RunnerResult', N'Medication') IS NULL
     ALTER TABLE dbo.RunnerResult ADD Medication NVARCHAR(128) NULL;
 IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairSelectionId') IS NULL
-    ALTER TABLE dbo.RunnerResult ADD BetfairSelectionId BIGINT NULL;
+    ALTER TABLE dbo.RunnerResult ADD BetfairSelectionId INT NULL;
 IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairSP') IS NULL
     ALTER TABLE dbo.RunnerResult ADD BetfairSP DECIMAL(9,2) NULL;
 IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairPreOffHigh') IS NULL
@@ -241,20 +231,8 @@ IF COL_LENGTH(N'dbo.RunnerResult', N'MarketAnchorPrice') IS NULL
     ALTER TABLE dbo.RunnerResult ADD MarketAnchorPrice DECIMAL(9,2) NULL;
 IF COL_LENGTH(N'dbo.RunnerResult', N'MarketAnchorCapturedUtc') IS NULL
     ALTER TABLE dbo.RunnerResult ADD MarketAnchorCapturedUtc DATETIME2(0) NULL;
-IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairTradedVolume') IS NULL
-    ALTER TABLE dbo.RunnerResult ADD BetfairTradedVolume DECIMAL(18,2) NULL;
 IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairProjectedSP') IS NULL
     ALTER TABLE dbo.RunnerResult ADD BetfairProjectedSP DECIMAL(9,2) NULL;
-IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairAvailableToBack') IS NULL
-    ALTER TABLE dbo.RunnerResult ADD BetfairAvailableToBack DECIMAL(18,2) NULL;
-IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairAvailableToLay') IS NULL
-    ALTER TABLE dbo.RunnerResult ADD BetfairAvailableToLay DECIMAL(18,2) NULL;
-GO
-
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RunnerResult_RaceId' AND object_id = OBJECT_ID(N'dbo.RunnerResult', N'U'))
-BEGIN
-    CREATE INDEX IX_RunnerResult_RaceId ON dbo.RunnerResult(RaceId);
-END;
 GO
 
 /* Covering index for the chronological feature-building scan. It lets SQL Server
@@ -279,14 +257,14 @@ GO
 IF COL_LENGTH(N'dbo.Race', N'Source') IS NULL
     ALTER TABLE dbo.Race ADD Source NVARCHAR(32) NULL;
 IF COL_LENGTH(N'dbo.Race', N'SourceRaceId') IS NULL
-    ALTER TABLE dbo.Race ADD SourceRaceId NVARCHAR(128) NULL;
+    ALTER TABLE dbo.Race ADD SourceRaceId VARCHAR(384) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL;
 IF COL_LENGTH(N'dbo.Race', N'IngestedUtc') IS NULL
     ALTER TABLE dbo.Race ADD IngestedUtc DATETIME2(0) NOT NULL
         CONSTRAINT DF_Race_IngestedUtc DEFAULT SYSUTCDATETIME();
 IF COL_LENGTH(N'dbo.RunnerResult', N'Source') IS NULL
     ALTER TABLE dbo.RunnerResult ADD Source NVARCHAR(32) NULL;
 IF COL_LENGTH(N'dbo.RunnerResult', N'SourceRunnerId') IS NULL
-    ALTER TABLE dbo.RunnerResult ADD SourceRunnerId NVARCHAR(128) NULL;
+    ALTER TABLE dbo.RunnerResult ADD SourceRunnerId VARCHAR(384) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL;
 IF COL_LENGTH(N'dbo.RunnerResult', N'IngestedUtc') IS NULL
     ALTER TABLE dbo.RunnerResult ADD IngestedUtc DATETIME2(0) NOT NULL
         CONSTRAINT DF_RunnerResult_IngestedUtc DEFAULT SYSUTCDATETIME();
@@ -366,24 +344,24 @@ BEGIN
     (
         RaceId                    INT           NOT NULL,
         HorseId                   INT           NOT NULL,
-        FinishPos                 SMALLINT      NULL,
+        FinishPos                 TINYINT       NULL,
         ClothNumber               TINYINT       NULL,
         SectionCount              TINYINT       NULL,
-        Last1FSeconds             FLOAT         NULL,
-        Last2FSeconds             FLOAT         NULL,
-        Last3FSeconds             FLOAT         NULL,
-        Last1FPercentile          FLOAT         NULL,
-        Last2FPercentile          FLOAT         NULL,
-        Last3FPercentile          FLOAT         NULL,
-        EarlyPositionNorm         FLOAT         NULL,
-        ClosingPositionNorm       FLOAT         NULL,
-        PaceStyle                 FLOAT         NULL,
-        FinishSpeedPct            FLOAT         NULL,
-        TimeIndexScore            FLOAT         NULL,
-        MeetingAverageTimeIndex   FLOAT         NULL,
-        WinTimeVsPar              FLOAT         NULL,
+        Last1FSeconds             REAL          NULL,
+        Last2FSeconds             REAL          NULL,
+        Last3FSeconds             REAL          NULL,
+        Last1FPercentile          REAL          NULL,
+        Last2FPercentile          REAL          NULL,
+        Last3FPercentile          REAL          NULL,
+        EarlyPositionNorm         REAL          NULL,
+        ClosingPositionNorm       REAL          NULL,
+        PaceStyle                 REAL          NULL,
+        FinishSpeedPct            REAL          NULL,
+        TimeIndexScore            REAL          NULL,
+        MeetingAverageTimeIndex   REAL          NULL,
+        WinTimeVsPar              REAL          NULL,
         SourceRaceId              NVARCHAR(64)  NULL,
-        RawJson                   NVARCHAR(MAX) NULL,
+        RawJson                   VARCHAR(MAX)  COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
         Source                    NVARCHAR(32)  NOT NULL CONSTRAINT DF_RunnerSectional_Source DEFAULT 'RacingTV',
         FetchedUtc                DATETIME2(0)  NOT NULL CONSTRAINT DF_RunnerSectional_FetchedUtc DEFAULT SYSUTCDATETIME(),
         CONSTRAINT PK_RunnerSectional PRIMARY KEY (RaceId, HorseId),
@@ -427,6 +405,10 @@ BEGIN
         ModelArtifact      NVARCHAR(260) NULL,
         ModelHash          NVARCHAR(64)  NULL,
         FeatureSchemaHash  NVARCHAR(64)  NULL,
+        ExperimentKey      UNIQUEIDENTIFIER NULL,
+        DroppedFeatures    NVARCHAR(MAX) NULL,
+        FeatureKeyCount    INT           NULL,
+        FeatureCount       INT           NULL,
         IsActive           BIT           NOT NULL CONSTRAINT DF_MLParameters_IsActive DEFAULT 0
     );
 END;
@@ -459,7 +441,7 @@ IF COL_LENGTH(N'dbo.MLParameters', N'BlendMarketWeight') IS NULL
 IF COL_LENGTH(N'dbo.MLParameters', N'NormalizationMode') IS NULL
     ALTER TABLE dbo.MLParameters ADD NormalizationMode NVARCHAR(64) NULL;
 IF COL_LENGTH(N'dbo.MLParameters', N'FeatureBlocks') IS NULL
-    ALTER TABLE dbo.MLParameters ADD FeatureBlocks NVARCHAR(128) NULL;
+    ALTER TABLE dbo.MLParameters ADD FeatureBlocks NVARCHAR(256) NULL;
 IF COL_LENGTH(N'dbo.MLParameters', N'RaceBatchSize') IS NULL
     ALTER TABLE dbo.MLParameters ADD RaceBatchSize INT NULL;
 IF COL_LENGTH(N'dbo.MLParameters', N'TrainingStartDate') IS NULL
@@ -564,8 +546,28 @@ IF COL_LENGTH(N'dbo.MLParameters', N'FeatureSchemaHash') IS NULL
     ALTER TABLE dbo.MLParameters ADD FeatureSchemaHash NVARCHAR(64) NULL;
 IF COL_LENGTH(N'dbo.MLParameters', N'EnsembleSize') IS NULL
     ALTER TABLE dbo.MLParameters ADD EnsembleSize INT NULL;
+IF COL_LENGTH(N'dbo.MLParameters', N'ExperimentKey') IS NULL
+    ALTER TABLE dbo.MLParameters ADD ExperimentKey UNIQUEIDENTIFIER NULL;
+IF COL_LENGTH(N'dbo.MLParameters', N'DroppedFeatures') IS NULL
+    ALTER TABLE dbo.MLParameters ADD DroppedFeatures NVARCHAR(MAX) NULL;
+IF COL_LENGTH(N'dbo.MLParameters', N'FeatureKeyCount') IS NULL
+    ALTER TABLE dbo.MLParameters ADD FeatureKeyCount INT NULL;
+IF COL_LENGTH(N'dbo.MLParameters', N'FeatureCount') IS NULL
+    ALTER TABLE dbo.MLParameters ADD FeatureCount INT NULL;
 IF COL_LENGTH(N'dbo.MLParameters', N'IsActive') IS NULL
     ALTER TABLE dbo.MLParameters ADD IsActive BIT NOT NULL CONSTRAINT DF_MLParameters_IsActive DEFAULT 0;
+GO
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.indexes
+    WHERE name = N'IX_MLParameters_ExperimentKey_Seed'
+      AND object_id = OBJECT_ID(N'dbo.MLParameters', N'U')
+)
+BEGIN
+    CREATE INDEX IX_MLParameters_ExperimentKey_Seed
+        ON dbo.MLParameters(ExperimentKey, Seed);
+END;
 GO
 
 /* ------------------------------------------------------------------------- */
@@ -698,20 +700,20 @@ BEGIN
     (
         CourseId         SMALLINT     NOT NULL,
         WeatherDate      DATE         NOT NULL,
-        PrecipitationMm  FLOAT        NULL,
-        RainMm           FLOAT        NULL,
-        TempMaxC         FLOAT        NULL,
-        TempMinC         FLOAT        NULL,
-        WindMaxKph       FLOAT        NULL,
-        WindGustMaxKph   FLOAT        NULL,
-        WindDirectionDominant FLOAT   NULL,
-        RelativeHumidityMean  FLOAT   NULL,
-        DewPointMean          FLOAT   NULL,
-        PrecipitationHours    FLOAT   NULL,
-        SnowfallCm            FLOAT   NULL,
-        SoilMoisture0To7      FLOAT   NULL,
-        SoilMoisture0To28     FLOAT   NULL,
-        Et0Mm            FLOAT        NULL,
+        PrecipitationMm  REAL         NULL,
+        RainMm           REAL         NULL,
+        TempMaxC         REAL         NULL,
+        TempMinC         REAL         NULL,
+        WindMaxKph       REAL         NULL,
+        WindGustMaxKph   REAL         NULL,
+        WindDirectionDominant REAL   NULL,
+        RelativeHumidityMean  REAL   NULL,
+        DewPointMean          REAL   NULL,
+        PrecipitationHours    REAL   NULL,
+        SnowfallCm            REAL   NULL,
+        SoilMoisture0To7      REAL   NULL,
+        SoilMoisture0To28     REAL   NULL,
+        Et0Mm            REAL         NULL,
         Source           NVARCHAR(32) NULL,
         FetchedUtc       DATETIME2(0) NOT NULL
             CONSTRAINT DF_CourseWeatherDaily_FetchedUtc DEFAULT SYSUTCDATETIME(),
@@ -723,19 +725,19 @@ END;
 GO
 
 IF COL_LENGTH(N'dbo.CourseWeatherDaily', N'WindDirectionDominant') IS NULL
-    ALTER TABLE dbo.CourseWeatherDaily ADD WindDirectionDominant FLOAT NULL;
+    ALTER TABLE dbo.CourseWeatherDaily ADD WindDirectionDominant REAL NULL;
 IF COL_LENGTH(N'dbo.CourseWeatherDaily', N'RelativeHumidityMean') IS NULL
-    ALTER TABLE dbo.CourseWeatherDaily ADD RelativeHumidityMean FLOAT NULL;
+    ALTER TABLE dbo.CourseWeatherDaily ADD RelativeHumidityMean REAL NULL;
 IF COL_LENGTH(N'dbo.CourseWeatherDaily', N'DewPointMean') IS NULL
-    ALTER TABLE dbo.CourseWeatherDaily ADD DewPointMean FLOAT NULL;
+    ALTER TABLE dbo.CourseWeatherDaily ADD DewPointMean REAL NULL;
 IF COL_LENGTH(N'dbo.CourseWeatherDaily', N'PrecipitationHours') IS NULL
-    ALTER TABLE dbo.CourseWeatherDaily ADD PrecipitationHours FLOAT NULL;
+    ALTER TABLE dbo.CourseWeatherDaily ADD PrecipitationHours REAL NULL;
 IF COL_LENGTH(N'dbo.CourseWeatherDaily', N'SnowfallCm') IS NULL
-    ALTER TABLE dbo.CourseWeatherDaily ADD SnowfallCm FLOAT NULL;
+    ALTER TABLE dbo.CourseWeatherDaily ADD SnowfallCm REAL NULL;
 IF COL_LENGTH(N'dbo.CourseWeatherDaily', N'SoilMoisture0To7') IS NULL
-    ALTER TABLE dbo.CourseWeatherDaily ADD SoilMoisture0To7 FLOAT NULL;
+    ALTER TABLE dbo.CourseWeatherDaily ADD SoilMoisture0To7 REAL NULL;
 IF COL_LENGTH(N'dbo.CourseWeatherDaily', N'SoilMoisture0To28') IS NULL
-    ALTER TABLE dbo.CourseWeatherDaily ADD SoilMoisture0To28 FLOAT NULL;
+    ALTER TABLE dbo.CourseWeatherDaily ADD SoilMoisture0To28 REAL NULL;
 GO
 
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_CourseWeatherDaily_Date' AND object_id = OBJECT_ID(N'dbo.CourseWeatherDaily', N'U'))
@@ -751,28 +753,28 @@ BEGIN
         RaceId                INT          NOT NULL,
         CourseId              SMALLINT     NOT NULL,
         WeatherDate           DATE         NOT NULL,
-        RainPrev1dMm          FLOAT        NULL,
-        RainPrev3dMm          FLOAT        NULL,
-        RainPrev7dMm          FLOAT        NULL,
-        RainPrev14dMm         FLOAT        NULL,
-        RainRaceDayMm         FLOAT        NULL,
-        WeatherTempMaxC       FLOAT        NULL,
-        WeatherTempMinC       FLOAT        NULL,
-        WeatherWindMaxKph     FLOAT        NULL,
-        WeatherWindDirectionDegrees FLOAT NULL,
-        WeatherHumidity       FLOAT        NULL,
-        WeatherDewPointC      FLOAT        NULL,
-        WeatherRainHoursPrev1 FLOAT        NULL,
-        WeatherFrostDaysPrev7 INT          NULL,
-        WeatherSoilMoisture0To7 FLOAT      NULL,
-        WeatherSoilMoisture0To28 FLOAT     NULL,
-        WeatherRainAnomaly14dMm FLOAT      NULL,
-        WeatherSoilMoistureAnomaly FLOAT   NULL,
-        WeatherEt0Prev7dMm    FLOAT        NULL,
-        DaysSinceLastMeeting  INT          NULL,
+        RainPrev1dMm          REAL         NULL,
+        RainPrev3dMm          REAL         NULL,
+        RainPrev7dMm          REAL         NULL,
+        RainPrev14dMm         REAL         NULL,
+        RainRaceDayMm         REAL         NULL,
+        WeatherTempMaxC       REAL         NULL,
+        WeatherTempMinC       REAL         NULL,
+        WeatherWindMaxKph     REAL         NULL,
+        WeatherWindDirectionDegrees REAL NULL,
+        WeatherHumidity       REAL         NULL,
+        WeatherDewPointC      REAL         NULL,
+        WeatherRainHoursPrev1 REAL         NULL,
+        WeatherFrostDaysPrev7 TINYINT      NULL,
+        WeatherSoilMoisture0To7 REAL      NULL,
+        WeatherSoilMoisture0To28 REAL     NULL,
+        WeatherRainAnomaly14dMm REAL      NULL,
+        WeatherSoilMoistureAnomaly REAL   NULL,
+        WeatherEt0Prev7dMm    REAL         NULL,
+        DaysSinceLastMeeting  SMALLINT     NULL,
         LastGoingAtCourse     NVARCHAR(30) NULL,
-        WeatherGoingIndex     FLOAT        NULL,
-        WeatherSoftRisk       FLOAT        NULL,
+        WeatherGoingIndex     REAL         NULL,
+        WeatherSoftRisk       REAL         NULL,
         Source                NVARCHAR(32) NULL,
         FetchedUtc            DATETIME2(0) NOT NULL
             CONSTRAINT DF_RaceWeather_FetchedUtc DEFAULT SYSUTCDATETIME(),
@@ -782,23 +784,23 @@ END;
 GO
 
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherWindDirectionDegrees') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherWindDirectionDegrees FLOAT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherWindDirectionDegrees REAL NULL;
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherHumidity') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherHumidity FLOAT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherHumidity REAL NULL;
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherDewPointC') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherDewPointC FLOAT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherDewPointC REAL NULL;
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherRainHoursPrev1') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherRainHoursPrev1 FLOAT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherRainHoursPrev1 REAL NULL;
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherFrostDaysPrev7') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherFrostDaysPrev7 INT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherFrostDaysPrev7 TINYINT NULL;
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherSoilMoisture0To7') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherSoilMoisture0To7 FLOAT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherSoilMoisture0To7 REAL NULL;
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherSoilMoisture0To28') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherSoilMoisture0To28 FLOAT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherSoilMoisture0To28 REAL NULL;
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherRainAnomaly14dMm') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherRainAnomaly14dMm FLOAT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherRainAnomaly14dMm REAL NULL;
 IF COL_LENGTH(N'dbo.RaceWeather', N'WeatherSoilMoistureAnomaly') IS NULL
-    ALTER TABLE dbo.RaceWeather ADD WeatherSoilMoistureAnomaly FLOAT NULL;
+    ALTER TABLE dbo.RaceWeather ADD WeatherSoilMoistureAnomaly REAL NULL;
 GO
 
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RaceWeather_CourseId_WeatherDate' AND object_id = OBJECT_ID(N'dbo.RaceWeather', N'U'))

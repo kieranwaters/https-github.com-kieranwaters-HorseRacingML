@@ -49,10 +49,7 @@ namespace HorseRacingML.Data
         public decimal? LastTradedPrice { get; set; }
         public decimal? MarketAnchorPrice { get; set; }
         public DateTime? MarketAnchorCapturedUtc { get; set; }
-        public decimal? TradedVolume { get; set; }
         public decimal? ProjectedSp { get; set; }
-        public decimal? AvailableToBack { get; set; }
-        public decimal? AvailableToLay { get; set; }
     }
 
     /// <summary>
@@ -138,10 +135,7 @@ namespace HorseRacingML.Data
             runnerTable.Columns.Add("LastTradedPrice", typeof(decimal));
             runnerTable.Columns.Add("MarketAnchorPrice", typeof(decimal));
             runnerTable.Columns.Add("MarketAnchorCapturedUtc", typeof(DateTime));
-            runnerTable.Columns.Add("TradedVolume", typeof(decimal));
             runnerTable.Columns.Add("ProjectedSp", typeof(decimal));
-            runnerTable.Columns.Add("AvailableToBack", typeof(decimal));
-            runnerTable.Columns.Add("AvailableToLay", typeof(decimal));
 
             foreach (var market in markets)
             {
@@ -164,10 +158,7 @@ namespace HorseRacingML.Data
                         (object?)runner.LastTradedPrice ?? DBNull.Value,
                         (object?)runner.MarketAnchorPrice ?? DBNull.Value,
                         (object?)runner.MarketAnchorCapturedUtc ?? DBNull.Value,
-                        (object?)runner.TradedVolume ?? DBNull.Value,
-                        (object?)runner.ProjectedSp ?? DBNull.Value,
-                        (object?)runner.AvailableToBack ?? DBNull.Value,
-                        (object?)runner.AvailableToLay ?? DBNull.Value);
+                        (object?)runner.ProjectedSp ?? DBNull.Value);
                 }
             }
 
@@ -183,6 +174,7 @@ namespace HorseRacingML.Data
                 using (var command = connection.CreateCommand())
                 {
                     command.Transaction = transaction;
+                    command.CommandTimeout = 300;
                     command.CommandText = @"
 CREATE TABLE #BetfairRace
 (
@@ -203,18 +195,16 @@ CREATE TABLE #BetfairRunner
     LastTradedPrice DECIMAL(9,2) NULL,
     MarketAnchorPrice DECIMAL(9,2) NULL,
     MarketAnchorCapturedUtc DATETIME2(0) NULL,
-    TradedVolume DECIMAL(18,2) NULL,
-    ProjectedSp DECIMAL(9,2) NULL,
-    AvailableToBack DECIMAL(18,2) NULL,
-    AvailableToLay DECIMAL(18,2) NULL
+    ProjectedSp DECIMAL(9,2) NULL
 );";
                     command.ExecuteNonQuery();
                 }
 
-                using (var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.Default, transaction)
+                using (var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.TableLock, transaction)
                 {
                     DestinationTableName = "#BetfairRace",
-                    BatchSize = 5000
+                    BatchSize = 5000,
+                    BulkCopyTimeout = 300
                 })
                 {
                     foreach (DataColumn column in raceTable.Columns)
@@ -226,10 +216,11 @@ CREATE TABLE #BetfairRunner
 
                 if (runnerTable.Rows.Count > 0)
                 {
-                    using var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.Default, transaction)
+                    using var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.TableLock, transaction)
                     {
                         DestinationTableName = "#BetfairRunner",
-                        BatchSize = 5000
+                        BatchSize = 5000,
+                        BulkCopyTimeout = 300
                     };
                     foreach (DataColumn column in runnerTable.Columns)
                     {
@@ -241,6 +232,7 @@ CREATE TABLE #BetfairRunner
                 using (var command = connection.CreateCommand())
                 {
                     command.Transaction = transaction;
+                    command.CommandTimeout = 300;
                     command.CommandText = @"
 CREATE INDEX IX_BetfairRace ON #BetfairRace(RaceId);
 CREATE INDEX IX_BetfairRunner ON #BetfairRunner(RunnerResultId);
@@ -261,10 +253,7 @@ SET BetfairSelectionId = COALESCE(b.SelectionId, rr.BetfairSelectionId),
     BetfairLastTradedPrice = COALESCE(b.LastTradedPrice, rr.BetfairLastTradedPrice),
     MarketAnchorPrice = COALESCE(b.MarketAnchorPrice, rr.MarketAnchorPrice),
     MarketAnchorCapturedUtc = COALESCE(b.MarketAnchorCapturedUtc, rr.MarketAnchorCapturedUtc),
-    BetfairTradedVolume = COALESCE(b.TradedVolume, rr.BetfairTradedVolume),
-    BetfairProjectedSP = COALESCE(b.ProjectedSp, rr.BetfairProjectedSP),
-    BetfairAvailableToBack = COALESCE(b.AvailableToBack, rr.BetfairAvailableToBack),
-    BetfairAvailableToLay = COALESCE(b.AvailableToLay, rr.BetfairAvailableToLay)
+    BetfairProjectedSP = COALESCE(b.ProjectedSp, rr.BetfairProjectedSP)
 FROM dbo.RunnerResult rr
 JOIN #BetfairRunner b
   ON b.RunnerResultId = rr.RunnerResultId

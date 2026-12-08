@@ -27,6 +27,7 @@ namespace HorseRacingML.ML
         private const int TrainerJockeyRecentDays = 180;
         private const float TypicalRestDays = 30f;
         private const float MsPerLength = 200f;
+        private const float YardsPerFurlong = 220f;
         private static readonly int[] PaceWindows = { 1, 3, 5, 10 };
         private const int PacePriorStarts = 3;
         private const float FrontRunPrior = 0.10f;
@@ -77,6 +78,8 @@ namespace HorseRacingML.ML
             int RaceClass,
             float Speed,
             float SpeedDiff,
+            float BeatenLengths,
+            bool BeatenLengthsKnown,
             int Age,
             bool Won,
             float Rating,
@@ -160,6 +163,8 @@ namespace HorseRacingML.ML
                 string AgeRestriction,
                 float Speed,
                 float SpeedDiff,
+                float BeatenLengths,
+                bool BeatenLengthsKnown,
                 int Age,
                 float Rating,
                 float Weight,
@@ -201,6 +206,47 @@ namespace HorseRacingML.ML
                 public static readonly RunnerPedigreeInfo Empty = new(string.Empty, string.Empty, string.Empty);
             }
 
+            /// <summary>
+            /// The imported Race rows usually have an empty RaceType and often a
+            /// null Class, and a few Going values carry scraper artefacts. Fill
+            /// those from the title/surface once per race before any features
+            /// are built so the historical and live paths share the same
+            /// categorical values.
+            /// </summary>
+            private static void NormalizeRaceMetadata(List<Dictionary<string, object?>> rows)
+            {
+                if (rows.Count == 0)
+                {
+                    return;
+                }
+
+                var first = rows[0];
+                string? storedRaceType = ReadString(first, "RaceType");
+                string? title = ReadString(first, "Title");
+                string? surface = ReadString(first, "Surface");
+                string derivedRaceType = FeatureText.DeriveRaceType(storedRaceType, title, surface);
+                byte? derivedClass = FeatureText.TryParseRaceClass(title);
+
+                foreach (var row in rows)
+                {
+                    row["RaceType"] = derivedRaceType;
+
+                    if ((!row.TryGetValue("Class", out var classValue) || classValue is null) &&
+                        derivedClass.HasValue)
+                    {
+                        row["Class"] = derivedClass.Value;
+                    }
+
+                    if (row.TryGetValue("Going", out var goingValue) && goingValue is string goingText)
+                    {
+                        row["Going"] = FeatureText.NormalizeGoing(goingText);
+                    }
+                }
+            }
+
+            private static string? ReadString(Dictionary<string, object?> row, string key) =>
+                row.TryGetValue(key, out var value) ? value as string : null;
+
             public void ProcessRace(List<Dictionary<string, object?>> rows, bool includeRace, bool updateState)
             {
                 if (rows is null)
@@ -240,6 +286,9 @@ namespace HorseRacingML.ML
                 {
                     return;
                 }
+
+                NormalizeRaceMetadata(rows);
+
                 foreach (var runnerRow in rows)
                 {
                     bool distanceKnown = false;
@@ -902,7 +951,7 @@ namespace HorseRacingML.ML
                                 }
                             }
                             // Going performance
-                            string going = FeatureText.NormalizeCategory(row["Going"] as string);
+                            string going = FeatureText.NormalizeGoing(row["Going"] as string);
                             row["Going"] = going;
 
                             // Ordinal going and the gap between the official
@@ -976,7 +1025,7 @@ namespace HorseRacingML.ML
                             row["GoingCourseAvgNorm"] = gcStats.starts > 0 ? gcStats.sumNorm / gcStats.starts : NeutralNormPosition;
                             row["LastGoingCourseNormPos"] = gcStats.starts > 0 ? gcStats.lastNorm : NeutralNormPosition;
                             // Age restriction context
-                            string ageRes = FeatureText.NormalizeCategory(row["AgeRestriction"] as string);
+                            string ageRes = FeatureText.NormalizeAgeRestriction(row["AgeRestriction"] as string);
                             row["AgeRestriction"] = ageRes;
                             if (!_ageStats.TryGetValue(horseId, out var aDict))
                             {
@@ -1059,6 +1108,7 @@ namespace HorseRacingML.ML
                                 bucket,
                                 distanceYards,
                                 classVal);
+                            AddBeatenLengthsHistoryFeatures(row, history);
                             AddTrackGeometryFeatures(
                                 row,
                                 RowString(row, "CourseName"),
@@ -1343,6 +1393,15 @@ namespace HorseRacingML.ML
                             float normFinish = (finish.HasValue && runnerCount > 1)
                                 ? (runnerCount - finish.Value) / (float)(runnerCount - 1)
                                 : 0f;
+                            // The result of the current race is captured for the
+                            // next run's features. A winner has no beaten-length
+                            // text, so treat it as 0 lengths known rather than
+                            // missing; every other non-finisher stays unknown.
+                            bool beatenLengthsKnown = RowBool(row, "DistanceBeatenKnown") ||
+                                                      (finish.HasValue && finish.Value == 1);
+                            float beatenLengths = beatenLengthsKnown
+                                ? RowFloat(row, "DistanceBeatenLengths")
+                                : 0f;
 
                             updates.Add(new RunnerUpdate(
                                 horseId,
@@ -1358,6 +1417,8 @@ namespace HorseRacingML.ML
                                 ageRes,
                                 runnerSpeed,
                                 speedDiff,
+                                beatenLengths,
+                                beatenLengthsKnown,
                                 age,
                                 rating,
                                 weight,
@@ -1503,6 +1564,7 @@ namespace HorseRacingML.ML
 
                 AddSectionalFieldFeatures(rows);
                 AddPedigreeFieldFeatures(rows);
+                AddBeatenLengthsFieldFeatures(rows);
                 AddRankRelative(rows, "SectionalAvgFinishSpeedPctLast5", "SectionalFinishSpeedRankRelative");
                 AddRankRelative(rows, "SectionalAvgLast3FPercentileLast5", "SectionalLast3FPercentileRankRelative");
                 AddRankRelative(rows, "SectionalAvgClosingRankNormLast5", "SectionalClosingRankRankRelative");
@@ -1945,6 +2007,106 @@ namespace HorseRacingML.ML
                     : 0;
             }
 
+            /// <summary>
+            /// Rolling beaten-length statistics built only from prior runs.
+            /// The current race's margin is post-race information and is used
+            /// solely to advance history, so it can never leak into its own
+            /// feature vector. Winners enter history as 0 lengths beaten.
+            /// </summary>
+            private static void AddBeatenLengthsHistoryFeatures(
+                Dictionary<string, object?> row,
+                List<HistoryEntry> history)
+            {
+                var known = history.Where(h => h.BeatenLengthsKnown).ToList();
+                row["BeatenLengthsHasHistory"] = known.Count > 0;
+                row["BeatenLengthsStarts"] = known.Count;
+
+                if (known.Count == 0)
+                {
+                    row["BeatenLengthsLast"] = 0f;
+                    row["BeatenLengthsAvgLast3"] = 0f;
+                    row["BeatenLengthsAvgLast5"] = 0f;
+                    row["BeatenLengthsBestLast5"] = 0f;
+                    row["BeatenLengthsWorstLast5"] = 0f;
+                    row["BeatenLengthsTrendLast5"] = 0f;
+                    row["BeatenLengthsLastPerFurlong"] = 0f;
+                    row["BeatenLengthsAvgPerFurlongLast5"] = 0f;
+                    return;
+                }
+
+                var last3 = known.TakeLast(3).ToList();
+                var last5 = known.TakeLast(5).ToList();
+                row["BeatenLengthsLast"] = known[^1].BeatenLengths;
+                row["BeatenLengthsAvgLast3"] = last3.Average(h => h.BeatenLengths);
+                row["BeatenLengthsAvgLast5"] = last5.Average(h => h.BeatenLengths);
+                row["BeatenLengthsBestLast5"] = last5.Min(h => h.BeatenLengths);
+                row["BeatenLengthsWorstLast5"] = last5.Max(h => h.BeatenLengths);
+                row["BeatenLengthsLastPerFurlong"] = BeatenLengthsPerFurlong(known[^1]);
+                row["BeatenLengthsAvgPerFurlongLast5"] = last5.Average(BeatenLengthsPerFurlong);
+
+                // Older half minus newer half: positive means the margins are
+                // shrinking, so the horse is improving on this measure.
+                int half = Math.Max(1, last5.Count / 2);
+                float olderAverage = last5.Take(half).Average(h => h.BeatenLengths);
+                float newerAverage = last5.Skip(last5.Count - half).Average(h => h.BeatenLengths);
+                row["BeatenLengthsTrendLast5"] = olderAverage - newerAverage;
+            }
+
+            private static float BeatenLengthsPerFurlong(HistoryEntry entry)
+            {
+                if (!entry.BeatenLengthsKnown)
+                {
+                    return 0f;
+                }
+
+                float furlongs = entry.DistanceYards > 0
+                    ? entry.DistanceYards / YardsPerFurlong
+                    : 0f;
+                return furlongs > 0f
+                    ? entry.BeatenLengths / furlongs
+                    : entry.BeatenLengths;
+            }
+
+            private static void AddBeatenLengthsFieldFeatures(List<Dictionary<string, object?>> rows)
+            {
+                var known = rows
+                    .Where(row => RowBool(row, "BeatenLengthsHasHistory"))
+                    .ToList();
+                int knownCount = known.Count;
+                float fieldMean = knownCount > 0
+                    ? known.Average(row => RowFloat(row, "BeatenLengthsAvgLast5"))
+                    : 0f;
+
+                // Rank convention matches the other RankRelative features:
+                // position / runners, so the best margin (fewest lengths) gets
+                // the smallest value and runners without history stay neutral.
+                foreach (var row in rows)
+                {
+                    row["BeatenLengthsAvgLast5RankRelative"] = NeutralNormPosition;
+                }
+
+                var order = Enumerable.Range(0, rows.Count)
+                    .Where(i => RowBool(rows[i], "BeatenLengthsHasHistory"))
+                    .OrderBy(i => RowFloat(rows[i], "BeatenLengthsAvgLast5"))
+                    .ThenBy(i => i)
+                    .ToList();
+                for (int rank = 0; rank < order.Count; rank++)
+                {
+                    rows[order[rank]]["BeatenLengthsAvgLast5RankRelative"] =
+                        (rank + 1f) / order.Count;
+                }
+
+                foreach (var row in rows)
+                {
+                    row["BeatenLengthsFieldKnownCount"] = knownCount;
+                    row["BeatenLengthsFieldAvgLast5"] = fieldMean;
+                    row["BeatenLengthsOwnMinusFieldMean"] =
+                        RowBool(row, "BeatenLengthsHasHistory")
+                            ? RowFloat(row, "BeatenLengthsAvgLast5") - fieldMean
+                            : 0f;
+                }
+            }
+
             private static void AddTrackGeometryFeatures(
                 Dictionary<string, object?> row,
                 string courseName,
@@ -1989,6 +2151,9 @@ namespace HorseRacingML.ML
                     ? recent.Average(h => h.Speed)
                     : 0f;
                 float lastSpeed = history.Count > 0 ? history[^1].Speed : 0f;
+                // PeakSpeedRatio and LastRunSpeedRatio are retired from new
+                // training schemas, but stay in the live feature row so older
+                // persisted artifacts can still be scored.
                 row["DeepFormPeakSpeedRatio"] = peakSpeed > 0f
                     ? recentAverage / peakSpeed
                     : 0f;
@@ -2024,6 +2189,8 @@ namespace HorseRacingML.ML
                     }
                 }
 
+                // Retired from new training schemas, retained in the live row
+                // for compatibility with older persisted artifacts.
                 row["DeepFormH2HStarts"] = starts;
                 row["DeepFormH2HWins"] = wins;
                 row["DeepFormH2HWinRate"] = _trainer.SmoothedWinRate(wins, starts);
@@ -2524,6 +2691,8 @@ namespace HorseRacingML.ML
                         classVal,
                         update.Speed,
                         update.SpeedDiff,
+                        update.BeatenLengths,
+                        update.BeatenLengthsKnown,
                         update.Age,
                         won,
                         update.Rating,
@@ -3441,7 +3610,9 @@ namespace HorseRacingML.ML
 
             row["WeatherEt0Prev7dMm"] = features?.WeatherEt0Prev7dMm;
             row["DaysSinceLastMeeting"] = features?.DaysSinceLastMeeting;
-            row["LastGoingAtCourse"] = features?.LastGoingAtCourse;
+            row["LastGoingAtCourse"] = features?.LastGoingAtCourse is string lastGoing
+                ? FeatureText.NormalizeGoing(lastGoing)
+                : null;
             row["WeatherGoingIndex"] = features?.WeatherGoingIndex;
             row["WeatherSoftRisk"] = features?.WeatherSoftRisk;
         }
@@ -3531,22 +3702,13 @@ namespace HorseRacingML.ML
         private static void AddBetfairLiquidityFeatures(Dictionary<string, object?> row)
         {
             float marketMatched = ReadNullableFloat(row, "BetfairTotalMatched") ?? 0f;
-            float runnerVolume = ReadNullableFloat(row, "BetfairTradedVolume") ?? 0f;
             float preOffHigh = ReadNullableFloat(row, "BetfairPreOffHigh") ?? 0f;
             float preOffLow = ReadNullableFloat(row, "BetfairPreOffLow") ?? 0f;
             float projectedSp = ReadNullableFloat(row, "BetfairProjectedSP") ?? 0f;
-            float availableBack = ReadNullableFloat(row, "BetfairAvailableToBack") ?? 0f;
-            float availableLay = ReadNullableFloat(row, "BetfairAvailableToLay") ?? 0f;
 
-            bool hasLiquidity = marketMatched > 0f || runnerVolume > 0f;
+            bool hasLiquidity = marketMatched > 0f;
             row["BetfairMarketMatchedLog"] = marketMatched > 0f
                 ? MathF.Log(1f + marketMatched)
-                : 0f;
-            row["BetfairRunnerVolumeLog"] = runnerVolume > 0f
-                ? MathF.Log(1f + runnerVolume)
-                : 0f;
-            row["BetfairRunnerVolumeShare"] = marketMatched > 0f && runnerVolume > 0f
-                ? Math.Clamp(runnerVolume / marketMatched, 0f, 1f)
                 : 0f;
             row["BetfairLiquidityMissing"] = !hasLiquidity;
 
@@ -3565,17 +3727,6 @@ namespace HorseRacingML.ML
                 ? MathF.Log(projectedSp)
                 : 0f;
             row["BetfairProjectedSPMissing"] = !hasProjectedSp;
-
-            row["BetfairAvailableBackLog"] = availableBack > 0f
-                ? MathF.Log(1f + availableBack)
-                : 0f;
-            row["BetfairAvailableLayLog"] = availableLay > 0f
-                ? MathF.Log(1f + availableLay)
-                : 0f;
-            float totalAvailable = availableBack + availableLay;
-            row["BetfairBookPressure"] = totalAvailable > 0f
-                ? (availableBack - availableLay) / totalAvailable
-                : 0f;
         }
 
         private static void AddMarketMovementFeatures(
@@ -3674,10 +3825,7 @@ namespace HorseRacingML.ML
                 "BetfairLastTradedPrice",
                 "MarketAnchorPrice",
                 "MarketAnchorCapturedUtc",
-                "BetfairTradedVolume",
                 "BetfairProjectedSP",
-                "BetfairAvailableToBack",
-                "BetfairAvailableToLay",
                 "BetfairTotalMatched",
                 "BetfairMarketId",
                 "BetfairMarketName",
@@ -3787,9 +3935,6 @@ namespace HorseRacingML.ML
             string betfairTotalMatchedColumn = raceColumns.Contains("BetfairTotalMatched")
                 ? "r.BetfairTotalMatched AS BetfairTotalMatched"
                 : "CAST(NULL AS DECIMAL(18,2)) AS BetfairTotalMatched";
-            string betfairTradedVolumeColumn = runnerColumns.Contains("BetfairTradedVolume")
-                ? "rr.BetfairTradedVolume AS BetfairTradedVolume"
-                : "CAST(NULL AS DECIMAL(18,2)) AS BetfairTradedVolume";
             string betfairPreOffHighColumn = runnerColumns.Contains("BetfairPreOffHigh")
                 ? "rr.BetfairPreOffHigh AS BetfairPreOffHigh"
                 : "CAST(NULL AS DECIMAL(9,2)) AS BetfairPreOffHigh";
@@ -3805,12 +3950,6 @@ namespace HorseRacingML.ML
             string betfairProjectedSpColumn = runnerColumns.Contains("BetfairProjectedSP")
                 ? "rr.BetfairProjectedSP AS BetfairProjectedSP"
                 : "CAST(NULL AS DECIMAL(9,2)) AS BetfairProjectedSP";
-            string betfairAvailableToBackColumn = runnerColumns.Contains("BetfairAvailableToBack")
-                ? "rr.BetfairAvailableToBack AS BetfairAvailableToBack"
-                : "CAST(NULL AS DECIMAL(18,2)) AS BetfairAvailableToBack";
-            string betfairAvailableToLayColumn = runnerColumns.Contains("BetfairAvailableToLay")
-                ? "rr.BetfairAvailableToLay AS BetfairAvailableToLay"
-                : "CAST(NULL AS DECIMAL(18,2)) AS BetfairAvailableToLay";
             bool hasRaceWeather = TableExists(conn, "dbo.RaceWeather");
             string raceWeatherSelect = BuildRaceWeatherSelect(conn);
             string raceWeatherJoin = hasRaceWeather
@@ -3892,6 +4031,7 @@ namespace HorseRacingML.ML
                                    rr.FinishPos,
                                    rr.OutcomeCode,
                                    rr.DistanceBeatenText,
+                                   rr.DistanceBeatenLengths,
                                    rr.SP_Decimal,
                                    rr.BetfairSP,
                                    rr.BetfairLastTradedPrice,
@@ -3899,14 +4039,11 @@ namespace HorseRacingML.ML
                                    rr.TouchedHighFraction,
                                    rr.TouchedLowFraction,
                                    {betfairTotalMatchedColumn},
-                                   {betfairTradedVolumeColumn},
                                    {betfairPreOffHighColumn},
                                    {betfairPreOffLowColumn},
                                    {marketAnchorPriceColumn},
                                    {marketAnchorCapturedColumn},
                                    {betfairProjectedSpColumn},
-                                   {betfairAvailableToBackColumn},
-                                   {betfairAvailableToLayColumn},
                                    rs.EarlyPosition,
                                    rs.HeldUp,
                                    rs.Keen,
@@ -4189,6 +4326,7 @@ namespace HorseRacingML.ML
                                    rr.FinishPos,
                                    rr.OutcomeCode,
                                    rr.DistanceBeatenText,
+                                   rr.DistanceBeatenLengths,
                                    rr.SP_Decimal,
                                    rs.EarlyPosition,
                                    rs.HeldUp,
@@ -4403,7 +4541,7 @@ namespace HorseRacingML.ML
                     }
                     if (!string.IsNullOrWhiteSpace(lastRun.Headgear))
                     {
-                        row["Headgear"] = lastRun.Headgear;
+                        row["Headgear"] = FeatureText.NormalizeHeadgear(lastRun.Headgear);
                     }
                     if (!string.IsNullOrWhiteSpace(lastRun.Medication))
                     {

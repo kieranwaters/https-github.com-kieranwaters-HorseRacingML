@@ -45,10 +45,12 @@ namespace HorseRacingML.Models
         public DateTime? MarketAnchorCapturedUtc { get; set; }
         public decimal? PreOffHigh { get; set; }
         public decimal? PreOffLow { get; set; }
+        /// <summary>
+        /// In-memory traded volume used to derive the market's total matched
+        /// amount. It is not persisted per runner.
+        /// </summary>
         public decimal? TradedVolume { get; set; }
         public decimal? ProjectedSp { get; set; }
-        public decimal? AvailableToBack { get; set; }
-        public decimal? AvailableToLay { get; set; }
     }
 
     public sealed record BetfairImportSummary(

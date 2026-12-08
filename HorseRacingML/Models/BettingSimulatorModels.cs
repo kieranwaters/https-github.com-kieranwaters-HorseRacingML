@@ -370,6 +370,17 @@ namespace HorseRacingML.Models
         public DateTime CreatedUtc { get; set; }
         public DateTime? StartedUtc { get; set; }
         public DateTime? CompletedUtc { get; set; }
+        /// <summary>
+        /// One-based place in the background queue while the job is waiting.
+        /// Zero once it starts or completes.
+        /// </summary>
+        public int QueuePosition { get; set; }
+        /// <summary>
+        /// Job currently occupying the worker while this one is queued.
+        /// </summary>
+        public string? BlockingJobName { get; set; }
+        public string? BlockingJobMessage { get; set; }
+        public int? BlockingJobProgress { get; set; }
         public bool IsActive =>
             string.Equals(Status, "Queued", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(Status, "Running", StringComparison.OrdinalIgnoreCase);
@@ -433,7 +444,23 @@ namespace HorseRacingML.Models
         public int UnpricedRunnerCount { get; set; }
         public string? Objective { get; set; }
         public string? ModelArtifact { get; set; }
+        /// <summary>
+        /// Model currently associated with the snapshot. Kept for backwards
+        /// compatibility with existing snapshot files and the UI; use
+        /// <see cref="PredictionsModelHash"/> to identify the model that
+        /// actually produced the runner probabilities.
+        /// </summary>
         public string? ModelHash { get; set; }
+        /// <summary>
+        /// Hash of the artifact that produced the cached runner probabilities.
+        /// Null when the snapshot came from an unversioned retrained replica.
+        /// </summary>
+        public string? PredictionsModelHash { get; set; }
+        /// <summary>
+        /// Hash of the artifact whose field-calibration buckets were applied to
+        /// the cached probabilities. Null when no calibration has been applied.
+        /// </summary>
+        public string? CalibrationModelHash { get; set; }
         public string? FeatureSchemaHash { get; set; }
         public bool UsedSavedModel { get; set; }
         public DateTime? ModelTrainingEnd { get; set; }

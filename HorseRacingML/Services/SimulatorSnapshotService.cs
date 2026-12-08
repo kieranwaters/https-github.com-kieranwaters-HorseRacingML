@@ -100,7 +100,7 @@ namespace HorseRacingML.Services
                 trainingStart = _minimumRaceDate;
             }
 
-            report($"Loading race lists (training from {trainingStart:yyyy-MM-dd})", 5);
+            report($"Loading validation races for {validationStart:yyyy-MM-dd} → {validationEnd:yyyy-MM-dd}", 5);
             var validationRaceIds = GetRaceIds(validationStart, validationEnd);
             if (validationRaceIds.Count == 0)
             {
@@ -109,11 +109,16 @@ namespace HorseRacingML.Services
                     $"The latest race in the database is {latestRaceDate:yyyy-MM-dd}.", null);
             }
 
+            report(
+                $"Found {validationRaceIds.Count:N0} validation races. Loading training races from {trainingStart:yyyy-MM-dd}",
+                9);
             var trainingRaceIds = GetRaceIds(trainingStart, validationStart.AddDays(-1));
             if (trainingRaceIds.Count == 0)
             {
                 return (false, "No eligible training data is available before the validation window.", null);
             }
+
+            report($"Found {trainingRaceIds.Count:N0} training races", 12);
 
             var validationSet = new HashSet<int>(validationRaceIds);
             var trainingSet = new HashSet<int>(trainingRaceIds);
@@ -130,9 +135,12 @@ namespace HorseRacingML.Services
             // The active model is frozen after train+dev, so its weights end
             // at TrainingEndDate. A window that starts after that date can be
             // scored directly, even if it overlaps the held-out test rows.
-            // TestEndDate is the last race in the database and made direct
-            // scoring impossible for the default window.
-            var cutoff = savedParameter.TrainingEndDate?.Date ?? savedParameter.TestEndDate?.Date;
+            // Older rows may only have TestStartDate; the day before that is
+            // the same train+dev cutoff. TestEndDate is a last-resort fallback
+            // because using it would block the whole held-out test period.
+            var cutoff = savedParameter.TrainingEndDate?.Date
+                ?? savedParameter.TestStartDate?.Date.AddDays(-1)
+                ?? savedParameter.TestEndDate?.Date;
             bool canUseSavedModel = request.UseSavedModel &&
                                     cutoff.HasValue &&
                                     validationStart > cutoff.Value;
@@ -143,44 +151,59 @@ namespace HorseRacingML.Services
             {
                 try
                 {
-                    report(
-                        $"Scoring {validationRaceIds.Count:N0} validation races with the active model",
-                        20);
-
-                    // Encode only the validation races. The feature schema is
-                    // derived from the training-only date range that produced
-                    // the saved model's schema, so the hash check remains
-                    // meaningful. The full training history is never
-                    // materialised in memory.
-                    var metadataStart = savedParameter.EarliestTrainingDate?.Date ?? trainingStart;
-                    DateTime? metadataEnd = savedParameter.DevStartDate?.Date.AddDays(-1)
-                        ?? savedParameter.TrainingEndDate?.Date
-                        ?? cutoff!.Value;
-                    var metadataRaceIds = metadataEnd < metadataStart
-                        ? new List<int>()
-                        : GetRaceIds(metadataStart, metadataEnd.Value);
-                    var metadataSet = new HashSet<int>(metadataRaceIds);
-                    if (metadataSet.Count == 0)
+                    report("Loading the active model", 14);
+                    var path = ModelArtifactStore.ResolveActivePath(_modelDirectory);
+                    TrainedModelRuntime? runtime = null;
+                    string status = "no active model artifact was found";
+                    if (!string.IsNullOrWhiteSpace(path))
+                    {
+                        runtime = TrainedModelRuntime.TryLoad(path, out status);
+                    }
+                    if (runtime is null || !runtime.IsRaceSoftmax)
                     {
                         _logger.LogInformation(
-                            "Simulator will retrain: the saved model's metadata date range was empty.");
+                            "Simulator will retrain: {Status}",
+                            runtime is null ? status : "the active model is not race-softmax");
                     }
                     else
                     {
-                        var validationDataset = _trainer.LoadEncodedTrainingDataset(
-                            includeRaceIds: validationSet,
-                            includeIdentifiers: true,
-                            requireMarketPrice: !_keepUnpricedRunners,
-                            metadataRaceIds: metadataSet,
-                            marketBlind: savedParameter.MarketBlind);
+                        // Encode only the validation races, using the saved
+                        // model's own feature schema. The training history does
+                        // not need to be replayed, and the categorical maps are
+                        // guaranteed to match the weights.
+                        var validationDataset = await RunWithHeartbeatAsync(
+                            report,
+                            $"Encoding {validationRaceIds.Count:N0} validation races",
+                            15,
+                            20,
+                            () => _trainer.LoadEncodedTrainingDataset(
+                                includeRaceIds: validationSet,
+                                includeIdentifiers: true,
+                                requireMarketPrice: !_keepUnpricedRunners,
+                                marketBlind: savedParameter.MarketBlind,
+                                metadataOverride: runtime.Model.Metadata),
+                            cancellationToken);
                         if (validationDataset.Races.Count > 0)
                         {
-                            savedModelPredicted = TryPredictWithSavedModel(
-                                validationDataset,
-                                out var predictedResult,
-                                out var predictedValues);
-                            savedResult = predictedResult;
-                            savedPredictions = predictedValues;
+                            var scoring = await RunWithHeartbeatAsync(
+                                report,
+                                $"Scoring {validationRaceIds.Count:N0} validation races with the active model",
+                                21,
+                                24,
+                                () =>
+                                {
+                                    bool success = TryPredictWithSavedModel(
+                                        runtime,
+                                        path!,
+                                        validationDataset,
+                                        out var predictedResult,
+                                        out var predictedValues);
+                                    return (success, predictedResult, predictedValues);
+                                },
+                                cancellationToken);
+                            savedModelPredicted = scoring.success;
+                            savedResult = scoring.predictedResult;
+                            savedPredictions = scoring.predictedValues;
                         }
                     }
                 }
@@ -203,22 +226,29 @@ namespace HorseRacingML.Services
                     : $"Saved model window ({validationStart:yyyy-MM-dd} → {validationEnd:yyyy-MM-dd})";
                 report(
                     $"Scored {result.ValidationExamples.Count:N0} runners with the saved model",
-                    85);
+                    86);
             }
             else
             {
                 if (request.UseSavedModel && !canUseSavedModel)
                 {
-                    var cutoffText = cutoff.HasValue
-                        ? $" (the active model's training cutoff is {cutoff.Value:yyyy-MM-dd})"
-                        : string.Empty;
-                    report(
-                        $"Window overlaps the model's training period{cutoffText}; retraining a replica",
-                        20);
+                    if (!cutoff.HasValue)
+                    {
+                        report(
+                            "The active model has no recorded training cutoff; retraining a replica",
+                            25);
+                    }
+                    else
+                    {
+                        report(
+                            $"Window overlaps the model's training period " +
+                            $"(the active model's training cutoff is {cutoff.Value:yyyy-MM-dd}); retraining a replica",
+                            25);
+                    }
                 }
                 else if (request.UseSavedModel && canUseSavedModel && !savedModelPredicted)
                 {
-                    report("Saved model could not be applied to this feature set; retraining a replica", 20);
+                    report("Saved model could not be applied to this feature set; retraining a replica", 25);
                 }
 
                 if (trainingRaceIds.Count > _maxTrainingRaces)
@@ -229,17 +259,20 @@ namespace HorseRacingML.Services
                         "Training:SimulatorMaxTrainingRaces in appsettings.", null);
                 }
 
-                report(
-                    $"Building features for {trainingRaceIds.Count:N0} training races and " +
+                var dataset = await RunWithHeartbeatAsync(
+                    report,
+                    $"Encoding features for {trainingRaceIds.Count:N0} training races and " +
                     $"{validationRaceIds.Count:N0} validation races",
-                    25);
-                var dataset = _trainer.LoadTrainingDatasetSinglePass(
-                    trainingSet,
-                    validationSet,
-                    includeIdentifiers: true,
-                    requireMarketPrice: !_keepUnpricedRunners,
-                    metadataRaceIds: trainingSet,
-                    marketBlind: savedParameter.MarketBlind);
+                    25,
+                    50,
+                    () => _trainer.LoadTrainingDatasetSinglePass(
+                        trainingSet,
+                        validationSet,
+                        includeIdentifiers: true,
+                        requireMarketPrice: !_keepUnpricedRunners,
+                        metadataRaceIds: trainingSet,
+                        marketBlind: savedParameter.MarketBlind),
+                    cancellationToken);
                 if (dataset.TrainingRaces.Count == 0 || dataset.ValidationRaces.Count == 0)
                 {
                     return (false, "The priced training or validation dataset was empty after preparation.", null);
@@ -258,15 +291,19 @@ namespace HorseRacingML.Services
 
                 trainingRaceCount = dataset.TrainingRaces.Count;
                 validationRaceCount = dataset.ValidationRaces.Count;
-                report($"Training on {dataset.TrainingRaces.Count:N0} races", 30);
-                using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                var heartbeat = RunTrainingHeartbeat(report, heartbeatCts.Token);
-                try
-                {
-                    var temperatureOverride = savedParameter.DevTemperature.HasValue
-                        ? (float)savedParameter.DevTemperature.Value
-                        : 1.0f;
-                    result = await Task.Run(() => _trainer.Train(
+                report(
+                    $"Encoded {dataset.TrainingRaces.Count:N0} training races and " +
+                    $"{dataset.ValidationRaces.Count:N0} validation races",
+                    52);
+                var temperatureOverride = savedParameter.DevTemperature.HasValue
+                    ? (float)savedParameter.DevTemperature.Value
+                    : 1.0f;
+                result = await RunWithHeartbeatAsync(
+                    report,
+                    $"Training on {dataset.TrainingRaces.Count:N0} races",
+                    55,
+                    84,
+                    () => _trainer.Train(
                         parameter,
                         0,
                         1,
@@ -276,21 +313,9 @@ namespace HorseRacingML.Services
                         earlyStopOnValidation: false,
                         blendModelWeight: savedParameter.BlendModelWeight ?? 1d,
                         blendMarketWeight: savedParameter.BlendMarketWeight ?? 0d),
-                        cancellationToken);
-                }
-                finally
-                {
-                    heartbeatCts.Cancel();
-                    try
-                    {
-                        await heartbeat;
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        // Expected when training finishes.
-                    }
-                }
+                    cancellationToken);
 
+                report("Calibrating validation probabilities", 86);
                 predictions = MarketBlendCalibration.ApplyFullField(
                     result.ValidationPredictions,
                     result.ValidationRaceIds,
@@ -300,24 +325,39 @@ namespace HorseRacingML.Services
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            report(
+            var raceSummaries = await RunWithHeartbeatAsync(
+                report,
+                $"Loading race details for {result.ValidationRaceIds.Count:N0} races",
+                88,
+                93,
+                () => _repository.GetRaceSummaries(result.ValidationRaceIds),
+                cancellationToken);
+            var snapshot = await RunWithHeartbeatAsync(
+                report,
                 $"Building snapshot from {result.ValidationExamples.Count:N0} runner predictions",
-                90);
-            var raceSummaries = _repository.GetRaceSummaries(result.ValidationRaceIds);
-            var snapshot = SimulatorSnapshotBuilder.Build(
-                result,
-                predictions,
-                raceSummaries,
-                savedParameter,
-                validationStart,
-                validationEnd,
-                windowMonths,
-                trainingRaceCount,
-                validationRaceCount,
-                source,
-                usedSavedModel);
+                94,
+                96,
+                () => SimulatorSnapshotBuilder.Build(
+                    result,
+                    predictions,
+                    raceSummaries,
+                    savedParameter,
+                    validationStart,
+                    validationEnd,
+                    windowMonths,
+                    trainingRaceCount,
+                    validationRaceCount,
+                    source,
+                    usedSavedModel),
+                cancellationToken);
 
-            var key = _store.Set(snapshot);
+            var key = await RunWithHeartbeatAsync(
+                report,
+                "Persisting the snapshot",
+                97,
+                99,
+                () => _store.Set(snapshot),
+                cancellationToken);
             report(
                 $"Snapshot ready: {snapshot.Summary.ValidationRaceCount:N0} races, " +
                 $"{snapshot.Summary.RunnerCount:N0} runners",
@@ -357,25 +397,14 @@ namespace HorseRacingML.Services
         }
 
         private bool TryPredictWithSavedModel(
+            TrainedModelRuntime runtime,
+            string path,
             HyperparameterTrainer.TrainingDataset dataset,
             out HyperparameterTrainer.TrainingResult result,
             out IReadOnlyList<float> predictions)
         {
             result = new HyperparameterTrainer.TrainingResult();
             predictions = Array.Empty<float>();
-
-            var path = ModelArtifactStore.ResolveActivePath(_modelDirectory);
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return false;
-            }
-
-            var runtime = TrainedModelRuntime.TryLoad(path, out var status);
-            if (runtime is null || !runtime.IsRaceSoftmax)
-            {
-                _logger.LogInformation("Simulator will retrain: {Status}", status);
-                return false;
-            }
 
             if (!runtime.MatchesFeatureSchema(dataset.FeatureKeys, dataset.FeatureDimensions))
             {
@@ -452,8 +481,51 @@ namespace HorseRacingML.Services
             return true;
         }
 
-        private static async Task RunTrainingHeartbeat(
+        /// <summary>
+        /// Runs a synchronous, CPU-heavy stage on the thread pool while
+        /// reporting elapsed-time heartbeats. Without this, encoding a large
+        /// history or training a replica leaves the progress bar frozen on its
+        /// previous milestone for minutes.
+        /// </summary>
+        private static async Task<T> RunWithHeartbeatAsync<T>(
             Action<string, int?> report,
+            string message,
+            int startProgress,
+            int endProgress,
+            Func<T> work,
+            CancellationToken cancellationToken)
+        {
+            report(message, startProgress);
+            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var heartbeat = RunProgressHeartbeatAsync(
+                report,
+                message,
+                startProgress,
+                endProgress,
+                heartbeatCts.Token);
+            try
+            {
+                return await Task.Run(work, cancellationToken);
+            }
+            finally
+            {
+                heartbeatCts.Cancel();
+                try
+                {
+                    await heartbeat;
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected when the stage finishes or the job is cancelled.
+                }
+            }
+        }
+
+        private static async Task RunProgressHeartbeatAsync(
+            Action<string, int?> report,
+            string message,
+            int startProgress,
+            int endProgress,
             CancellationToken cancellationToken)
         {
             var stopwatch = Stopwatch.StartNew();
@@ -461,10 +533,12 @@ namespace HorseRacingML.Services
             {
                 while (!cancellationToken.IsCancellationRequested)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
-                    var elapsed = stopwatch.Elapsed.TotalMinutes;
-                    int progress = Math.Min(80, 25 + (int)Math.Floor(elapsed * 4d));
-                    report($"Training in progress ({elapsed:0.0} min elapsed)", progress);
+                    await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+                    var elapsed = stopwatch.Elapsed;
+                    var progress = Math.Min(
+                        endProgress,
+                        startProgress + (int)(elapsed.TotalSeconds / 5));
+                    report($"{message} ({FormatElapsed(elapsed)})", progress);
                 }
             }
             catch (OperationCanceledException)
@@ -476,6 +550,11 @@ namespace HorseRacingML.Services
                 stopwatch.Stop();
             }
         }
+
+        private static string FormatElapsed(TimeSpan elapsed) =>
+            elapsed.TotalMinutes >= 1
+                ? $"{elapsed.TotalMinutes:0.0} min elapsed"
+                : $"{elapsed.TotalSeconds:0} s elapsed";
 
         private List<int> GetRaceIds(DateTime startInclusive, DateTime endInclusive)
         {

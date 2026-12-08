@@ -8,6 +8,7 @@ using System.Text.RegularExpressions;
 using HorseRacingML.Data;
 using HorseRacingML.Models;
 using HorseRacingML.Services;
+using HtmlAgilityPack;
 
 namespace HorseRacingML.Scraping
 {
@@ -67,7 +68,8 @@ namespace HorseRacingML.Scraping
             int parallelism = 16,
             bool force = false,
             bool priceDataOnly = false,
-            bool marketMovementOnly = false)
+            bool marketMovementOnly = false,
+            bool distanceBeatenOnly = false)
         {
             var today = DateTime.Today;
             if (newestDate > today) newestDate = today;
@@ -99,7 +101,7 @@ namespace HorseRacingML.Scraping
                 {
                     try
                     {
-                        var (races, runners) = ScrapeDay(date, priceDataOnly, marketMovementOnly);
+                        var (races, runners) = ScrapeDay(date, priceDataOnly, marketMovementOnly, distanceBeatenOnly);
                         Interlocked.Add(ref totalRaces, races);
                         Interlocked.Add(ref totalRunners, runners);
                     }
@@ -130,7 +132,8 @@ namespace HorseRacingML.Scraping
         private (int races, int runners) ScrapeDay(
             DateTime date,
             bool priceDataOnly = false,
-            bool marketMovementOnly = false)
+            bool marketMovementOnly = false,
+            bool distanceBeatenOnly = false)
         {
             var dayUrl = $"https://www.sportinglife.com/racing/results/{date:yyyy-MM-dd}";
             var html = GetWithRetry(dayUrl);
@@ -147,6 +150,17 @@ namespace HorseRacingML.Scraping
                 urls.Add(url);
             }
 
+            // Older result pages (2015 and earlier) do not render race links in
+            // the HTML, but the day JSON still lists every race. Build the same
+            // route from the race summary id and the course name.
+            if (urls.Count == 0)
+            {
+                foreach (var url in BuildUrlsFromDayJson(html, date))
+                {
+                    urls.Add(url);
+                }
+            }
+
             var races = 0;
             var runners = 0;
             foreach (var url in urls)
@@ -156,7 +170,7 @@ namespace HorseRacingML.Scraping
                 {
                     try
                     {
-                        inserted = ScrapeRace(url, priceDataOnly, marketMovementOnly);
+                        inserted = ScrapeRace(url, priceDataOnly, marketMovementOnly, distanceBeatenOnly);
                         break;
                     }
                     catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 1205 && attempt < 2)
@@ -185,7 +199,8 @@ namespace HorseRacingML.Scraping
         private int ScrapeRace(
             string url,
             bool priceDataOnly = false,
-            bool marketMovementOnly = false)
+            bool marketMovementOnly = false,
+            bool distanceBeatenOnly = false)
         {
             var html = GetWithRetry(url);
             if (html == null) return 0;
@@ -217,7 +232,7 @@ namespace HorseRacingML.Scraping
             var actualOff = RaceResultsScraper.ParseClockTime(Str(summary, "off_time"));
 
             var courseId = _repo.InsertCourse(new Course { Name = courseName });
-            var raceId = _repo.InsertRace(new Race
+            var race = new Race
             {
                 CourseId = courseId,
                 RaceDate = raceDate,
@@ -238,7 +253,29 @@ namespace HorseRacingML.Scraping
                 Purse = ParsePurse(raceElement),
                 Source = "SportingLife",
                 SourceRaceId = Truncate(url, 128)
-            });
+            };
+
+            int raceId;
+            if (priceDataOnly || marketMovementOnly || distanceBeatenOnly)
+            {
+                // Update-only passes must not insert a second header. Pre-2017
+                // archives store local off-times while 2017+ stores UTC, so the
+                // existing race is resolved by title and either time convention.
+                raceId = _repo.FindRaceId(race);
+                if (raceId <= 0)
+                {
+                    return 0;
+                }
+
+                if (priceDataOnly)
+                {
+                    _repo.UpdateRaceMetadata(raceId, race);
+                }
+            }
+            else
+            {
+                raceId = _repo.InsertRace(race);
+            }
 
             if (!raceElement.TryGetProperty("rides", out var ridesElement) || ridesElement.ValueKind != JsonValueKind.Array) return 0;
 
@@ -282,6 +319,7 @@ namespace HorseRacingML.Scraping
                     Trainer = CleanName(trainer.ValueKind == JsonValueKind.Object ? Str(trainer, "name") : null),
                     Jockey = CleanName(jockey.ValueKind == JsonValueKind.Object ? Str(jockey, "name") : null),
                     Cloth = Int(ride, "cloth_number"),
+                    Draw = Int(ride, "draw_number"),
                     OfficialRating = Int(ride, "official_rating"),
                     Headgear = NamedArray(ride, "headgear"),
                     Medication = NamedArray(ride, "medication"),
@@ -339,7 +377,7 @@ namespace HorseRacingML.Scraping
                     TrainerId = string.IsNullOrWhiteSpace(ride.Trainer) ? null : (short)ResolveCachedId(_trainerIds, ride.Trainer, () => _repo.InsertTrainer(new Trainer { Name = ride.Trainer })),
                     JockeyId = string.IsNullOrWhiteSpace(ride.Jockey) ? null : (short)ResolveCachedId(_jockeyIds, ride.Jockey, () => _repo.InsertJockey(new Jockey { Name = ride.Jockey })),
                     SaddleclothNumber = ride.Cloth.HasValue ? (byte?)Math.Min(ride.Cloth.Value, byte.MaxValue) : null,
-                    Draw = null,
+                    Draw = ride.Draw is > 0 and <= byte.MaxValue ? (byte?)ride.Draw.Value : null,
                     Age = ride.Age.HasValue ? (byte?)Math.Min(ride.Age.Value, byte.MaxValue) : null,
                     WeightLbs = weightLbs,
                     WeightText = weightText,
@@ -367,7 +405,12 @@ namespace HorseRacingML.Scraping
             }
 
             if (results.Count == 0) return 0;
-            if (marketMovementOnly)
+            if (distanceBeatenOnly)
+            {
+                ApplyDistanceBeaten(html, results);
+                _repo.BulkUpdateDistanceBeaten(results);
+            }
+            else if (marketMovementOnly)
             {
                 _repo.BulkUpdateMarketMovement(results);
             }
@@ -380,6 +423,149 @@ namespace HorseRacingML.Scraping
                 _repo.BulkInsertRunnerResults(results);
             }
             return results.Count;
+        }
+
+        private static void ApplyDistanceBeaten(string html, List<RunnerResult> results)
+        {
+            if (string.IsNullOrWhiteSpace(html) || results.Count == 0)
+            {
+                return;
+            }
+
+            var document = new HtmlDocument();
+            document.LoadHtml(html);
+            var rows = document.DocumentNode.SelectNodes(
+                "//div[contains(@class,'ResultRunner__StyledResultRunnerWrapper')]");
+            if (rows is null)
+            {
+                return;
+            }
+
+            var byCloth = new Dictionary<byte, (string? Text, decimal? Lengths)>();
+            foreach (var row in rows)
+            {
+                var clothText = CleanHtmlText(row.SelectSingleNode(".//*[@data-testid='saddle-cloth-no']")?.InnerText);
+                if (!byte.TryParse(clothText, out var cloth))
+                {
+                    continue;
+                }
+
+                var beatenText = CleanHtmlText(row.SelectSingleNode(".//*[contains(@class,'StyledFinishDistance')]")?.InnerText);
+                if (string.IsNullOrWhiteSpace(beatenText))
+                {
+                    continue;
+                }
+
+                // The rendered page puts a space between the whole number and
+                // the vulgar fraction ("2 ¼"), which decimal.TryParse rejects.
+                var normalizedBeaten = Regex.Replace(
+                    beatenText,
+                    @"(?<=\d)\s+(?=[¼½¾])",
+                    string.Empty);
+                var lengths = RaceResultsScraper.ParseBeatenLengths(
+                    Regex.Replace(normalizedBeaten, @"\blengths?\b", "", RegexOptions.IgnoreCase).Trim());
+                byCloth[cloth] = (beatenText, lengths);
+            }
+
+            if (byCloth.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var result in results)
+            {
+                if (!result.SaddleclothNumber.HasValue ||
+                    !byCloth.TryGetValue(result.SaddleclothNumber.Value, out var beaten))
+                {
+                    continue;
+                }
+
+                result.DistanceBeatenText = beaten.Text;
+                result.DistanceBeatenLengths = beaten.Lengths;
+            }
+        }
+
+        private static string CleanHtmlText(string? value)
+            => string.IsNullOrWhiteSpace(value)
+                ? string.Empty
+                : Regex.Replace(WebUtility.HtmlDecode(value), @"\s+", " ").Trim();
+
+        private static IEnumerable<string> BuildUrlsFromDayJson(string html, DateTime date)
+        {
+            var match = NextDataRegex.Match(html);
+            if (!match.Success)
+            {
+                yield break;
+            }
+
+            using var document = JsonDocument.Parse(match.Groups[1].Value);
+            var root = document.RootElement;
+            if (!root.TryGetProperty("props", out var props) ||
+                !props.TryGetProperty("pageProps", out var pageProps) ||
+                !pageProps.TryGetProperty("meetings", out var meetings) ||
+                meetings.ValueKind != JsonValueKind.Array)
+            {
+                yield break;
+            }
+
+            foreach (var meeting in meetings.EnumerateArray())
+            {
+                if (!meeting.TryGetProperty("races", out var races) ||
+                    races.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (var race in races.EnumerateArray())
+                {
+                    var raceDateText = Str(race, "date");
+                    if (!DateTime.TryParseExact(
+                            raceDateText,
+                            "yyyy-MM-dd",
+                            CultureInfo.InvariantCulture,
+                            DateTimeStyles.None,
+                            out var raceDate) ||
+                        raceDate.Date != date.Date)
+                    {
+                        continue;
+                    }
+
+                    var country = Str(race, "country_short_name");
+                    if (!string.IsNullOrWhiteSpace(country) &&
+                        !country.Equals("UK", StringComparison.OrdinalIgnoreCase) &&
+                        !country.Equals("GB", StringComparison.OrdinalIgnoreCase) &&
+                        !country.Equals("IRE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var courseName = Str(race, "course_name");
+                    var courseSlug = SlugifyCourse(courseName);
+                    if (courseSlug.Length == 0 ||
+                        !race.TryGetProperty("race_summary_reference", out var reference) ||
+                        !reference.TryGetProperty("id", out var idElement) ||
+                        !idElement.TryGetInt64(out var raceId))
+                    {
+                        continue;
+                    }
+
+                    yield return $"https://www.sportinglife.com/racing/results/{date:yyyy-MM-dd}/{courseSlug}/{raceId}/race";
+                }
+            }
+        }
+
+        private static string SlugifyCourse(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            var text = Regex.Replace(value, @"\s*[\(\[][^\)\]]*[\)\]]", string.Empty)
+                .Trim()
+                .ToLowerInvariant();
+            var slug = Regex.Replace(text, @"[^a-z0-9]+", "-").Trim('-');
+            return slug;
         }
 
         private string? GetWithRetry(string url)
@@ -572,6 +758,7 @@ namespace HorseRacingML.Scraping
             public string Trainer { get; set; } = string.Empty;
             public string Jockey { get; set; } = string.Empty;
             public int? Cloth { get; set; }
+            public int? Draw { get; set; }
             public int? OfficialRating { get; set; }
             public string? Headgear { get; set; }
             public string? Medication { get; set; }

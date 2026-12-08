@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime;
 using HorseRacingML.Data;
 using HorseRacingML.Models;
 using Microsoft.Extensions.Configuration;
@@ -338,9 +339,21 @@ namespace HorseRacingML.ML
                 });
 
                 // Each row holds its own feature-vector copy for the duration
-                // of the training call. Release it before building the next one.
+                // of the training call. Clear the local views before collecting:
+                // they would otherwise keep the just-finished dense copy alive
+                // while the next candidate allocates one. Compact the LOH so the
+                // freed segments are returned to the OS rather than reused only
+                // for this process.
+                subset = null!;
+                devView = null!;
+                testView = null!;
+                devResult = null!;
+                testResult = null!;
+                GCSettings.LargeObjectHeapCompactionMode =
+                    GCLargeObjectHeapCompactionMode.CompactOnce;
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
+                GC.Collect();
             }
 
             var baseline = rows.First();
@@ -390,8 +403,89 @@ namespace HorseRacingML.ML
 
         internal static HyperparameterTrainer.TrainingDataset SubsetFeatures(
             HyperparameterTrainer.TrainingDataset source,
-            IList<string> keys)
+            IList<string> keys,
+            bool allowSharedSource = true,
+            bool allowProjection = false)
         {
+            if (allowSharedSource &&
+                keys.Count == source.FeatureKeys.Count &&
+                keys.SequenceEqual(source.FeatureKeys, StringComparer.OrdinalIgnoreCase))
+            {
+                // The caller already has exactly these columns in this order.
+                // Returning the source avoids a second multi-gigabyte dense
+                // copy of every encoded feature vector.
+                return source;
+            }
+
+            if (allowSharedSource &&
+                allowProjection &&
+                source.FeatureIndices is null)
+            {
+                var requestedKeys = keys
+                    .Where(key => !string.IsNullOrWhiteSpace(key))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (requestedKeys.Count > 0 &&
+                    requestedKeys.All(source.FeatureDimensions.ContainsKey))
+                {
+                    // Project the requested columns lazily. The runner feature
+                    // vectors stay shared with the source dataset, so a
+                    // drop-one sweep does not allocate another full copy of
+                    // the encoded matrix for every candidate.
+                    var projectedSourceOffsets = new Dictionary<string, int>(
+                        StringComparer.OrdinalIgnoreCase);
+                    int projectedSourceOffset = 0;
+                    foreach (var key in source.FeatureKeys)
+                    {
+                        projectedSourceOffsets[key] = projectedSourceOffset;
+                        projectedSourceOffset += source.FeatureDimensions[key];
+                    }
+
+                    var projectedDimensions = new Dictionary<string, int>(
+                        StringComparer.OrdinalIgnoreCase);
+                    var projectedStringMaps = new Dictionary<string, Dictionary<string, int>>(
+                        StringComparer.OrdinalIgnoreCase);
+                    int projectedFeatureCount = 0;
+                    foreach (var key in requestedKeys)
+                    {
+                        int dimension = source.FeatureDimensions[key];
+                        projectedDimensions[key] = dimension;
+                        projectedFeatureCount += dimension;
+                        if (source.StringMaps.TryGetValue(key, out var map))
+                        {
+                            projectedStringMaps[key] = map;
+                        }
+                    }
+
+                    var projection = new int[projectedFeatureCount];
+                    int targetOffset = 0;
+                    foreach (var key in requestedKeys)
+                    {
+                        int dimension = projectedDimensions[key];
+                        int projectedSourceOffsetForKey = projectedSourceOffsets[key];
+                        for (int i = 0; i < dimension; i++)
+                        {
+                            projection[targetOffset + i] = projectedSourceOffsetForKey + i;
+                        }
+
+                        targetOffset += dimension;
+                    }
+
+                    return new HyperparameterTrainer.TrainingDataset(
+                        source.TrainingRaces,
+                        source.ValidationRaces,
+                        requestedKeys,
+                        projectedDimensions,
+                        projectedStringMaps,
+                        new NormalizationParameters
+                        {
+                            Mean = new float[projectedFeatureCount],
+                            StdDev = Enumerable.Repeat(1f, projectedFeatureCount).ToArray()
+                        },
+                        projection);
+                }
+            }
+
             var sourceOffsets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             int sourceOffset = 0;
             foreach (var key in source.FeatureKeys)

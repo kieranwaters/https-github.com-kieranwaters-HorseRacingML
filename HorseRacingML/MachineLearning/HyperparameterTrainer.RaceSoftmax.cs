@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -59,6 +60,7 @@ namespace HorseRacingML.ML
             bool useLogProbOffset = string.Equals(marketOffsetMode, "LogProb", StringComparison.OrdinalIgnoreCase);
 
             int featureCount = dataset.FeatureCount;
+            int[]? featureIndices = dataset.FeatureIndices;
             bool[]? marketFeatureMask = null;
             if (marketBlind)
             {
@@ -90,7 +92,12 @@ namespace HorseRacingML.ML
             var trainFlatStarts = BuildFlatStarts(trainRaces);
             var valFlatStarts = BuildFlatStarts(valRaces);
 
-            ComputeNormalization(trainExamples, featureCount, out var means, out var stdDevs);
+            ComputeNormalization(
+                trainExamples,
+                featureCount,
+                featureIndices,
+                out var means,
+                out var stdDevs);
 
             var graph = tf.Graph().as_default();
             try { tf.set_random_seed(seed); } catch { }
@@ -291,6 +298,8 @@ namespace HorseRacingML.ML
             int bestEpoch = -1;
             NDArray[]? bestVariableValues = null;
             double validationTemperature = 1.0;
+            long batchTicks = 0;
+            long runTicks = 0;
 
             try
             {
@@ -307,31 +316,60 @@ namespace HorseRacingML.ML
                     cancellationToken.ThrowIfCancellationRequested();
                     var order = Enumerable.Range(0, trainRaces.Count).ToArray();
                     ShuffleIndices(order, rnd);
+                    int batchCount = (order.Length + raceBatchSize - 1) / raceBatchSize;
+                    if (batchCount == 0)
+                    {
+                        continue;
+                    }
 
-                    for (int start = 0; start < order.Length; start += raceBatchSize)
+                    RaceBatchData BuildBatch(int batchIndex)
+                    {
+                        int start = batchIndex * raceBatchSize;
+                        int raceCount = Math.Min(raceBatchSize, order.Length - start);
+                        var buildStarted = Stopwatch.StartNew();
+                        try
+                        {
+                            return BuildRaceBatch(
+                                trainRaces,
+                                order,
+                                start,
+                                raceCount,
+                                featureCount,
+                                featureIndices,
+                                means,
+                                stdDevs,
+                                trainFlatStarts,
+                                includeFlatIndices: false,
+                                useLogProbOffset,
+                                referenceDate: recencyReferenceDate,
+                                recencyHalfLifeDays: _recencyHalfLifeDays,
+                                marketFeatureMask: marketFeatureMask);
+                        }
+                        finally
+                        {
+                            buildStarted.Stop();
+                            Interlocked.Add(ref batchTicks, buildStarted.ElapsedTicks);
+                        }
+                    }
+
+                    var batch = _batchPrefetch ? BuildBatch(0) : null!;
+                    Task<RaceBatchData>? nextBatch = null;
+                    for (int batchIndex = 0; batchIndex < batchCount; batchIndex++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        int raceCount = Math.Min(raceBatchSize, order.Length - start);
-                        if (raceCount <= 0)
+                        if (!_batchPrefetch)
                         {
-                            continue;
+                            batch = BuildBatch(batchIndex);
+                        }
+                        else if (batchIndex + 1 < batchCount)
+                        {
+                            int nextBatchIndex = batchIndex + 1;
+                            nextBatch = Task.Run(
+                                () => BuildBatch(nextBatchIndex),
+                                cancellationToken);
                         }
 
-                        var batch = BuildRaceBatch(
-                            trainRaces,
-                            order,
-                            start,
-                            raceCount,
-                            featureCount,
-                            means,
-                            stdDevs,
-                            trainFlatStarts,
-                            includeFlatIndices: false,
-                            useLogProbOffset,
-                            referenceDate: recencyReferenceDate,
-                            recencyHalfLifeDays: _recencyHalfLifeDays,
-                            marketFeatureMask: marketFeatureMask);
-
+                        var runStarted = Stopwatch.StartNew();
                         sess.run(
                             optimizer,
                             new FeedItem(x, np.array(batch.Features, dtype: tf.float32)),
@@ -342,6 +380,14 @@ namespace HorseRacingML.ML
                             new FeedItem(finishTarget, np.array(batch.FinishTargets, dtype: tf.float32)),
                             new FeedItem(finishMask, np.array(batch.FinishMask, dtype: tf.float32)),
                             new FeedItem(batchShape, np.array(new[] { batch.RaceCount, batch.MaxRunners }, dtype: tf.int32)));
+                        runStarted.Stop();
+                        Interlocked.Add(ref runTicks, runStarted.ElapsedTicks);
+
+                        if (nextBatch is not null)
+                        {
+                            batch = nextBatch.GetAwaiter().GetResult();
+                            nextBatch = null;
+                        }
                     }
 
                     bool shouldLog = ((epoch + 1) % _evaluationFrequency == 0) || epoch == epochCount - 1;
@@ -358,6 +404,7 @@ namespace HorseRacingML.ML
                             valFlatStarts,
                             valPreds,
                             featureCount,
+                            featureIndices,
                             means,
                             stdDevs,
                             evalRaceBatchSize,
@@ -423,6 +470,7 @@ namespace HorseRacingML.ML
                     trainFlatStarts,
                     trainPreds,
                     featureCount,
+                    featureIndices,
                     means,
                     stdDevs,
                     evalRaceBatchSize,
@@ -444,6 +492,7 @@ namespace HorseRacingML.ML
                         valFlatStarts,
                         valPreds,
                         featureCount,
+                        featureIndices,
                         means,
                         stdDevs,
                         evalRaceBatchSize,
@@ -470,6 +519,14 @@ namespace HorseRacingML.ML
             {
                 HyperparameterFailed(param, ex);
                 throw;
+            }
+
+            if (_profileTraining)
+            {
+                Console.WriteLine(
+                    $"[profile] batch build {batchTicks / (double)Stopwatch.Frequency:F1}s, " +
+                    $"train run {runTicks / (double)Stopwatch.Frequency:F1}s, " +
+                    $"prefetch {(_batchPrefetch ? "on" : "off")}");
             }
 
             var trainMetrics = RaceMetrics.Compute(trainRaceIds, trainPreds, trainLabels);
@@ -620,6 +677,7 @@ namespace HorseRacingML.ML
         private static void ComputeNormalization(
             IReadOnlyList<RunnerExample> examples,
             int featureCount,
+            int[]? featureIndices,
             out float[] means,
             out float[] stdDevs)
         {
@@ -636,20 +694,22 @@ namespace HorseRacingML.ML
 
             for (int j = 0; j < featureCount; j++)
             {
+                int sourceIndex = featureIndices is null ? j : featureIndices[j];
                 double sum = 0;
                 for (int i = 0; i < examples.Count; i++)
                 {
-                    sum += examples[i].Features[j];
+                    sum += examples[i].Features[sourceIndex];
                 }
                 means[j] = (float)(sum / examples.Count);
             }
 
             for (int j = 0; j < featureCount; j++)
             {
+                int sourceIndex = featureIndices is null ? j : featureIndices[j];
                 double variance = 0;
                 for (int i = 0; i < examples.Count; i++)
                 {
-                    double diff = examples[i].Features[j] - means[j];
+                    double diff = examples[i].Features[sourceIndex] - means[j];
                     variance += diff * diff;
                 }
                 stdDevs[j] = (float)Math.Sqrt(variance / examples.Count);
@@ -666,6 +726,7 @@ namespace HorseRacingML.ML
             int orderStart,
             int raceCount,
             int featureCount,
+            int[]? featureIndices,
             float[] means,
             float[] stdDevs,
             int[] flatStarts,
@@ -717,7 +778,8 @@ namespace HorseRacingML.ML
                     var runner = race.Runners[k];
                     for (int j = 0; j < featureCount; j++)
                     {
-                        float normalized = (runner.Features[j] - means[j]) / stdDevs[j];
+                        int sourceIndex = featureIndices is null ? j : featureIndices[j];
+                        float normalized = (runner.Features[sourceIndex] - means[j]) / stdDevs[j];
                         if (marketFeatureMask is not null && marketFeatureMask[j])
                         {
                             // A market-blind ensemble member must not see the
@@ -761,6 +823,7 @@ namespace HorseRacingML.ML
             int[] flatStarts,
             float[] destination,
             int featureCount,
+            int[]? featureIndices,
             float[] means,
             float[] stdDevs,
             int raceBatchSize,
@@ -782,6 +845,7 @@ namespace HorseRacingML.ML
                     start,
                     raceCount,
                     featureCount,
+                    featureIndices,
                     means,
                     stdDevs,
                     flatStarts,

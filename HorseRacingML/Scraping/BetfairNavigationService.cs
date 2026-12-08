@@ -27,7 +27,7 @@ namespace HorseRacingML.Scraping
         private readonly string _modelDirectory;
         private static readonly Regex NonNumericCharactersRegex = new("[^0-9.,-]", RegexOptions.Compiled);
 
-        public BetfairNavigationService(IConfiguration config)
+        public BetfairNavigationService(IConfiguration config, string? downloadDirectory = null)
         {
             _username = config["Betfair:Username"] ?? string.Empty;
             _password = config["Betfair:Password"] ?? string.Empty;
@@ -54,6 +54,15 @@ namespace HorseRacingML.Scraping
                 "--disable-gpu",
                 "--no-sandbox",
                 "--disable-dev-shm-usage");
+
+            if (!string.IsNullOrWhiteSpace(downloadDirectory))
+            {
+                Directory.CreateDirectory(downloadDirectory);
+                options.AddUserProfilePreference("download.default_directory", downloadDirectory);
+                options.AddUserProfilePreference("download.prompt_for_download", false);
+                options.AddUserProfilePreference("download.directory_upgrade", true);
+                options.AddUserProfilePreference("safebrowsing.enabled", true);
+            }
 
             _driver = new ChromeDriver(options);
         }

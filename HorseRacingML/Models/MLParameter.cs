@@ -104,5 +104,13 @@ namespace HorseRacingML.Models
         public string? FeatureSchemaHash { get; set; }
         public int? EnsembleSize { get; set; }
         public bool? IsActive { get; set; }
+
+        // Multi-seed benchmark provenance. ExperimentKey groups the per-seed
+        // rows for one baseline/ablation sweep; DroppedFeatures records the
+        // exact columns removed when SelectedOn is "Ablation".
+        public Guid? ExperimentKey { get; set; }
+        public string? DroppedFeatures { get; set; }
+        public int? FeatureKeyCount { get; set; }
+        public int? FeatureCount { get; set; }
     }
 }

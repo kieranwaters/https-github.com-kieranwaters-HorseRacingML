@@ -34,15 +34,61 @@ namespace HorseRacingML.Services
                 throw new InvalidOperationException("The active model has no field-calibration buckets.");
             }
 
+            if (string.IsNullOrWhiteSpace(parameter.ModelHash))
+            {
+                throw new InvalidOperationException(
+                    "The model being calibrated has no artifact hash; the snapshot cannot be attributed safely.");
+            }
+
             var snapshot = store.Get()
                 ?? throw new InvalidOperationException("No simulator snapshot is available.");
+            var summary = snapshot.Summary;
+            string source = summary.Source ?? string.Empty;
+
+            // Legacy snapshots did not record prediction/calibration provenance
+            // separately. Only a snapshot that was never calibrated can still
+            // be treated as if ModelHash described its predictions.
+            bool legacyAlreadyCalibrated =
+                string.IsNullOrWhiteSpace(summary.PredictionsModelHash) &&
+                string.IsNullOrWhiteSpace(summary.CalibrationModelHash) &&
+                source.Contains("field-calibrated", StringComparison.OrdinalIgnoreCase);
+
+            string? predictionsHash = summary.PredictionsModelHash;
+            if (string.IsNullOrWhiteSpace(predictionsHash) &&
+                !legacyAlreadyCalibrated &&
+                string.IsNullOrWhiteSpace(summary.CalibrationModelHash))
+            {
+                predictionsHash = summary.ModelHash;
+            }
+
+            if (legacyAlreadyCalibrated)
+            {
+                throw new InvalidOperationException(
+                    "This legacy snapshot was already field-calibrated but does not record which model produced its predictions. " +
+                    "Rebuild the snapshot from the active artifact instead of applying calibration again.");
+            }
+
+            if (string.IsNullOrWhiteSpace(predictionsHash))
+            {
+                throw new InvalidOperationException(
+                    "This snapshot does not record which artifact produced its runner probabilities. " +
+                    "Rebuild the snapshot from the active model before applying calibration.");
+            }
+
+            if (!string.Equals(predictionsHash, parameter.ModelHash, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"The snapshot predictions were produced by model {Shorten(predictionsHash)}, but the calibration is for model " +
+                    $"{Shorten(parameter.ModelHash)}. Rebuild the snapshot from the active artifact instead of patching it across models.");
+            }
+
             if (string.Equals(
-                    snapshot.Summary.ModelHash,
+                    summary.CalibrationModelHash,
                     parameter.ModelHash,
                     StringComparison.OrdinalIgnoreCase))
             {
-                log($"[simulator-cal] snapshot {snapshot.Summary.Key} already uses the calibrated model hash; nothing to do.");
-                return snapshot.Summary.Key;
+                log($"[simulator-cal] snapshot {summary.Key} is already calibrated with model {Shorten(parameter.ModelHash)}; nothing to do.");
+                return summary.Key;
             }
 
             int races = 0;
@@ -92,6 +138,7 @@ namespace HorseRacingML.Services
                 : $"{previousSource} + field-calibrated";
             snapshot.Summary.ModelArtifact = parameter.ModelArtifact;
             snapshot.Summary.ModelHash = parameter.ModelHash;
+            snapshot.Summary.CalibrationModelHash = parameter.ModelHash;
             snapshot.Summary.FeatureSchemaHash = parameter.FeatureSchemaHash
                 ?? snapshot.Summary.FeatureSchemaHash;
             snapshot.Summary.CreatedUtc = DateTime.UtcNow;
@@ -102,6 +149,9 @@ namespace HorseRacingML.Services
                 $"{runners:N0} runners; published snapshot {key}");
             return key;
         }
+
+        private static string Shorten(string? hash) =>
+            string.IsNullOrWhiteSpace(hash) ? "(none)" : hash[..Math.Min(12, hash.Length)];
 
         private static bool ApplyRace(
             IReadOnlyList<SimulatorRunnerRow> raceRunners,

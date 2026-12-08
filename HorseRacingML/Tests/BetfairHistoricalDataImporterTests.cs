@@ -45,8 +45,6 @@ namespace HorseRacingML.Tests
             Assert.Equal(150m, alpha.TradedVolume);
             Assert.Equal(2.7m, alpha.ProjectedSp);
             Assert.Equal(2.6m, alpha.Bsp);
-            Assert.Equal(50m, alpha.AvailableToBack);
-            Assert.Equal(40m, alpha.AvailableToLay);
 
             var beta = Assert.Single(market.Runners, runner => runner.SelectionId == 222);
             Assert.Equal(4.0m, beta.PreOffHigh);
@@ -145,8 +143,7 @@ namespace HorseRacingML.Tests
                 Assert.True(race.BetfairBspReconciled);
 
                 var runners = connection.Query<ImportedRunnerRow>(
-                    @"SELECT h.Name, rr.BetfairSP, rr.BetfairPreOffHigh, rr.BetfairPreOffLow,
-                             rr.BetfairTradedVolume
+                    @"SELECT h.Name, rr.BetfairSP, rr.BetfairPreOffHigh, rr.BetfairPreOffLow
                       FROM dbo.RunnerResult rr
                       JOIN dbo.Horse h ON h.HorseId = rr.HorseId
                       WHERE rr.RaceId = @RaceId
@@ -157,11 +154,9 @@ namespace HorseRacingML.Tests
                 Assert.Equal(2.6m, alpha.BetfairSP);
                 Assert.Equal(3.0m, alpha.BetfairPreOffHigh);
                 Assert.Equal(2.5m, alpha.BetfairPreOffLow);
-                Assert.Equal(150m, alpha.BetfairTradedVolume);
 
                 var beta = Assert.Single(runners, runner => runner.Name == "Beta");
                 Assert.Equal(4.1m, beta.BetfairSP);
-                Assert.Equal(200m, beta.BetfairTradedVolume);
             }
             catch (SqlException)
             {
@@ -191,7 +186,6 @@ namespace HorseRacingML.Tests
             public decimal? BetfairSP { get; set; }
             public decimal? BetfairPreOffHigh { get; set; }
             public decimal? BetfairPreOffLow { get; set; }
-            public decimal? BetfairTradedVolume { get; set; }
         }
 
         private static void DropDatabase(string? baseConnectionString, string databaseName)

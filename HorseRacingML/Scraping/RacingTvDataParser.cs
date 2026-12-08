@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using HorseRacingML.Models;
 
 namespace HorseRacingML.Scraping
@@ -108,7 +109,18 @@ namespace HorseRacingML.Scraping
                 return null;
             }
 
-            var targetTime = startTime.UtcDateTime.TimeOfDay;
+            // The result scraper stores scheduled times as UTC for 2017+ but
+            // the older archive is local wall-clock time. Compare against both
+            // interpretations and keep the closest candidate, otherwise a BST
+            // meeting matches the race an hour later and imports the wrong
+            // prize/class.
+            var targetTimes = new[]
+                {
+                    startTime.UtcDateTime.TimeOfDay,
+                    startTime.DateTime.TimeOfDay
+                }
+                .Distinct()
+                .ToArray();
             RaceBackfillCandidate? bestByTime = null;
             double bestSeconds = double.MaxValue;
             foreach (var candidate in courseMatches)
@@ -118,16 +130,18 @@ namespace HorseRacingML.Scraping
                     continue;
                 }
 
-                double difference = Math.Abs((candidate.ScheduledOff.Value - targetTime).TotalSeconds);
-                if (difference < bestSeconds)
+                foreach (var targetTime in targetTimes)
                 {
-                    bestSeconds = difference;
-                    bestByTime = candidate;
+                    double difference = Math.Abs((candidate.ScheduledOff.Value - targetTime).TotalSeconds);
+                    if (difference < bestSeconds)
+                    {
+                        bestSeconds = difference;
+                        bestByTime = candidate;
+                    }
                 }
             }
 
-            // Scheduled times are stored as UTC by the result scraper. A
-            // small tolerance absorbs the usual race-day drift without
+            // A small tolerance absorbs the usual race-day drift without
             // allowing two races at the same meeting to collide.
             if (bestByTime is not null && bestSeconds <= 8 * 60)
             {
@@ -143,6 +157,21 @@ namespace HorseRacingML.Scraping
                 if (titleMatches.Count == 1)
                 {
                     return titleMatches[0];
+                }
+            }
+
+            // Older rows often carry an empty "(...)" suffix while the source
+            // has "(Listed)"/"(Group 2)". Ignore bracketed qualifiers only if
+            // that leaves a single unambiguous candidate.
+            string looseTitle = NormalizeTitleLoose(title);
+            if (looseTitle.Length > 0)
+            {
+                var looseMatches = courseMatches
+                    .Where(candidate => NormalizeTitleLoose(candidate.Title) == looseTitle)
+                    .ToList();
+                if (looseMatches.Count == 1)
+                {
+                    return looseMatches[0];
                 }
             }
 
@@ -201,6 +230,13 @@ namespace HorseRacingML.Scraping
                 .ToList();
             return string.Join(" ", words);
         }
+
+        private static readonly Regex TitleBracket = new(
+            @"\s*[\(\[][^\)\]]*[\)\]]",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        public static string NormalizeTitleLoose(string? value)
+            => NormalizeTitle(TitleBracket.Replace(value ?? string.Empty, " "));
 
         public static string NormalizeTitle(string? value)
         {

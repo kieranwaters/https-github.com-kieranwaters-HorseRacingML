@@ -18,6 +18,12 @@ namespace HorseRacingML.ML
         public int TrainRaces { get; init; }
         public int DevRaces { get; init; }
         public int TestRaces { get; init; }
+        public DateTime? TrainStartDate { get; init; }
+        public DateTime? TrainEndDate { get; init; }
+        public DateTime? DevStartDate { get; init; }
+        public DateTime? DevEndDate { get; init; }
+        public DateTime? TestStartDate { get; init; }
+        public DateTime? TestEndDate { get; init; }
         public int TrainRows { get; init; }
         public int DevRows { get; init; }
         public int TestRows { get; init; }
@@ -142,9 +148,36 @@ namespace HorseRacingML.ML
             trainDevRaceIds.UnionWith(devRaceIds);
             var allIncluded = new HashSet<int>(allRaceIds);
 
+            // Persist the split dates with the model row. Without these the
+            // simulator cannot tell whether a window can be scored by the saved
+            // weights or whether a replica has to be retrained, so every
+            // --train-best model would fall back to a full-history retrain.
+            DateTime? trainStartDate = allRaceIds.Count > 0
+                ? repository.GetRaceDate(allRaceIds[0])
+                : null;
+            DateTime? trainEndDate = devStartIndex > 0
+                ? repository.GetRaceDate(allRaceIds[devStartIndex - 1])
+                : null;
+            DateTime? devStartDate = devCount > 0
+                ? repository.GetRaceDate(allRaceIds[devStartIndex])
+                : null;
+            DateTime? devEndDate = devCount > 0
+                ? repository.GetRaceDate(allRaceIds[testStartIndex - 1])
+                : null;
+            DateTime? testStartDate = testCount > 0
+                ? repository.GetRaceDate(allRaceIds[testStartIndex])
+                : null;
+            DateTime? testEndDate = testCount > 0
+                ? repository.GetRaceDate(allRaceIds[^1])
+                : null;
+
             var featureBlocks = FeatureBlockNames.Format(trainer.EnabledFeatureBlocks);
             log($"[benchmark] parameter {reference.Id}: feature blocks {featureBlocks}");
             log($"[benchmark] split: train={trainingRaceIds.Count}, dev={devRaceIds.Count}, test={testRaceIds.Count} races");
+            log(
+                $"[benchmark] split dates: train {trainStartDate:yyyy-MM-dd}→{trainEndDate:yyyy-MM-dd}, " +
+                $"dev {devStartDate:yyyy-MM-dd}→{devEndDate:yyyy-MM-dd}, " +
+                $"test {testStartDate:yyyy-MM-dd}→{testEndDate:yyyy-MM-dd}");
 
             var full = trainer.LoadEncodedTrainingDataset(
                 includeRaceIds: allIncluded,
@@ -266,6 +299,12 @@ namespace HorseRacingML.ML
                 TrainRaces = trainingRaceIds.Count,
                 DevRaces = devRaceIds.Count,
                 TestRaces = testRaceIds.Count,
+                TrainStartDate = trainStartDate,
+                TrainEndDate = trainEndDate,
+                DevStartDate = devStartDate,
+                DevEndDate = devEndDate,
+                TestStartDate = testStartDate,
+                TestEndDate = testEndDate,
                 TrainRows = trainRows,
                 DevRows = devRows,
                 TestRows = testRows,

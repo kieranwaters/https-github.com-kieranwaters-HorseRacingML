@@ -2,6 +2,7 @@ using System.Data;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using Dapper;
+using HorseRacingML.ML;
 using HorseRacingML.Services;
 using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
@@ -387,7 +388,9 @@ ORDER BY date, course, off, race_id, pos";
                     Title = Truncate((row.RaceName ?? string.Empty).Trim(), 512),
                     RaceType = Truncate(row.Type, 128),
                     Class = classValue,
-                    AgeRestriction = Truncate(row.AgeBand, 64),
+                    AgeRestriction = string.IsNullOrWhiteSpace(row.AgeBand)
+                        ? null
+                        : Truncate(FeatureText.NormalizeAgeRestriction(row.AgeBand), 64),
                     Surface = isAw ? "Allweather" : "Turf",
                     Going = going,
                     DistanceYards = (short?)ParseDistanceYards(distanceText),

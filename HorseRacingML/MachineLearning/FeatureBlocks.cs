@@ -26,7 +26,19 @@ namespace HorseRacingML.ML
         MarketLiquidity = 1 << 10,
         Sectionals = 1 << 11,
         Breeding = 1 << 12,
-        Default = Pace | MarketMovement | PriceData | RaceContext | TrackGeometry | Sectionals | Breeding,
+        BeatenLengths = 1 << 13,
+        Default = Pace
+            | TrainerForm
+            | MarketMovement
+            | WeatherBalance
+            | RaceContext
+            | FormContext
+            | PriceData
+            | TrackGeometry
+            | DeepForm
+            | Sectionals
+            | Breeding
+            | BeatenLengths,
     }
 
     public static class FeatureBlockNames
@@ -70,7 +82,8 @@ namespace HorseRacingML.ML
                         | FeatureBlocks.DeepForm
                         | FeatureBlocks.MarketLiquidity
                         | FeatureBlocks.Sectionals
-                        | FeatureBlocks.Breeding;
+                        | FeatureBlocks.Breeding
+                        | FeatureBlocks.BeatenLengths;
                 }
 
                 blocks |= name.ToLowerInvariant() switch
@@ -87,6 +100,7 @@ namespace HorseRacingML.ML
                     "marketliquidity" or "liquidity" or "betfair" or "betfairsp" or "bsp" or "volume" or "tradedvolume" => FeatureBlocks.MarketLiquidity,
                     "sectionals" or "sectional" or "sectionaltimes" or "raceiq" or "splits" => FeatureBlocks.Sectionals,
                     "breeding" or "pedigree" or "sire" or "dam" or "damsire" => FeatureBlocks.Breeding,
+                    "beatenlengths" or "beaten" or "margin" or "margins" or "btn" => FeatureBlocks.BeatenLengths,
                     "form" or "formcontext" => FeatureBlocks.FormContext,
                     _ => FeatureBlocks.None
                 };
@@ -116,6 +130,7 @@ namespace HorseRacingML.ML
             if (blocks.HasFlag(FeatureBlocks.MarketLiquidity)) names.Add("MarketLiquidity");
             if (blocks.HasFlag(FeatureBlocks.Sectionals)) names.Add("Sectionals");
             if (blocks.HasFlag(FeatureBlocks.Breeding)) names.Add("Breeding");
+            if (blocks.HasFlag(FeatureBlocks.BeatenLengths)) names.Add("BeatenLengths");
             return string.Join(",", names);
         }
 
@@ -134,6 +149,7 @@ namespace HorseRacingML.ML
             yield return FeatureBlocks.MarketLiquidity;
             yield return FeatureBlocks.Sectionals;
             yield return FeatureBlocks.Breeding;
+            yield return FeatureBlocks.BeatenLengths;
         }
     }
 
@@ -268,13 +284,52 @@ namespace HorseRacingML.ML
             "TrackGeometryFestivalMeeting"
         };
 
+        /// <summary>
+        /// Features that were deliberately pruned from the DeepForm block.
+        /// They remain here as a guard because block membership is otherwise
+        /// prefix-based; keeping the retired names explicit prevents a stale
+        /// feature writer or an old branch from silently re-introducing them.
+        /// </summary>
+        public static readonly HashSet<string> RetiredDeepFormFeatures =
+            new(StringComparer.OrdinalIgnoreCase)
+            {
+                "DeepFormPeakSpeedRatio",
+                "DeepFormLastRunSpeedRatio",
+                "DeepFormH2HStarts"
+            };
+
+        /// <summary>
+        /// Exact-zero columns retired from the default training schema. These
+        /// had no first-layer weight in the saved model and are either
+        /// structurally missing or duplicated. Near-dead but potentially
+        /// useful columns are deliberately kept.
+        /// </summary>
+        public static readonly HashSet<string> RetiredFeatureNames =
+            new(StringComparer.OrdinalIgnoreCase)
+            {
+                // Exact zero first-layer weight in the saved model.
+                "MarketMoveOpeningToLowLog",
+                "MarketMoveOpeningToHighLog",
+                "MarketMoveOpeningMinusLow",
+                "MarketMoveShortenedFlag",
+                "MarketMoveRangeLog",
+                "MarketMoveOpeningInRange",
+                "MarketMoveBackedFlag",
+                "MarketMoveDriftFlag",
+                "MarketMoveLowMissing",
+                "MarketMoveHighMissing",
+                "MedicationFlag",
+                "MarketProbGapToLeader"
+            };
+
+        public static bool IsRetired(string key) =>
+            RetiredFeatureNames.Contains(key) ||
+            RetiredDeepFormFeatures.Contains(key);
+
         public static readonly string[] DeepForm =
         {
             "DeepFormSecondUpAfterLayoff",
-            "DeepFormPeakSpeedRatio",
-            "DeepFormLastRunSpeedRatio",
             "DeepFormBounceFlag",
-            "DeepFormH2HStarts",
             "DeepFormH2HWins",
             "DeepFormH2HWinRate",
             "DeepFormH2HNormPos"
@@ -286,13 +341,8 @@ namespace HorseRacingML.ML
         public static readonly string[] MarketLiquidity =
         {
             "BetfairMarketMatchedLog",
-            "BetfairRunnerVolumeLog",
-            "BetfairRunnerVolumeShare",
             "BetfairPreOffRangeLog",
             "BetfairProjectedSPLog",
-            "BetfairAvailableBackLog",
-            "BetfairAvailableLayLog",
-            "BetfairBookPressure",
             "BetfairLiquidityMissing",
             "BetfairExchangeRangeMissing",
             "BetfairProjectedSPMissing"
@@ -395,6 +445,28 @@ namespace HorseRacingML.ML
             "FormClassVsBestWon",
             "FormLastRunWasWin",
             "FormLastRunPlaced"
+        };
+
+        // Beaten lengths are post-race information, so only a horse's prior
+        // margins enter the feature vector. A win is stored as zero lengths
+        // beaten rather than missing, which lets the rolling averages treat it
+        // as the best possible result.
+        public static readonly string[] BeatenLengths =
+        {
+            "BeatenLengthsHasHistory",
+            "BeatenLengthsStarts",
+            "BeatenLengthsLast",
+            "BeatenLengthsAvgLast3",
+            "BeatenLengthsAvgLast5",
+            "BeatenLengthsBestLast5",
+            "BeatenLengthsWorstLast5",
+            "BeatenLengthsTrendLast5",
+            "BeatenLengthsLastPerFurlong",
+            "BeatenLengthsAvgPerFurlongLast5",
+            "BeatenLengthsAvgLast5RankRelative",
+            "BeatenLengthsFieldKnownCount",
+            "BeatenLengthsFieldAvgLast5",
+            "BeatenLengthsOwnMinusFieldMean"
         };
     }
 }

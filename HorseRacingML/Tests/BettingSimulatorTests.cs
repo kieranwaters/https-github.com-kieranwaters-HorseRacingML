@@ -447,6 +447,65 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void TopPickAndFavouriteStrategiesRespectValueFilters()
+        {
+            // Horse 1 is the highest-probability and shortest-priced runner,
+            // but its 40% edge is below the 45% cut-off. Horse 2 has a 50% edge.
+            var snapshot = BuildSnapshot(
+                CreateRace(1, "Flat", 8, "2024-01-01", (0.7, 2.0m, true), (0.5, 3.0m, false)));
+
+            var filter = new SimulatorFilterRequest
+            {
+                StartingBankroll = 100m,
+                CommissionPercent = 0m,
+                MinProbabilitySpread = 0m,
+                MinEdgePercent = 45m,
+                StakeMode = SimulatorStakeMode.Flat,
+                FlatStake = 10m
+            };
+
+            var topPickFilter = filter.Clone();
+            topPickFilter.SelectionStrategy = SimulatorSelectionStrategy.ModelTopPick;
+            var topPick = BettingSimulationEngine.Simulate(snapshot, topPickFilter);
+
+            var favouriteFilter = filter.Clone();
+            favouriteFilter.SelectionStrategy = SimulatorSelectionStrategy.MarketFavourite;
+            var favourite = BettingSimulationEngine.Simulate(snapshot, favouriteFilter);
+
+            Assert.Equal("Horse 2", Assert.Single(topPick.Bets).HorseName);
+            Assert.Equal("Horse 2", Assert.Single(favourite.Bets).HorseName);
+        }
+
+        [Fact]
+        public void AnalyticsBaselinesRemainUnfiltered()
+        {
+            var snapshot = BuildSnapshot(
+                CreateRace(1, "Flat", 8, "2024-01-01", (0.7, 2.0m, true), (0.5, 3.0m, false)));
+
+            var filter = new SimulatorFilterRequest
+            {
+                StartingBankroll = 100m,
+                CommissionPercent = 0m,
+                MinProbabilitySpread = 0m,
+                MinEdgePercent = 80m,
+                StakeMode = SimulatorStakeMode.Flat,
+                FlatStake = 10m
+            };
+
+            var baselines = SimulatorAnalytics.BuildBaselines(snapshot, filter);
+
+            var topPick = Assert.Single(
+                baselines,
+                row => row.Name.Contains("top pick", StringComparison.OrdinalIgnoreCase));
+            var favourite = Assert.Single(
+                baselines,
+                row => row.Name.Contains("favourite", StringComparison.OrdinalIgnoreCase));
+
+            Assert.Equal(1, topPick.Bets);
+            Assert.Equal(1, favourite.Bets);
+        }
+
+        [Fact]
         public void MultipleBetsPerRaceAreSupported()
         {
             var snapshot = BuildSnapshot(
@@ -651,6 +710,62 @@ namespace HorseRacingML.Tests
             Assert.True(snapshot.Summary.HasBetfairPrices);
             Assert.Equal(2, snapshot.Summary.PricedRunnerCount);
             Assert.Equal(new DateTime(2024, 1, 1), snapshot.Summary.FirstRaceDate);
+            Assert.Equal("abc", snapshot.Summary.ModelHash);
+            Assert.Null(snapshot.Summary.PredictionsModelHash);
+            Assert.Null(snapshot.Summary.CalibrationModelHash);
+        }
+
+        [Fact]
+        public void CalibrationPatcherRefusesCrossModelSnapshots()
+        {
+            var directory = Path.Combine(
+                Path.GetTempPath(),
+                "horseracing-simulator-tests",
+                Guid.NewGuid().ToString("N"));
+            try
+            {
+                var configuration = new ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string?>
+                    {
+                        ["Training:SimulatorSnapshotDirectory"] = directory
+                    })
+                    .Build();
+                var snapshot = BuildSnapshot(
+                    CreateRace(1, "Flat", 8, "2024-01-01", (0.5, 3.0m, true)));
+                snapshot.Summary.ValidationStart = new DateTime(2024, 1, 1);
+                snapshot.Summary.ValidationEnd = new DateTime(2024, 1, 31);
+                snapshot.Summary.ModelHash = "model-a";
+                snapshot.Summary.PredictionsModelHash = "model-a";
+                snapshot.Summary.Source = "test";
+
+                var store = new BettingSimulatorStore(configuration);
+                store.Set(snapshot);
+
+                var model = new TrainedModel
+                {
+                    FieldCalibration = new List<FieldCalibrationBucket>
+                    {
+                        new() { MaxFieldSize = 8, Intercept = 0d, Slope = 1d },
+                        new() { MaxFieldSize = int.MaxValue, Intercept = 0.1d, Slope = 1.05d }
+                    }
+                };
+                var parameter = new MLParameter
+                {
+                    ModelHash = "model-b",
+                    ModelArtifact = "model-b.json"
+                };
+
+                var exception = Assert.Throws<InvalidOperationException>(
+                    () => SimulatorCalibrationPatcher.Apply(store, parameter, model));
+                Assert.Contains("Rebuild the snapshot", exception.Message);
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
         }
 
         [Fact]

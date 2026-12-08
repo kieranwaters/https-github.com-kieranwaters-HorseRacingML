@@ -31,7 +31,10 @@ namespace HorseRacingML.Data
                          c.TimeZoneId,
                          r.ScheduledOff,
                          r.Title,
-                         r.RunnerCount
+                         r.RunnerCount,
+                         r.Purse,
+                         r.FirstPrize,
+                         r.Class
                   FROM dbo.Race r
                   JOIN dbo.Course c ON c.CourseId = r.CourseId
                   WHERE r.RaceDate = @Date
@@ -47,6 +50,7 @@ namespace HorseRacingML.Data
                          rr.HorseId,
                          h.Name AS HorseName,
                          rr.SaddleclothNumber,
+                         rr.Draw,
                          rr.FinishPos
                   FROM dbo.RunnerResult rr
                   JOIN dbo.Horse h ON h.HorseId = rr.HorseId
@@ -69,6 +73,23 @@ namespace HorseRacingML.Data
                 new { Date = date.Date });
 
             return rows.ToDictionary(row => row.RaceId, row => (row.Rows, row.Finishers));
+        }
+
+        public (int RacesMissingPrizeOrClass, int RunnersMissingDraw) GetRacecardCoverage(DateTime date)
+        {
+            using var connection = new SqlConnection(_connectionString);
+            return connection.QuerySingle<(int RacesMissingPrizeOrClass, int RunnersMissingDraw)>(
+                @"SELECT
+                      (SELECT COUNT(*)
+                       FROM dbo.Race r
+                       WHERE r.RaceDate = @Date
+                         AND (r.FirstPrize IS NULL OR r.Class IS NULL)) AS RacesMissingPrizeOrClass,
+                      (SELECT COUNT(*)
+                       FROM dbo.RunnerResult rr
+                       JOIN dbo.Race r ON r.RaceId = rr.RaceId
+                       WHERE r.RaceDate = @Date
+                         AND rr.Draw IS NULL) AS RunnersMissingDraw",
+                new { Date = date.Date });
         }
 
         public IReadOnlyDictionary<int, (int Runners, int WithPedigree)> GetPedigreeCoverage(DateTime date)
@@ -201,6 +222,64 @@ VALUES
 
             transaction.Commit();
             return affected;
+        }
+
+        /// <summary>
+        /// Updates the race-level winner's prize/class and the runner draw from
+        /// a Racing TV racecard. Existing non-null values win: the archives are
+        /// incomplete and a re-run must not erase data imported elsewhere.
+        /// </summary>
+        public (int RacesUpdated, int DrawsUpdated) UpdateRacecardData(
+            IEnumerable<RaceRacecardUpdate> raceUpdates,
+            IEnumerable<RunnerDrawUpdate> runnerUpdates)
+        {
+            var races = (raceUpdates ?? Enumerable.Empty<RaceRacecardUpdate>())
+                .Where(row => row is not null &&
+                              row.RaceId > 0 &&
+                              (row.FirstPrize.HasValue || row.Class.HasValue))
+                .GroupBy(row => row.RaceId)
+                .Select(group => group.Last())
+                .ToList();
+            var runners = (runnerUpdates ?? Enumerable.Empty<RunnerDrawUpdate>())
+                .Where(row => row is not null &&
+                              row.RaceId > 0 &&
+                              row.HorseId > 0 &&
+                              row.Draw.HasValue)
+                .GroupBy(row => (row.RaceId, row.HorseId))
+                .Select(group => group.Last())
+                .ToList();
+            if (races.Count == 0 && runners.Count == 0)
+            {
+                return (0, 0);
+            }
+
+            using var connection = new SqlConnection(_connectionString);
+            connection.Open();
+            using var transaction = connection.BeginTransaction();
+
+            const string raceSql = @"
+UPDATE dbo.Race
+SET FirstPrize = COALESCE(@FirstPrize, FirstPrize),
+    Class = COALESCE(@Class, Class)
+WHERE RaceId = @RaceId;";
+            int raceCount = 0;
+            foreach (var row in races)
+            {
+                raceCount += connection.Execute(raceSql, row, transaction);
+            }
+
+            const string drawSql = @"
+UPDATE dbo.RunnerResult
+SET Draw = COALESCE(@Draw, Draw)
+WHERE RaceId = @RaceId AND HorseId = @HorseId;";
+            int drawCount = 0;
+            foreach (var row in runners)
+            {
+                drawCount += connection.Execute(drawSql, row, transaction);
+            }
+
+            transaction.Commit();
+            return (raceCount, drawCount);
         }
     }
 }

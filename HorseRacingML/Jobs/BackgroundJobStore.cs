@@ -10,6 +10,7 @@ namespace HorseRacingML.Jobs
     {
         private readonly ConcurrentDictionary<Guid, BackgroundJobRecord> _jobs = new();
         private readonly ConcurrentDictionary<BackgroundJobKind, Guid> _active = new();
+        private long _sequence;
 
         /// <summary>
         /// Creates a queued job and reserves its kind atomically. Returns null
@@ -19,6 +20,7 @@ namespace HorseRacingML.Jobs
         {
             var record = new BackgroundJobRecord
             {
+                Sequence = Interlocked.Increment(ref _sequence),
                 Kind = kind,
                 DisplayName = displayName,
                 Status = BackgroundJobStatus.Queued,
@@ -61,7 +63,13 @@ namespace HorseRacingML.Jobs
             if (_jobs.TryGetValue(id, out var record))
             {
                 record.Message = message;
-                record.Progress = progress;
+                // Message-only updates must not wipe the last known
+                // percentage; several long jobs report stage text between
+                // percentage milestones.
+                if (progress.HasValue)
+                {
+                    record.Progress = progress;
+                }
             }
         }
 
@@ -129,9 +137,42 @@ namespace HorseRacingML.Jobs
             return record;
         }
 
+        /// <summary>
+        /// The job currently executing on the worker, if any. A queued job is
+        /// waiting behind this one.
+        /// </summary>
+        public BackgroundJobRecord? GetRunningJob()
+        {
+            return _jobs.Values
+                .Where(job => job.Status == BackgroundJobStatus.Running)
+                .OrderBy(job => job.Sequence)
+                .FirstOrDefault();
+        }
+
+        /// <summary>
+        /// One-based position of a queued job in the waiting line. Position
+        /// one is the next job to start. Returns zero when the job is not
+        /// queued.
+        /// </summary>
+        public int GetQueuePosition(Guid id)
+        {
+            var job = Get(id);
+            if (job is null || job.Status != BackgroundJobStatus.Queued)
+            {
+                return 0;
+            }
+
+            var waiting = _jobs.Values
+                .Where(item => item.Status == BackgroundJobStatus.Queued)
+                .OrderBy(item => item.Sequence)
+                .ToList();
+            var index = waiting.FindIndex(item => item.Id == id);
+            return index < 0 ? 0 : index + 1;
+        }
+
         public IReadOnlyList<BackgroundJobRecord> List()
         {
-            return _jobs.Values.OrderByDescending(job => job.CreatedUtc).ToList();
+            return _jobs.Values.OrderByDescending(job => job.Sequence).ToList();
         }
     }
 }

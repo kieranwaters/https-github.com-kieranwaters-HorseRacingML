@@ -260,7 +260,10 @@ The page has two steps:
 
 The default minimum edge is 0.01%, so exactly zero-EV bets are not placed.
 A positive minimum edge is the quickest way to test whether a more selective
-bettor rule would have improved ROI over the same window.
+bettor rule would have improved ROI over the same window. Value and price
+filters are applied before the selected strategy picks a runner, including the
+market-favourite and model-top-pick strategies; the baseline panel deliberately
+runs those two strategies without the value cut-offs for comparison.
 
 #### Statistical safeguards
 
@@ -288,12 +291,19 @@ bettor rule would have improved ROI over the same window.
 * **Multiple selections:** up to ten bets per race can be selected, ranked by
   edge, differential, Kelly fraction or shortest price.
 * **Saved-model inference:** when the evaluation window starts after the active
-  model's training cutoff (the end of its train+dev period) and the feature
-  schema matches, the persisted weights are used directly. The held-out test
-  rows can be scored because the model never trained on them. Only the
-  validation rows are encoded in this path, so the full training history is not
-  materialised in memory. Otherwise a replica is retrained on history before
-  the window. The snapshot summary labels which path was used.
+  model's training cutoff (the end of its train+dev period), the persisted
+  weights are used directly. The held-out test rows can be scored because the
+  model never trained on them. Only the validation rows are encoded in this
+  path, and the encoder uses the artifact's own feature schema, so the full
+  training history is not materialised or re-scanned. Otherwise a replica is
+  retrained on history before the window. The snapshot summary labels which path
+  was used.
+
+Snapshot preparation runs as a background job. The simulator page polls it every
+two seconds and shows the current stage, elapsed time and, while queued, the job
+that is occupying the single background worker. Jobs of different kinds run one
+at a time, so a long backfill or training run delays preparation; cancel the
+blocking job from the Jobs page if it is not needed.
 
 Snapshot preparation is bounded to avoid the full-history memory spike when a
 replica has to be retrained. It trains from the saved model's
@@ -304,6 +314,8 @@ races, and refuses a retrain with more than `Training:SimulatorMaxRunners`
 (default `1000000`) runner rows. Raise either setting if you deliberately want a
 larger run. A window that starts after the active model's `TrainingEndDate` uses
 saved-model inference instead and is not subject to the runner-row limit.
+`--train-best` records the train/dev/test split dates on the saved row so that
+cutoff is available without re-deriving it from race counts.
 
 Training calls are serialised inside `HyperparameterTrainer`: TensorFlow.NET
 uses a process-wide default graph, so overlapping training requests can corrupt
@@ -631,7 +643,7 @@ and blend metrics, and the deltas against the saved reference parameter row.
 
 ```json
 "Training": {
-  "FeatureBlocks": "Pace,MarketMovement,PriceData,RaceContext,TrackGeometry,Sectionals,Breeding"
+  "FeatureBlocks": "Pace,TrainerForm,MarketMovement,WeatherBalance,RaceContext,FormContext,PriceData,TrackGeometry,DeepForm,Sectionals,Breeding,BeatenLengths"
 }
 ```
 
@@ -652,10 +664,11 @@ The table lists every block; the default set is the JSON above.
 | `PriceData` | Official rating, weight, purse, headgear and medication. Ratings also provide the field-strength aggregates (mean/max/min/range/top-3 average/std-dev, plus rating rank and gap to the field's best) that stand in for a separate class block. The historical columns are populated by the resumable Sporting Life price-data backfill; live rows fall back to the horse's most recent result while the exact race-card values are not collected. |
 | `WeatherExtended` | Soil moisture (0–7 cm and 0–28 cm), wind direction, humidity/dew point, frost days, rain hours and rainfall/soil-moisture anomalies versus ten-year calendar normals. Needs the extended Open-Meteo backfill. |
 | `TrackGeometry` | Left/right handed, straight course, run-in, festival race and festival meeting. |
-| `DeepForm` | Second-up after a 60+ day layoff, peak/last-run speed ratios, bounce flag and head-to-head record against today's field. |
-| `MarketLiquidity` | Pre-off Betfair traded volume, market matched amount, runner share of the market, exchange price range, projected SP and available-to-back/lay volume. Imported from Betfair Historical Data; the free BASIC package supplies BSP and one-minute last-traded prices, ADVANCED adds traded volume and best-price depth, and PRO adds projected SP. Missing fields are explicit via `Betfair*Missing` flags. |
+| `DeepForm` | Second-up after a 60+ day layoff, bounce flag and head-to-head wins/win rate/normalised position against today's field. The peak-speed ratio, last-run-speed ratio and standalone H2H starts features are retired from new training schemas. |
+| `MarketLiquidity` | Pre-off Betfair market matched amount, exchange price range and projected SP. Imported from Betfair Historical Data; the free BASIC package supplies BSP and one-minute last-traded prices, ADVANCED adds traded volume (used only to derive the market total) and PRO adds projected SP. Missing fields are explicit via `Betfair*Missing` flags. |
 | `Sectionals` | Prior-run furlong splits from Racing TV / RaceiQ: finishing-speed percentage, last 1f/2f/3f times, last-3f percentile, early and closing position, pace style, plus field aggregates. The current race's own splits are used only to update history, never as its own features. |
 | `Breeding` | Rolling sire, dam and damsire progeny statistics (win rate, average finish, surface/going/distance splits) plus field-relative sire/dam strength. The pedigree is read from the Racing TV public racecard; raw names are not model features. |
+| `BeatenLengths` | Rolling margins from prior runs: last/3-run/5-run average and best/worst beaten lengths, a trend, distance-normalised lengths per furlong, field rank and the gap to the field mean. Winners enter history as 0 lengths beaten; non-finishers stay unknown. The current race's margin is only used to advance history, never as its own feature, so there is no post-race leakage. |
 
 The feature columns are always built on the live path, even if a block is disabled in
 the current configuration; the block switch only controls which columns enter the trained
@@ -695,6 +708,84 @@ in the reference `MLParameters` row, and each candidate adds one block. It repor
 dev race LL, top-1/top-3, runner LL and Brier, plus the delta against the active baseline.
 The report is checkpointed after every candidate; rerun the same command with `--resume`
 to keep completed candidates and train only the missing blocks.
+
+Pass `--remove-blocks` to run the opposite ablation: the baseline is the full reference
+schema and each candidate removes one active block, which answers whether the model is
+better without it. Use `--id` to pin the baseline row; without it the command keeps its
+historical default of row 85 (or the best saved row when 85 is absent):
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --benchmark-feature-blocks-dev `
+  --id 94 `
+  --remove-blocks `
+  --output "$env:TEMP\feature-removal-dev.json"
+```
+
+Add `--blocks Pace,DeepForm,WeatherBalance` to screen only those removals. The mode is
+recorded in the checkpoint, so an add-mode report cannot be resumed as a removal sweep.
+Removal candidates are named `No<Block>` in the JSON report.
+
+Use `--seeds 42,43,44` to train every candidate once per seed. Each seed gets its own
+`Baseline` row, and the report's `Aggregates` section pairs each candidate with the
+baseline from the same seed and reports the mean, sample standard deviation, standard
+error and per-seed deltas (candidate minus baseline, so negative means the candidate
+helped). `--seed` remains the single-seed shorthand, and `--resume` matches candidates by
+name **and seed**. Older checkpoints that predate the `Seed` field can be labelled with
+`--resume-seed 42`.
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --benchmark-feature-blocks-dev `
+  --id 93 `
+  --remove-blocks `
+  --blocks DeepForm `
+  --seeds 42,43,44,45 `
+  --resume-seed 42 `
+  --resume `
+  --output "$env:TEMP\deepform-confirm.json"
+```
+
+Use `--drop-features` to train a reduced schema instead of a whole block. The feature keys
+are matched case-insensitively against the discovered schema:
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --benchmark-feature-blocks-dev `
+  --id 93 `
+  --blocks none `
+  --drop-features DeepFormH2HStarts,DeepFormH2HWins `
+  --seeds 43,44,45 `
+  --resume `
+  --output "$env:TEMP\deepform-confirm.json"
+```
+
+Use `--drop-one-block DeepForm` to train a separate candidate for each feature in the
+block, dropping exactly that one feature and leaving every other baseline column in place.
+Candidates are named `Drop<Feature>` and `--drop-one-features key1,key2` runs the same
+thing for an explicit list. This is the sequential drop-one sweep; keep `--seeds` to a
+single seed for a fast screen, or pass several seeds to get paired mean/SD per feature:
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --benchmark-feature-blocks-dev `
+  --id 93 `
+  --blocks none `
+  --drop-one-block DeepForm `
+  --seeds 43 `
+  --resume `
+  --output "$env:TEMP\deepform-confirm.json"
+```
+
+Use `--permute-block DeepForm` (or `--permute-features key1,key2`) to train the baseline
+once and score the dev rows after shuffling each requested feature's values in place.
+This needs no retraining, and the `Permutations` section reports the dev race-log-loss
+increase and the derived rank. Permutation mode uses only the first seed:
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --benchmark-feature-blocks-dev `
+  --id 93 `
+  --blocks none `
+  --seeds 43 `
+  --permute-block DeepForm `
+  --output "$env:TEMP\deepform-permute.json"
+```
 
 An optional LightGBM LambdaRank comparison uses the same split and encoded features:
 
@@ -789,13 +880,25 @@ dotnet run --project HorseRacingML -c Release -- --apply-simulator-calibration -
 ```
 
 This publishes a new snapshot keyed by the calibrated model hash; it does not retrain.
+The snapshot records `PredictionsModelHash` and `CalibrationModelHash` separately. The
+patcher refuses to apply a model's buckets to predictions from a different artifact (or
+to a legacy snapshot whose prediction provenance is unknown); rebuild the snapshot from
+the active model in that case. A retrained replica has no persisted artifact hash, so it
+is intentionally treated as unversioned and cannot be calibrated in place.
 
-`MarketMovement` and `PriceData` are part of the baseline because each improved both dev
-and test when added. `RaceContext` and `TrackGeometry` are also enabled so their
-higher-cardinality features can be evaluated with a dedicated hyperparameter sweep.
-`Sectionals` and `Breeding` are now part of the default schema as well; the remaining
-blocks are still opt-in. The code fallback (`FeatureBlocks.Default`) and the
-`appsettings*.json` files use the same list.
+The simulator also records Betfair SP and last-traded prices when they exist. When
+`HasBetfairPrices` is true the default price source is `BetfairSp` (falling back to SP
+for runners without an exchange price); use `LastTraded` for a more conservative
+execution test. Import the Betfair historical data for the evaluation window first.
+
+`MarketMovement`, `PriceData`, `TrainerForm`, `FormContext`, `DeepForm` and
+`WeatherBalance` are part of the default schema because they add live-available form,
+trainer, age and going signal. `RaceContext`, `TrackGeometry`, `Pace`, `Sectionals` and
+`Breeding` remain enabled for their course/draw, pace and pedigree signal.
+`MarketLiquidity` stays opt-in: it is a research/backtest block because the live path
+rejects the `Betfair*` columns until a live exchange-book capture exists. `WeatherExtended`
+also remains opt-in until its backfill is complete. The code fallback
+(`FeatureBlocks.Default`) and the `appsettings*.json` files use the same list.
 
 ### Sectionals and breeding sources
 
@@ -971,13 +1074,14 @@ What the packages provide:
 | Betfair package | Coverage | Fields used |
 | --- | --- | --- |
 | BASIC (free) | From April 2015 | Market definition, BSP, one-minute last traded price high/low/range |
-| ADVANCED (paid) | From April 2015 | BASIC plus traded volume and best available-to-back/lay volume |
+| ADVANCED (paid) | From April 2015 | BASIC plus traded volume (summed into the market total) and best available-to-back/lay volume (read but not persisted) |
 | PRO (paid) | From April 2015 | ADVANCED plus the full price ladder and projected SP (`spn`/`spf`) |
 
 The importer writes `Race.BetfairMarketId`, `BetfairMarketName` and `BetfairTotalMatched`,
 plus `RunnerResult.BetfairSelectionId`, `BetfairSP`, `BetfairPreOffHigh`, `BetfairPreOffLow`,
-`BetfairLastTradedPrice`, `BetfairTradedVolume`, `BetfairProjectedSP`,
-`BetfairAvailableToBack` and `BetfairAvailableToLay`.
+`BetfairLastTradedPrice` and `BetfairProjectedSP`. Per-runner traded volume and
+available-to-back/lay depth are not stored: traded volume is summed in memory to derive
+the market total, while the available-depth fields are ignored.
 
 Betfair historical data starts in **April 2015**, so the exchange range/BSP/volume can be
 filled for 2015-04 onward even where Sporting Life's bookmaker odds series is unavailable.

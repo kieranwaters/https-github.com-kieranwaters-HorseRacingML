@@ -105,7 +105,7 @@
                 </div>
             </div>
             <div class="col-auto">
-                <button type="submit" class="btn btn-primary" disabled="@(Model.IsPreparing ? "disabled" : null)">
+                <button type="submit" class="btn btn-primary" id="simJobSubmit" disabled="@(Model.IsPreparing ? "disabled" : null)">
                     @(Model.IsPreparing ? "Preparing…" : "Queue snapshot preparation")
                 </button>
             </div>
@@ -122,21 +122,56 @@
                 _ => "alert-info"
             };
             <div class="alert @jobClass mt-3 mb-0" role="alert" id="simJobAlert">
-                <strong>Snapshot preparation: <span id="simJobStatus">@job.Status</span></strong>
-                <span class="ms-2" id="simJobMessage">@job.Message</span>
+                <div class="d-flex flex-wrap justify-content-between align-items-baseline gap-2">
+                    <strong>Snapshot preparation: <span id="simJobStatus">@job.Status</span></strong>
+                    <span class="small" id="simJobElapsed"></span>
+                </div>
+                <div class="mt-1" id="simJobMessage" aria-live="polite">
+                    @(string.IsNullOrWhiteSpace(job.Message)
+                        ? (job.IsActive ? "Waiting for the background worker…" : job.Status)
+                        : job.Message)
+                </div>
                 @if (job.IsActive)
                 {
-                    <div class="progress mt-2" style="height: 8px;">
-                        <div id="simJobProgress" class="progress-bar progress-bar-striped progress-bar-animated"
+                    <div class="progress mt-2" style="height: 8px;" id="simJobProgressTrack">
+                        <div id="simJobProgress"
+                             class="progress-bar progress-bar-striped progress-bar-animated @(job.Progress is null || job.Status == "Queued" ? "progress-bar-indeterminate" : null)"
                              role="progressbar"
-                             style="width: @(job.Progress ?? 0)%;"
+                             style="width: @(job.Progress is null || job.Status == "Queued" ? 35 : job.Progress)%;"
                              aria-valuenow="@(job.Progress ?? 0)"
                              aria-valuemin="0"
                              aria-valuemax="100"></div>
                     </div>
+                    <div class="small mt-1" id="simJobMeta">
+                        @if (job.Status == "Queued")
+                        {
+                            <text>
+                                Queued @job.CreatedUtc.ToLocalTime().ToString("g").
+                                @if (!string.IsNullOrWhiteSpace(job.BlockingJobName))
+                                {
+                                    <text>Waiting for @job.BlockingJobName@(job.BlockingJobProgress is > 0 ? $" ({job.BlockingJobProgress}%)" : string.Empty) to finish.</text>
+                                    @if (!string.IsNullOrWhiteSpace(job.BlockingJobMessage))
+                                    {
+                                        <span class="text-muted">@job.BlockingJobMessage</span>
+                                    }
+                                }
+                                else
+                                {
+                                    <text>Waiting for the background worker to pick it up.</text>
+                                }
+                            </text>
+                        }
+                        else
+                        {
+                            <text>
+                                Running since @(job.StartedUtc?.ToLocalTime().ToString("g") ?? "just now").
+                                Status refreshes every 2 seconds; the page reloads once when preparation finishes.
+                            </text>
+                        }
+                    </div>
                     <div class="small mt-1">
-                        Started @(job.StartedUtc?.ToLocalTime().ToString("g") ?? "—").
-                        This page updates automatically without discarding filter edits.
+                        <a asp-controller="Jobs" asp-action="Index" class="alert-link">View the background job queue</a>
+                        <span class="text-muted">— jobs run one at a time, so a long backfill or training run delays this preparation. You can cancel the blocking job on the queue page.</span>
                     </div>
                     <form asp-action="SimulatorCancel" method="post" class="mt-2">
                         @Html.AntiForgeryToken()
@@ -372,7 +407,7 @@
                     <div class="col-sm-6 col-md-3">
                         <label asp-for="Filter.SelectionStrategy" class="form-label">Selection strategy</label>
                         <select asp-for="Filter.SelectionStrategy" asp-items="Html.GetEnumSelectList<SimulatorSelectionStrategy>()" class="form-select"></select>
-                        <div class="form-text">Market favourite / model top pick ignore value filters for baseline comparison.</div>
+                        <div class="form-text">Value filters are applied to every strategy. Baseline rows below ignore the value cut-offs for comparison.</div>
                     </div>
                     <div class="col-sm-6 col-md-2">
                         <label asp-for="Filter.BetsPerRace" class="form-label">Bets per race</label>
@@ -1005,46 +1040,274 @@ else
         <script>
             (function () {
                 const statusUrl = '@Url.Action("SimulatorJobStatus")';
+                const alert = document.getElementById('simJobAlert');
+                if (!alert) {
+                    return;
+                }
+
+                const status = document.getElementById('simJobStatus');
+                const message = document.getElementById('simJobMessage');
+                const progress = document.getElementById('simJobProgress');
+                const meta = document.getElementById('simJobMeta');
+                const elapsed = document.getElementById('simJobElapsed');
+                const submit = document.getElementById('simJobSubmit');
+                const filterForm = document.getElementById('filterForm');
+                let currentJob = null;
                 let wasActive = true;
                 let reloadScheduled = false;
+                let polling = false;
+                let consecutiveFailures = 0;
+
+                function saveFilterDraft() {
+                    if (!filterForm) {
+                        return;
+                    }
+
+                    const data = {};
+                    for (const element of filterForm.elements) {
+                        if (!element.name ||
+                            element.name === '__RequestVerificationToken' ||
+                            element.name === 'Filter.SnapshotKey' ||
+                            element.type === 'submit' ||
+                            element.type === 'button' ||
+                            element.type === 'reset' ||
+                            element.type === 'file') {
+                            continue;
+                        }
+
+                        if (element.type === 'checkbox') {
+                            data[element.name] = element.checked;
+                        } else if (element.multiple) {
+                            data[element.name] = Array.from(element.selectedOptions, function (option) {
+                                return option.value;
+                            });
+                        } else {
+                            data[element.name] = element.value;
+                        }
+                    }
+
+                    try {
+                        sessionStorage.setItem(
+                            'simulatorFilterDraft',
+                            JSON.stringify({ savedAt: Date.now(), data: data }));
+                        sessionStorage.setItem('simulatorFilterDraftRestore', '1');
+                    } catch {
+                        // Session storage may be unavailable; the reload still works.
+                    }
+                }
+
+                function parseUtc(value) {
+                    if (!value) {
+                        return null;
+                    }
+                    const parsed = new Date(value);
+                    return isNaN(parsed.getTime()) ? null : parsed;
+                }
+
+                function formatDuration(milliseconds) {
+                    const totalSeconds = Math.max(0, Math.floor(milliseconds / 1000));
+                    const hours = Math.floor(totalSeconds / 3600);
+                    const minutes = Math.floor((totalSeconds % 3600) / 60);
+                    const seconds = totalSeconds % 60;
+                    if (hours > 0) {
+                        return hours + 'h ' + minutes + 'm';
+                    }
+                    if (minutes > 0) {
+                        return minutes + 'm ' + seconds + 's';
+                    }
+                    return seconds + 's';
+                }
+
+                function updateProgress(job) {
+                    if (!progress) {
+                        return;
+                    }
+
+                    const queued = job.status === 'Queued';
+                    const hasProgress = typeof job.progress === 'number';
+                    progress.classList.toggle('progress-bar-indeterminate', queued || !hasProgress);
+                    if (queued || !hasProgress) {
+                        progress.style.width = '35%';
+                        progress.setAttribute('aria-valuenow', 0);
+                        return;
+                    }
+
+                    const value = Math.max(0, Math.min(100, job.progress));
+                    progress.style.width = value + '%';
+                    progress.setAttribute('aria-valuenow', value);
+                }
+
+                function renderMeta(job) {
+                    if (!meta) {
+                        return;
+                    }
+
+                    if (job.status === 'Queued') {
+                        const parts = ['Waiting for the background worker.'];
+                        if (job.runningJob) {
+                            const runningProgress = job.runningJob.progress !== null &&
+                                job.runningJob.progress !== undefined &&
+                                job.runningJob.progress > 0
+                                ? ' (' + job.runningJob.progress + '%)'
+                                : '';
+                            const runningStarted = parseUtc(job.runningJob.startedUtc);
+                            const runningFor = runningStarted
+                                ? ' for ' + formatDuration(Date.now() - runningStarted.getTime())
+                                : '';
+                            const runningMessage = job.runningJob.message
+                                ? ' ' + job.runningJob.message
+                                : '';
+                            parts.push('Currently running: ' + job.runningJob.displayName + runningFor + runningProgress + '.' + runningMessage);
+                        }
+                        if (job.queuePosition > 0) {
+                            parts.push('Queue position ' + job.queuePosition + '.');
+                        }
+                        meta.textContent = parts.join(' ');
+                        return;
+                    }
+
+                    if (job.status === 'Running') {
+                        const started = parseUtc(job.startedUtc);
+                        meta.textContent = started
+                            ? 'Started at ' + started.toLocaleTimeString() + '. Status refreshes every 2 seconds; the page reloads when preparation finishes.'
+                            : 'Running. Status refreshes every 2 seconds; the page reloads when preparation finishes.';
+                        return;
+                    }
+
+                    meta.textContent = '';
+                }
+
+                function renderElapsed() {
+                    if (!elapsed || !currentJob || !currentJob.isActive) {
+                        if (elapsed) {
+                            elapsed.textContent = '';
+                        }
+                        return;
+                    }
+
+                    const isQueued = currentJob.status === 'Queued';
+                    const since = parseUtc(isQueued ? currentJob.createdUtc : currentJob.startedUtc);
+                    if (!since) {
+                        elapsed.textContent = '';
+                        return;
+                    }
+
+                    elapsed.textContent = (isQueued ? 'Queued ' : 'Running ') +
+                        formatDuration(Date.now() - since.getTime()) +
+                        (isQueued ? ' ago' : '');
+                }
 
                 async function poll() {
+                    if (polling || reloadScheduled) {
+                        return;
+                    }
+
+                    polling = true;
                     try {
-                        const response = await fetch(statusUrl, { headers: { 'Accept': 'application/json' } });
+                        const response = await fetch(statusUrl, {
+                            headers: { 'Accept': 'application/json' },
+                            cache: 'no-store'
+                        });
                         if (!response.ok) {
-                            return;
+                            throw new Error('Status request failed with ' + response.status);
                         }
 
                         const job = await response.json();
-                        const status = document.getElementById('simJobStatus');
-                        const message = document.getElementById('simJobMessage');
-                        const progress = document.getElementById('simJobProgress');
+                        currentJob = job;
+                        consecutiveFailures = 0;
+
                         if (status && job.status) {
                             status.textContent = job.status;
                         }
-                        if (message && job.message) {
-                            message.textContent = job.message;
+                        if (message) {
+                            message.textContent = job.message || (job.isActive ? 'Working…' : job.status);
                         }
-                        if (progress && job.progress !== null && job.progress !== undefined) {
-                            progress.style.width = job.progress + '%';
-                            progress.setAttribute('aria-valuenow', job.progress);
+                        if (submit && job.isActive) {
+                            submit.textContent = job.status === 'Queued' ? 'Queued…' : 'Preparing…';
                         }
+                        updateProgress(job);
+                        renderMeta(job);
+                        renderElapsed();
 
                         if (!job.isActive && wasActive && !reloadScheduled) {
                             reloadScheduled = true;
+                            saveFilterDraft();
                             window.setTimeout(function () { window.location.reload(); }, 800);
                         }
                         wasActive = job.isActive;
                     } catch {
-                        // Leave the existing status visible; the next poll retries.
+                        consecutiveFailures += 1;
+                        if (meta && consecutiveFailures >= 3) {
+                            meta.textContent = 'Could not reach the server. Retrying…';
+                        }
+                    } finally {
+                        polling = false;
                     }
                 }
 
-                window.setInterval(poll, 5000);
-                window.setTimeout(poll, 1000);
+                window.setInterval(renderElapsed, 1000);
+                window.setInterval(poll, 2000);
+                poll();
             })();
         </script>
     }
+
+    <script>
+        (function () {
+            const filterForm = document.getElementById('filterForm');
+            if (!filterForm) {
+                return;
+            }
+
+            try {
+                if (sessionStorage.getItem('simulatorFilterDraftRestore') !== '1') {
+                    return;
+                }
+
+                sessionStorage.removeItem('simulatorFilterDraftRestore');
+                const raw = sessionStorage.getItem('simulatorFilterDraft');
+                sessionStorage.removeItem('simulatorFilterDraft');
+                if (!raw) {
+                    return;
+                }
+
+                const draft = JSON.parse(raw);
+                if (!draft || !draft.data || Date.now() - draft.savedAt > 30 * 60 * 1000) {
+                    return;
+                }
+
+                for (const element of filterForm.elements) {
+                    if (!element.name ||
+                        element.name === '__RequestVerificationToken' ||
+                        element.name === 'Filter.SnapshotKey' ||
+                        element.type === 'submit' ||
+                        element.type === 'button' ||
+                        element.type === 'reset' ||
+                        element.type === 'file') {
+                        continue;
+                    }
+
+                    const value = draft.data[element.name];
+                    if (value === undefined) {
+                        continue;
+                    }
+
+                    if (element.type === 'checkbox') {
+                        element.checked = !!value;
+                    } else if (element.multiple && Array.isArray(value)) {
+                        const wanted = new Set(value);
+                        for (const option of element.options) {
+                            option.selected = wanted.has(option.value);
+                        }
+                    } else {
+                        element.value = value;
+                    }
+                }
+            } catch {
+                // A malformed draft must not stop the page from loading.
+            }
+        })();
+    </script>
 
     <script>
         (function () {

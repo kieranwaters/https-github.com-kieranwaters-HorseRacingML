@@ -62,6 +62,9 @@ namespace HorseRacingML.Models
         public TimeSpan? ScheduledOff { get; set; }
         public string? Title { get; set; }
         public byte? RunnerCount { get; set; }
+        public decimal? Purse { get; set; }
+        public decimal? FirstPrize { get; set; }
+        public byte? Class { get; set; }
     }
 
     public sealed class RaceRunnerReference
@@ -70,7 +73,22 @@ namespace HorseRacingML.Models
         public int HorseId { get; set; }
         public string HorseName { get; set; } = string.Empty;
         public byte? SaddleclothNumber { get; set; }
+        public byte? Draw { get; set; }
         public short? FinishPos { get; set; }
+    }
+
+    public sealed class RaceRacecardUpdate
+    {
+        public int RaceId { get; set; }
+        public decimal? FirstPrize { get; set; }
+        public byte? Class { get; set; }
+    }
+
+    public sealed class RunnerDrawUpdate
+    {
+        public int RaceId { get; set; }
+        public int HorseId { get; set; }
+        public byte? Draw { get; set; }
     }
 
     public sealed class RacingTvBackfillSummary
@@ -81,6 +99,8 @@ namespace HorseRacingML.Models
         public int SectionalRacesUpserted { get; set; }
         public int SectionalRowsUpserted { get; set; }
         public int PedigreeRowsUpserted { get; set; }
+        public int RacecardRacesUpdated { get; set; }
+        public int DrawsUpdated { get; set; }
         public int RacesWithoutSourceData { get; set; }
         public int Warnings { get; set; }
     }

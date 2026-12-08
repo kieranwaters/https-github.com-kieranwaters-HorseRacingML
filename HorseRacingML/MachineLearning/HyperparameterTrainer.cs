@@ -47,6 +47,8 @@ namespace HorseRacingML.ML
         private readonly int _earlyStoppingPatience;
         private readonly int _evaluationFrequency;
         private readonly int _liveStateCacheMinutes;
+        private readonly bool _batchPrefetch;
+        private readonly bool _profileTraining;
         private readonly string _objective;
         private readonly bool _useMarketOffset;
         private readonly string _marketOffsetMode;
@@ -104,6 +106,8 @@ namespace HorseRacingML.ML
             _earlyStoppingPatience = Math.Max(0, configuration.GetValue<int?>("Training:EarlyStoppingPatience") ?? 5);
             _evaluationFrequency = Math.Max(1, configuration.GetValue<int?>("Training:EvaluationFrequency") ?? 5);
             _liveStateCacheMinutes = Math.Max(1, configuration.GetValue<int?>("Training:LiveStateCacheMinutes") ?? 5);
+            _batchPrefetch = configuration.GetValue<bool?>("Training:BatchPrefetch") ?? false;
+            _profileTraining = configuration.GetValue<bool?>("Training:ProfileTraining") ?? false;
             _objective = (configuration.GetValue<string>("Training:Objective") ?? "RaceSoftmax").Trim();
             _useMarketOffset = configuration.GetValue<bool?>("Training:UseMarketOffset") ?? true;
             _marketOffsetMode = NormalizeOffsetMode(
@@ -343,15 +347,36 @@ namespace HorseRacingML.ML
             DateTime? minimumRaceDate = null,
             bool requireMarketPrice = false,
             ISet<int>? metadataRaceIds = null,
-            bool? marketBlind = null)
+            bool? marketBlind = null,
+            FeatureMetadata? metadataOverride = null)
         {
-            var metadata = BuildFeatureMetadataFromDatabase(
-                metadataRaceIds ?? includeRaceIds,
-                null,
-                includeIdentifiers,
-                minimumRaceDate,
-                requireMarketPrice,
-                marketBlind ?? _marketBlind);
+            DatasetFeatureMetadata metadata;
+            if (metadataOverride is not null)
+            {
+                // Saved-model inference uses the artifact's own schema. This
+                // avoids replaying the training history just to rediscover the
+                // categorical maps and guarantees the encoder matches the
+                // weights it is about to feed.
+                metadata = new DatasetFeatureMetadata(
+                    metadataOverride.Keys.ToList(),
+                    new Dictionary<string, int>(
+                        metadataOverride.FeatureDimensions,
+                        StringComparer.OrdinalIgnoreCase),
+                    metadataOverride.StringMaps.ToDictionary(
+                        pair => pair.Key,
+                        pair => new Dictionary<string, int>(pair.Value),
+                        StringComparer.OrdinalIgnoreCase));
+            }
+            else
+            {
+                metadata = BuildFeatureMetadataFromDatabase(
+                    metadataRaceIds ?? includeRaceIds,
+                    null,
+                    includeIdentifiers,
+                    minimumRaceDate,
+                    requireMarketPrice,
+                    marketBlind ?? _marketBlind);
+            }
             var races = EncodeRacesFromDatabase(
                 metadata,
                 includeRaceIds,
@@ -405,7 +430,8 @@ namespace HorseRacingML.ML
                 source.FeatureKeys,
                 source.FeatureDimensions,
                 source.StringMaps,
-                source.Normalization);
+                source.Normalization,
+                source.FeatureIndices);
         }
 
         public TrainingResult Train(
@@ -688,7 +714,8 @@ namespace HorseRacingML.ML
                 dataset.FeatureKeys,
                 dataset.FeatureDimensions,
                 dataset.StringMaps,
-                dataset.Normalization);
+                dataset.Normalization,
+                dataset.FeatureIndices);
         }
 
         public TrainingResult Train(

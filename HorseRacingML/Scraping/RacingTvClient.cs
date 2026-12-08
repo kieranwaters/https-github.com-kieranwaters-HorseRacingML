@@ -276,8 +276,29 @@ namespace HorseRacingML.Scraping
         [JsonPropertyName("title")]
         public string? Title { get; set; }
 
+        [JsonPropertyName("title_full")]
+        public string? TitleFull { get; set; }
+
+        [JsonPropertyName("race_class")]
+        public string? RaceClass { get; set; }
+
+        [JsonPropertyName("first_prize")]
+        public RacingTvPrize? FirstPrize { get; set; }
+
+        [JsonPropertyName("prize_text")]
+        public string? PrizeText { get; set; }
+
         [JsonPropertyName("start_time_scheduled")]
         public DateTimeOffset? StartTimeScheduled { get; set; }
+    }
+
+    public sealed class RacingTvPrize
+    {
+        [JsonPropertyName("currency")]
+        public string? Currency { get; set; }
+
+        [JsonPropertyName("amount")]
+        public decimal? Amount { get; set; }
     }
 
     public sealed class RacingTvRacecardRunner
@@ -293,6 +314,9 @@ namespace HorseRacingML.Scraping
 
         [JsonPropertyName("cloth_number")]
         public int? ClothNumber { get; set; }
+
+        [JsonPropertyName("barrier_number")]
+        public int? BarrierNumber { get; set; }
 
         [JsonPropertyName("withdrawn")]
         public bool Withdrawn { get; set; }

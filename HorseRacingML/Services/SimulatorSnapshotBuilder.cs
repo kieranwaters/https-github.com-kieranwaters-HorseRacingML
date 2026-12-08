@@ -169,7 +169,18 @@ namespace HorseRacingML.Services
                     UnpricedRunnerCount = rows.Count - pricedRunners,
                     Objective = parameter?.Objective ?? result.Objective,
                     ModelArtifact = parameter?.ModelArtifact ?? result.ModelArtifactFileName,
+                    // ModelHash is the "current active model" label used by the
+                    // UI and snapshot key. It must not be confused with the
+                    // artifact that actually produced the cached predictions:
+                    // a replica has no persisted hash, and patching field
+                    // calibration later must not rewrite prediction provenance.
                     ModelHash = parameter?.ModelHash ?? result.ModelHash,
+                    PredictionsModelHash = !string.IsNullOrWhiteSpace(result.ModelHash)
+                        ? result.ModelHash
+                        : usedSavedModel
+                            ? parameter?.ModelHash
+                            : null,
+                    CalibrationModelHash = null,
                     FeatureSchemaHash = parameter?.FeatureSchemaHash ?? result.FeatureSchemaHash,
                     UsedSavedModel = usedSavedModel,
                     ModelTrainingEnd = parameter?.TestEndDate ?? parameter?.TrainingEndDate,
@@ -194,36 +205,14 @@ namespace HorseRacingML.Services
         /// </summary>
         public static string ResolveRaceType(string? storedRaceType, string? title, string? surface)
         {
-            if (!string.IsNullOrWhiteSpace(storedRaceType))
+            return FeatureText.DeriveRaceType(storedRaceType, title, surface) switch
             {
-                return storedRaceType!;
-            }
-
-            var value = title ?? string.Empty;
-            if (value.Contains("Hurdle", StringComparison.OrdinalIgnoreCase))
-            {
-                return "Hurdle";
-            }
-
-            if (value.Contains("Chase", StringComparison.OrdinalIgnoreCase))
-            {
-                return "Chase";
-            }
-
-            if (value.Contains("NH Flat", StringComparison.OrdinalIgnoreCase) ||
-                value.Contains("Flat Race", StringComparison.OrdinalIgnoreCase) ||
-                value.Contains("Bumper", StringComparison.OrdinalIgnoreCase))
-            {
-                return "NH Flat";
-            }
-
-            if (value.Contains("Flat", StringComparison.OrdinalIgnoreCase) ||
-                !string.IsNullOrWhiteSpace(surface))
-            {
-                return "Flat";
-            }
-
-            return "Unknown";
+                "nh flat" => "NH Flat",
+                "hurdle" => "Hurdle",
+                "chase" => "Chase",
+                "flat" => "Flat",
+                _ => "Unknown"
+            };
         }
     }
 }

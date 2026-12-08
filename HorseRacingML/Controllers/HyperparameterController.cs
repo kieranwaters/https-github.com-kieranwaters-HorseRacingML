@@ -975,18 +975,50 @@ namespace HorseRacingML.Controllers
                                 blindModel.Epochs = Math.Max(1, blindDev.BestEpoch.Value + 1);
                             }
 
-                            // A blind member should add diversity, not drag the
-                            // ensemble down. Keep it only when its dev race log
-                            // loss is within a small tolerance of the best
-                            // market-aware member.
-                            if (blindDev.ValidationRaceLogLoss >
-                                bestResult.ValidationRaceLogLoss + 0.05)
+                            // A blind member is allowed to be weaker on its own:
+                            // judge it by its contribution to the ensemble that
+                            // will actually be deployed. This keeps a genuinely
+                            // diversified form-only member even when its
+                            // standalone dev loss is behind the market-aware
+                            // members, while still rejecting a member that
+                            // degrades the blend.
+                            var blindDevReference = selected[0].Result;
+                            var candidatePredictions = devMemberPredictions
+                                .Append(blindDev.ValidationPredictions)
+                                .ToList();
+                            var candidateMetrics = RaceMetrics.Compute(
+                                blindDevReference.ValidationRaceIds,
+                                RaceMetrics.AverageLogProbabilities(
+                                    candidatePredictions,
+                                    blindDevReference.ValidationRaceIds),
+                                blindDevReference.ValidationLabels);
+                            RaceEvaluationMetrics? baselineMetrics = null;
+                            if (devMemberPredictions.Count > 0)
+                            {
+                                baselineMetrics = RaceMetrics.Compute(
+                                    blindDevReference.ValidationRaceIds,
+                                    RaceMetrics.AverageLogProbabilities(
+                                        devMemberPredictions,
+                                        blindDevReference.ValidationRaceIds),
+                                    blindDevReference.ValidationLabels);
+                            }
+
+                            bool improvesEnsemble = baselineMetrics is null ||
+                                (candidateMetrics.RaceLogLoss <= baselineMetrics.RaceLogLoss + 0.005 &&
+                                 candidateMetrics.RunnerLogLoss <= baselineMetrics.RunnerLogLoss + 0.001);
+                            if (!improvesEnsemble)
                             {
                                 Console.WriteLine(
-                                    $"[TrainAI] Skipping market-blind member {blindIndex + 1}: dev race LL {blindDev.ValidationRaceLogLoss:F4} is too far behind {bestResult.ValidationRaceLogLoss:F4}.");
+                                    $"[TrainAI] Skipping market-blind member {blindIndex + 1}: dev race LL {blindDev.ValidationRaceLogLoss:F4}; " +
+                                    $"ensemble race LL {candidateMetrics.RaceLogLoss:F4} vs {baselineMetrics!.RaceLogLoss:F4}, " +
+                                    $"runner LL {candidateMetrics.RunnerLogLoss:F4} vs {baselineMetrics.RunnerLogLoss:F4}.");
                                 continue;
                             }
 
+                            Console.WriteLine(
+                                $"[TrainAI] Keeping market-blind member {blindIndex + 1}: standalone dev race LL {blindDev.ValidationRaceLogLoss:F4}, " +
+                                $"ensemble race LL {candidateMetrics.RaceLogLoss:F4} (baseline {baselineMetrics?.RaceLogLoss:F4}), " +
+                                $"runner LL {candidateMetrics.RunnerLogLoss:F4} (baseline {baselineMetrics?.RunnerLogLoss:F4}).");
                             devMemberPredictions.Add(blindDev.ValidationPredictions);
                             var blindTest = _trainer.Train(
                                 blindModel,
@@ -1776,6 +1808,9 @@ namespace HorseRacingML.Controllers
                 return;
             }
 
+            var runningJob = latestJob.Status == BackgroundJobStatus.Queued
+                ? _jobStore.GetRunningJob()
+                : null;
             viewModel.PrepareJob = new SimulatorPrepareJobViewModel
             {
                 JobId = latestJob.Id,
@@ -1785,7 +1820,13 @@ namespace HorseRacingML.Controllers
                 Error = latestJob.Error,
                 CreatedUtc = latestJob.CreatedUtc,
                 StartedUtc = latestJob.StartedUtc,
-                CompletedUtc = latestJob.CompletedUtc
+                CompletedUtc = latestJob.CompletedUtc,
+                QueuePosition = latestJob.Status == BackgroundJobStatus.Queued
+                    ? _jobStore.GetQueuePosition(latestJob.Id)
+                    : 0,
+                BlockingJobName = runningJob?.DisplayName,
+                BlockingJobMessage = runningJob?.Message,
+                BlockingJobProgress = runningJob?.Progress
             };
         }
 
@@ -1908,6 +1949,15 @@ namespace HorseRacingML.Controllers
 
             bool isActive = latestJob.Status is BackgroundJobStatus.Queued
                 or BackgroundJobStatus.Running;
+            var runningJob = latestJob.Status == BackgroundJobStatus.Queued
+                ? _jobStore.GetRunningJob()
+                : null;
+            int queuePosition = latestJob.Status == BackgroundJobStatus.Queued
+                ? _jobStore.GetQueuePosition(latestJob.Id)
+                : 0;
+
+            Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+            Response.Headers.Pragma = "no-cache";
             return Json(new
             {
                 jobId = latestJob.Id,
@@ -1916,7 +1966,21 @@ namespace HorseRacingML.Controllers
                 message = latestJob.Message,
                 progress = latestJob.Progress,
                 error = latestJob.Error,
-                completedUtc = latestJob.CompletedUtc
+                createdUtc = latestJob.CreatedUtc,
+                startedUtc = latestJob.StartedUtc,
+                completedUtc = latestJob.CompletedUtc,
+                queuePosition,
+                runningJob = runningJob is null
+                    ? null
+                    : new
+                    {
+                        displayName = runningJob.DisplayName,
+                        kind = runningJob.Kind.ToString(),
+                        status = runningJob.Status.ToString(),
+                        message = runningJob.Message,
+                        progress = runningJob.Progress,
+                        startedUtc = runningJob.StartedUtc
+                    }
             });
         }
 
@@ -1988,16 +2052,36 @@ namespace HorseRacingML.Controllers
             }
 
             var activeModel = _repository.GetBestMLParameter();
-            if (!string.IsNullOrWhiteSpace(activeModel?.ModelHash) &&
-                !string.IsNullOrWhiteSpace(snapshot.Summary.ModelHash) &&
-                !string.Equals(
-                    activeModel.ModelHash,
-                    snapshot.Summary.ModelHash,
-                    StringComparison.OrdinalIgnoreCase))
+            var summary = snapshot.Summary;
+            string? predictionsHash = summary.PredictionsModelHash ?? summary.ModelHash;
+            if (!string.IsNullOrWhiteSpace(activeModel?.ModelHash))
             {
-                viewModel.StaleModelWarning =
-                    "This snapshot was produced by a different model than the currently active one. " +
-                    "Prepare a fresh snapshot before using these results for live decisions.";
+                if (string.IsNullOrWhiteSpace(summary.PredictionsModelHash) && !summary.UsedSavedModel)
+                {
+                    viewModel.StaleModelWarning =
+                        "This snapshot was produced by an unversioned retrained replica, so its predictions cannot be tied to the active artifact. " +
+                        "Prepare a fresh snapshot from the active model before using these results for live decisions.";
+                }
+                else if (!string.IsNullOrWhiteSpace(predictionsHash) &&
+                         !string.Equals(
+                             activeModel.ModelHash,
+                             predictionsHash,
+                             StringComparison.OrdinalIgnoreCase))
+                {
+                    viewModel.StaleModelWarning =
+                        "This snapshot was produced by a different model than the currently active one. " +
+                        "Prepare a fresh snapshot before using these results for live decisions.";
+                }
+                else if (!string.IsNullOrWhiteSpace(summary.CalibrationModelHash) &&
+                         !string.Equals(
+                             activeModel.ModelHash,
+                             summary.CalibrationModelHash,
+                             StringComparison.OrdinalIgnoreCase))
+                {
+                    viewModel.StaleModelWarning =
+                        "This snapshot was calibrated with a different model than the currently active one. " +
+                        "Prepare a fresh snapshot before using these results for live decisions.";
+                }
             }
 
             return viewModel;
@@ -2020,7 +2104,12 @@ namespace HorseRacingML.Controllers
                 MinProbabilitySpread = SimulatorFilterRequest.DefaultMinimumProbabilitySpread,
                 StakeMode = SimulatorStakeMode.Kelly,
                 SelectionStrategy = SimulatorSelectionStrategy.HighestDifferential,
-                PriceSource = SimulatorPriceSource.StartingPrice,
+                // Prefer the exchange price when the snapshot actually carries
+                // BSP/last-traded data; ResolvePrice falls back to SP for any
+                // runner without an exchange price.
+                PriceSource = snapshot?.Summary.HasBetfairPrices == true
+                    ? SimulatorPriceSource.BetfairSp
+                    : SimulatorPriceSource.StartingPrice,
                 BetsPerRace = 1,
                 MaxStakePercent = 100m,
                 MaxDailyStakePercent = 100m,

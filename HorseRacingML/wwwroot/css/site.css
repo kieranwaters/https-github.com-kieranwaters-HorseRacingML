@@ -347,3 +347,21 @@ html[data-theme="dark"] .theme-toggle .icon-sun {
 html[data-theme="dark"] .theme-toggle .icon-moon {
   display: none;
 }
+
+/* Betting simulator preparation status */
+#simJobProgress {
+  transition: width 0.6s ease;
+}
+
+.progress-bar-indeterminate {
+  animation: simulator-progress-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes simulator-progress-indeterminate {
+  0% {
+    margin-left: -35%;
+  }
+  100% {
+    margin-left: 100%;
+  }
+}

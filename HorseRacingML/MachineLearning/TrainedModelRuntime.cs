@@ -105,6 +105,31 @@ namespace HorseRacingML.ML
                 StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// Builds a runtime directly from an in-memory model. The dev sweeps
+        /// train with <c>persistWeights: false</c>; this lets the permutation
+        /// screen score the trained model on shuffled dev rows without writing
+        /// an artifact first.
+        /// </summary>
+        public static TrainedModelRuntime FromModel(TrainedModel model)
+        {
+            if (model is null)
+            {
+                throw new ArgumentNullException(nameof(model));
+            }
+
+            var runtime = new TrainedModelRuntime(model);
+            if (runtime._featureCount == 0 ||
+                runtime._mean.Length != runtime._featureCount ||
+                runtime._std.Length != runtime._featureCount)
+            {
+                throw new InvalidOperationException(
+                    "Model normalization does not match its feature schema.");
+            }
+
+            return runtime;
+        }
+
         public bool IsRaceSoftmax { get; }
 
         public bool IsEnsemble => _members.Count > 0;

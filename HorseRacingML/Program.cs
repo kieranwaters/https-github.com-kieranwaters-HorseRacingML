@@ -174,9 +174,17 @@ if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalI
         candidateReference,
         candidateReference.Seed ?? 42);
     candidate.RunDate = DateTime.UtcNow;
-    candidate.EarliestTrainingDate = builder.Configuration.GetValue<DateTime?>("Training:MinimumRaceDate")
+    candidate.EarliestTrainingDate = candidateReport.TrainStartDate
+        ?? builder.Configuration.GetValue<DateTime?>("Training:MinimumRaceDate")
         ?? new DateTime(2017, 1, 1);
-    candidate.TrainingStartDate = candidate.EarliestTrainingDate;
+    candidate.TrainingStartDate = candidateReport.TrainStartDate ?? candidate.EarliestTrainingDate;
+    // The persisted weights are retrained on train+dev, so the end of the dev
+    // window is the cutoff after which saved-model inference is safe.
+    candidate.TrainingEndDate = candidateReport.DevEndDate ?? candidateReport.TrainEndDate;
+    candidate.DevStartDate = candidateReport.DevStartDate;
+    candidate.DevEndDate = candidateReport.DevEndDate;
+    candidate.TestStartDate = candidateReport.TestStartDate;
+    candidate.TestEndDate = candidateReport.TestEndDate;
     candidate.Folds = 1;
     candidate.Fold = null;
     candidate.Objective = candidateReference.Objective ?? "RaceSoftmax";
@@ -486,12 +494,53 @@ if (args.Any(arg => string.Equals(arg, "--clv-report", StringComparison.OrdinalI
     return;
 }
 
-// Resumable price-data backfill: official rating, headgear, medication and
-// the opening/touched price range from the Sporting Life result JSON.
+// Fast, resumable results backfill using the JSON result pages. This is the
+// same importer the price-data pass uses, but it also inserts missing races and
+// runners, so it is the right command for filling recent days or a hole in the
+// history:
+//   --backfill-results --from 2026-11-19 --to 2026-11-25 --parallelism 8
+// Add --force to revisit dates that already look complete.
+if (args.Any(arg => string.Equals(arg, "--backfill-results", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadResultsOption(string[] arguments, string name)
+    {
+        var index = Array.FindIndex(
+            arguments,
+            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
+    }
+
+    var fromValue = ReadResultsOption(args, "--from");
+    var toValue = ReadResultsOption(args, "--to");
+    var parallelismValue = ReadResultsOption(args, "--parallelism");
+    var fromDate = DateTime.TryParse(fromValue, out var parsedFrom)
+        ? parsedFrom.Date
+        : DateTime.Today.AddDays(-30);
+    var toDate = DateTime.TryParse(toValue, out var parsedTo)
+        ? parsedTo.Date
+        : DateTime.Today;
+    int parallelism = int.TryParse(parallelismValue, out var parsedParallelism)
+        ? Math.Clamp(parsedParallelism, 1, 32)
+        : 8;
+    bool force = args.Any(arg => string.Equals(arg, "--force", StringComparison.OrdinalIgnoreCase));
+
+    var resultsRepository = new RacingRepository(connectionString);
+    var resultsStatus = new ScrapingStatusService();
+    var resultsScraper = new RaceResultsJsonScraper(resultsRepository, resultsStatus);
+    resultsScraper.BackfillRange(fromDate, toDate, parallelism, force: force);
+    return;
+}
+
+// Resumable price-data backfill: official rating, draw, headgear, medication
+// and the opening/touched price range from the Sporting Life result JSON.
 // Existing result rows are updated in place; results and rolling state are
-// not duplicated.
+// not duplicated. Draw is included, so this also repairs the empty 2017+
+// draw column. Use --backfill-draw as a 2017-onward alias.
 //   --backfill-price-data --from 2024-01-01 --to 2026-11-18 --parallelism 8
-if (args.Any(arg => string.Equals(arg, "--backfill-price-data", StringComparison.OrdinalIgnoreCase)))
+//   --backfill-draw --from 2017-01-01 --to 2026-11-25 --parallelism 8
+var drawBackfillRequested = args.Any(arg => string.Equals(arg, "--backfill-draw", StringComparison.OrdinalIgnoreCase));
+if (drawBackfillRequested ||
+    args.Any(arg => string.Equals(arg, "--backfill-price-data", StringComparison.OrdinalIgnoreCase)))
 {
     static string? ReadPriceOption(string[] arguments, string name)
     {
@@ -506,7 +555,7 @@ if (args.Any(arg => string.Equals(arg, "--backfill-price-data", StringComparison
     var parallelismValue = ReadPriceOption(args, "--parallelism");
     var fromDate = DateTime.TryParse(fromValue, out var parsedFrom)
         ? parsedFrom.Date
-        : new DateTime(2024, 1, 1);
+        : drawBackfillRequested ? new DateTime(2017, 1, 1) : new DateTime(2024, 1, 1);
     var toDate = DateTime.TryParse(toValue, out var parsedTo)
         ? parsedTo.Date
         : DateTime.Today;
@@ -565,6 +614,495 @@ if (args.Any(arg => string.Equals(arg, "--backfill-market-movement", StringCompa
     return;
 }
 
+// Beaten-distance backfill: re-read the server-rendered Sporting Life result
+// page, where the finish distance is not present in the JSON payload. Only
+// existing (RaceId, HorseId) rows are updated; the columns are post-race and
+// are not model features.
+//   --backfill-distance-beaten --from 2017-01-01 --to 2026-11-25 --parallelism 8
+if (args.Any(arg => string.Equals(arg, "--backfill-distance-beaten", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadDistanceOption(string[] arguments, string name)
+    {
+        var index = Array.FindIndex(
+            arguments,
+            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
+    }
+
+    var fromValue = ReadDistanceOption(args, "--from");
+    var toValue = ReadDistanceOption(args, "--to");
+    var parallelismValue = ReadDistanceOption(args, "--parallelism");
+    var fromDate = DateTime.TryParse(fromValue, out var parsedFrom)
+        ? parsedFrom.Date
+        : new DateTime(2017, 1, 1);
+    var toDate = DateTime.TryParse(toValue, out var parsedTo)
+        ? parsedTo.Date
+        : DateTime.Today;
+    int parallelism = int.TryParse(parallelismValue, out var parsedParallelism)
+        ? Math.Clamp(parsedParallelism, 1, 32)
+        : 8;
+
+    var distanceRepository = new RacingRepository(connectionString);
+    var distanceStatus = new ScrapingStatusService();
+    var distanceScraper = new RaceResultsJsonScraper(distanceRepository, distanceStatus);
+    distanceScraper.BackfillRange(
+        fromDate,
+        toDate,
+        parallelism,
+        force: true,
+        distanceBeatenOnly: true);
+    return;
+}
+
+// Read-only probe for the Betfair Exchange Historical Portal. It logs in with
+// the configured Betfair credentials, opens historicdata.betfair.com and calls
+// the portal's own GetUserDetails/GetMyData endpoints. The raw responses are
+// written under %TEMP%\betfair-portal-probe for inspection; credentials are
+// never printed. This is a diagnostic for wiring up the historical downloader.
+if (args.Any(arg => string.Equals(arg, "--betfair-historical-probe", StringComparison.OrdinalIgnoreCase)))
+{
+    var betfairDownloadDirectory = Path.Combine(Path.GetTempPath(), "betfair-download-test");
+    Directory.CreateDirectory(betfairDownloadDirectory);
+    using var probeNavigation = new BetfairNavigationService(builder.Configuration, betfairDownloadDirectory);
+    try
+    {
+        probeNavigation.LoginAsync().GetAwaiter().GetResult();
+    }
+    catch (OpenQA.Selenium.WebDriverTimeoutException ex)
+    {
+        // The exchange navigation widget changes frequently. The SSO login has
+        // already completed by this point, which is all the historical portal
+        // needs, so continue instead of failing the probe.
+        Console.WriteLine($"[betfair-probe] post-login navigation wait timed out: {ex.Message.Split('\n')[0]}");
+    }
+    var probeDriver = probeNavigation.Driver;
+    probeDriver.Navigate().GoToUrl("https://historicdata.betfair.com/");
+    var probeWait = new OpenQA.Selenium.Support.UI.WebDriverWait(probeDriver, TimeSpan.FromSeconds(30));
+    probeWait.Until(d =>
+        ((OpenQA.Selenium.IJavaScriptExecutor)d).ExecuteScript("return document.readyState")?.ToString() == "complete");
+    Thread.Sleep(3000);
+
+    static string CallPortal(OpenQA.Selenium.IWebDriver driver, string path, string? body = null)
+        => (string)((OpenQA.Selenium.IJavaScriptExecutor)driver).ExecuteAsyncScript(
+            "var p=arguments[0], b=arguments[1], cb=arguments[arguments.length-1];" +
+            "var o={credentials:'include',headers:{'X-Application':'qlb5QZKofHAOD9FF'}};" +
+            "if(b){o.method='POST';o.headers['Content-Type']='application/json';o.body=b;}" +
+            "fetch(p,o).then(r=>r.text()).then(t=>cb(t)).catch(e=>cb('ERR '+e));",
+            path,
+            body);
+
+    static string? DownloadViaBrowser(OpenQA.Selenium.IWebDriver driver, string url, string directory)
+    {
+        Directory.CreateDirectory(directory);
+
+        ((OpenQA.Selenium.IJavaScriptExecutor)driver).ExecuteScript(
+            "var a=document.createElement('a');" +
+            "a.href=arguments[0];" +
+            "a.download='betfair-download.zip';" +
+            "document.body.appendChild(a);a.click();a.remove();",
+            url);
+
+        var deadline = DateTime.UtcNow.AddMinutes(3);
+        while (DateTime.UtcNow < deadline)
+        {
+            var files = Directory.GetFiles(directory);
+            if (files.Length > 0 &&
+                !files.Any(file => file.EndsWith(".crdownload", StringComparison.OrdinalIgnoreCase)))
+            {
+                return files.OrderByDescending(File.GetLastWriteTimeUtc).First();
+            }
+
+            Thread.Sleep(1000);
+        }
+
+        return null;
+    }
+
+    var detailsJson = CallPortal(probeDriver, "/ExchangeHistoricalStore/v1.0/api/GetUserDetails");
+    var myDataJson = CallPortal(probeDriver, "/ExchangeHistoricalStore/v1.0/api/GetMyData");
+    var accessBody = JsonSerializer.Serialize(new
+    {
+        sport = "Horse Racing",
+        plan = "Basic Plan",
+        fromDay = 1,
+        fromMonth = 1,
+        fromYear = 2020,
+        toDay = 31,
+        toMonth = 12,
+        toYear = 2022
+    });
+    var accessJson = CallPortal(
+        probeDriver,
+        "/ExchangeHistoricalStore/v1.0/api/doesUserHaveAccess",
+        accessBody);
+    var monthAccessBody = JsonSerializer.Serialize(new
+    {
+        sport = "Horse Racing",
+        plan = "Basic Plan",
+        fromDay = 1,
+        fromMonth = 1,
+        fromYear = 2020,
+        toDay = 31,
+        toMonth = 1,
+        toYear = 2020
+    });
+    var monthAccessJson = CallPortal(
+        probeDriver,
+        "/ExchangeHistoricalStore/v1.0/api/doesUserHaveAccess",
+        monthAccessBody);
+    var monthHasAccess = false;
+    try
+    {
+        using var monthAccessDocument = JsonDocument.Parse(monthAccessJson);
+        monthHasAccess = monthAccessDocument.RootElement.TryGetProperty("hasAccess", out var hasAccessElement) &&
+                         hasAccessElement.ValueKind == JsonValueKind.True;
+    }
+    catch
+    {
+        // Treat an unreadable response as no access.
+    }
+    var collectionsJson = CallPortal(
+        probeDriver,
+        "/ExchangeHistoricalStore/v1.0/api/GetCollectionOptions",
+        accessBody);
+    var validateBody = JsonSerializer.Serialize(new
+    {
+        plan = "Basic Plan",
+        sport = "Horse Racing",
+        from = "2020-01-01",
+        to = "2020-01-31"
+    });
+    var validateJson = CallPortal(
+        probeDriver,
+        "/ExchangeHistoricalStore/v1.0/api/ValidateBasketItem",
+        validateBody);
+    var purchaseJson = string.Empty;
+    var preDownloadJson = string.Empty;
+    try
+    {
+        using var validateDocument = JsonDocument.Parse(validateJson);
+        var cost = validateDocument.RootElement.TryGetProperty("cost", out var costElement)
+            ? costElement.GetDecimal()
+            : -1m;
+        if (monthHasAccess)
+        {
+            Console.WriteLine("[betfair-probe] already purchased for this month; skipping purchase");
+        }
+        else if (cost != 0m)
+        {
+            Console.WriteLine($"[betfair-probe] refusing purchase: quoted cost is {cost}");
+        }
+        else
+        {
+            var purchaseBody = JsonSerializer.Serialize(new[]
+            {
+                new
+                {
+                    plan = "Basic Plan",
+                    sport = "Horse Racing",
+                    from = "2020-01-01",
+                    to = "2020-01-31",
+                    cost = 0m
+                }
+            });
+            purchaseJson = CallPortal(
+                probeDriver,
+                "/ExchangeHistoricalStore/v1.0/api/purchaseBasket",
+                purchaseBody);
+            try
+            {
+                using var purchaseDocument = JsonDocument.Parse(purchaseJson);
+                var root = purchaseDocument.RootElement;
+                var purchaseId = root.TryGetProperty("purchaseId", out var idElement) ? idElement.ToString() : "?";
+                var amount = root.TryGetProperty("amount", out var amountElement) ? amountElement.ToString() : "?";
+                var itemCount = root.TryGetProperty("purchaseItems", out var itemsElement) &&
+                                itemsElement.ValueKind == JsonValueKind.Array
+                    ? itemsElement.GetArrayLength()
+                    : 0;
+                Console.WriteLine(
+                    $"[betfair-probe] purchaseBasket: id={purchaseId}, amount={amount}, items={itemCount}");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[betfair-probe] purchaseBasket summary failed: {ex.Message}");
+            }
+        }
+
+            var preDownloadBody = JsonSerializer.Serialize(new[]
+            {
+                new
+                {
+                    plan = "Basic Plan",
+                    sport = "Horse Racing",
+                    fromYear = 2020,
+                    fromMonth = 1,
+                    fromDay = 1,
+                    toYear = 2020,
+                    toMonth = 1,
+                    toDay = 31
+                }
+            });
+            preDownloadJson = CallPortal(
+                probeDriver,
+                "/ExchangeHistoricalStore/v1.0/api/PreDownload",
+                preDownloadBody);
+            Console.WriteLine($"[betfair-probe] PreDownload: {preDownloadJson}");
+
+            try
+            {
+                using var preDownloadDocument = JsonDocument.Parse(preDownloadJson);
+                var key = preDownloadDocument.RootElement.TryGetProperty("key", out var keyElement)
+                    ? keyElement.GetString()
+                    : null;
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    var downloadDirectory = betfairDownloadDirectory;
+                    Directory.CreateDirectory(downloadDirectory);
+                    foreach (var existing in Directory.GetFiles(downloadDirectory))
+                    {
+                        try
+                        {
+                            File.Delete(existing);
+                        }
+                        catch
+                        {
+                            // A previous test file may still be open; a new name will be used.
+                        }
+                    }
+
+                    var downloadUrl =
+                        "https://historicdata.betfair.com/ExchangeHistoricalStore/v1.0/api/DownloadBasketFiles?key=" +
+                        Uri.EscapeDataString(key);
+                    var downloadedFile = DownloadViaBrowser(probeDriver, downloadUrl, downloadDirectory);
+                    if (downloadedFile is null)
+                    {
+                        Console.WriteLine("[betfair-probe] browser download did not produce a file");
+                    }
+                    else
+                    {
+                        var fileInfo = new FileInfo(downloadedFile);
+                        Console.WriteLine($"[betfair-probe] saved {downloadedFile} ({fileInfo.Length} bytes)");
+                        try
+                        {
+                            using var archive = System.IO.Compression.ZipFile.OpenRead(downloadedFile);
+                            Console.WriteLine(
+                                $"[betfair-probe] zip entries: {archive.Entries.Count}; " +
+                                $"first: {string.Join(", ", archive.Entries.Take(5).Select(e => e.FullName))}");
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"[betfair-probe] not a readable zip: {ex.Message}");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[betfair-probe] download test failed: {ex.Message}");
+            }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[betfair-probe] purchase/pre-download failed: {ex.Message}");
+    }
+
+    var probeDirectory = Path.Combine(Path.GetTempPath(), "betfair-portal-probe");
+    Directory.CreateDirectory(probeDirectory);
+    File.WriteAllText(Path.Combine(probeDirectory, "GetMyData.json"), myDataJson);
+    File.WriteAllText(Path.Combine(probeDirectory, "DoesUserHaveAccess.json"), accessJson);
+    File.WriteAllText(Path.Combine(probeDirectory, "GetCollectionOptions.json"), collectionsJson);
+    File.WriteAllText(Path.Combine(probeDirectory, "ValidateBasketItem.json"), validateJson);
+    File.WriteAllText(Path.Combine(probeDirectory, "PreDownload.json"), preDownloadJson);
+
+    Console.WriteLine($"[betfair-probe] GetUserDetails: {detailsJson.Length} chars");
+    Console.WriteLine($"[betfair-probe] GetMyData: {myDataJson.Length} chars");
+    Console.WriteLine($"[betfair-probe] doesUserHaveAccess: {accessJson}");
+    Console.WriteLine($"[betfair-probe] ValidateBasketItem: {validateJson}");
+    foreach (var (label, json) in new[] { ("details", detailsJson), ("myData", myDataJson) })
+    {
+        if (json.StartsWith("ERR", StringComparison.Ordinal))
+        {
+            Console.WriteLine($"[betfair-probe] {label}: {json}");
+            continue;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                var names = root.EnumerateObject().Select(property => property.Name).ToArray();
+                Console.WriteLine($"[betfair-probe] {label} keys: {string.Join(", ", names)}");
+                if (root.TryGetProperty("isLoggedIn", out var loggedIn))
+                {
+                    Console.WriteLine($"[betfair-probe] isLoggedIn={loggedIn}");
+                }
+                foreach (var property in root.EnumerateObject())
+                {
+                    if (property.Value.ValueKind == JsonValueKind.Array)
+                    {
+                        Console.WriteLine($"[betfair-probe] {label}.{property.Name}: {property.Value.GetArrayLength()} items");
+                    }
+                }
+            }
+            else
+            {
+                Console.WriteLine($"[betfair-probe] {label} root kind: {root.ValueKind}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[betfair-probe] {label} parse failed: {ex.Message}");
+        }
+    }
+
+    return;
+}
+
+// Download the free BASIC horse-racing archives from Betfair Historical Data
+// and import them in the same run. The downloader purchases only zero-cost
+// BASIC months, refuses any non-zero quote, and processes one month at a time.
+//   --download-betfair-historical --from 2015-04-01 --to 2026-11-30
+//       [--download-dir <dir>] [--keep-archives] [--no-import] [--filtered]
+// --filtered requests only WIN markets for GB/IE, which makes the archives
+// much smaller and faster to import.
+if (args.Any(arg => string.Equals(arg, "--download-betfair-historical", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadBetfairDownloadOption(string[] arguments, string name)
+    {
+        var index = Array.FindIndex(
+            arguments,
+            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
+    }
+
+    var downloadFrom = DateTime.TryParse(ReadBetfairDownloadOption(args, "--from"), out var parsedDownloadFrom)
+        ? parsedDownloadFrom.Date
+        : new DateTime(2015, 4, 1);
+    var downloadTo = DateTime.TryParse(ReadBetfairDownloadOption(args, "--to"), out var parsedDownloadTo)
+        ? parsedDownloadTo.Date
+        : DateTime.Today;
+    var downloadDirectory = ReadBetfairDownloadOption(args, "--download-dir");
+    if (string.IsNullOrWhiteSpace(downloadDirectory))
+    {
+        downloadDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "HorseRacingML",
+            "betfair-historical");
+    }
+
+    var importDownloads = !args.Any(arg => string.Equals(arg, "--no-import", StringComparison.OrdinalIgnoreCase));
+    var keepArchives = args.Any(arg => string.Equals(arg, "--keep-archives", StringComparison.OrdinalIgnoreCase));
+    var filteredDownload = args.Any(arg => string.Equals(arg, "--filtered", StringComparison.OrdinalIgnoreCase));
+
+    using var historicalDownloader = new BetfairHistoricalDownloader(
+        builder.Configuration,
+        connectionString,
+        downloadDirectory,
+        Console.WriteLine);
+    historicalDownloader.Run(downloadFrom, downloadTo, importDownloads, keepArchives, filteredDownload);
+    return;
+}
+
+// Irish results from the official HRI archive. This fills the 2000-2002 gap,
+// which is missing from the historical result source. The importer is
+// resumable by date and writes Source='HRI'.
+//   --import-hri --from 2000-01-01 --to 2002-12-31 [--max-days N] [--force]
+if (args.Any(arg => string.Equals(arg, "--import-hri", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadHriOption(string[] arguments, string name)
+    {
+        var index = Array.FindIndex(
+            arguments,
+            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
+    }
+
+    var hriFrom = DateTime.TryParse(ReadHriOption(args, "--from"), out var parsedHriFrom)
+        ? parsedHriFrom.Date
+        : new DateTime(2000, 1, 1);
+    var hriTo = DateTime.TryParse(ReadHriOption(args, "--to"), out var parsedHriTo)
+        ? parsedHriTo.Date
+        : new DateTime(2002, 12, 31);
+    var hriMaxDaysValue = ReadHriOption(args, "--max-days");
+    int? hriMaxDays = int.TryParse(hriMaxDaysValue, out var parsedHriMaxDays) && parsedHriMaxDays > 0
+        ? parsedHriMaxDays
+        : null;
+    var hriDelayValue = ReadHriOption(args, "--delay-ms");
+    var hriDelay = int.TryParse(hriDelayValue, out var parsedHriDelay)
+        ? Math.Clamp(parsedHriDelay, 0, 10000)
+        : 300;
+    var hriForce = args.Any(arg => string.Equals(arg, "--force", StringComparison.OrdinalIgnoreCase));
+
+    using var hriImporter = new HriResultsImporter(connectionString, Console.WriteLine, hriDelay);
+    hriImporter.ImportRange(hriFrom, hriTo, hriMaxDays, hriForce);
+    return;
+}
+
+// Re-read the already imported HRI race pages and fill sire/dam/sex/colour in
+// HorsePedigree. Existing Racing TV values are preserved.
+//   --backfill-hri-pedigree [--max-races N] [--delay-ms 300]
+if (args.Any(arg => string.Equals(arg, "--backfill-hri-pedigree", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadHriPedigreeOption(string[] arguments, string name)
+    {
+        var index = Array.FindIndex(
+            arguments,
+            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
+    }
+
+    var maxRacesValue = ReadHriPedigreeOption(args, "--max-races");
+    int? maxRaces = int.TryParse(maxRacesValue, out var parsedMaxRaces) && parsedMaxRaces > 0
+        ? parsedMaxRaces
+        : null;
+    var delayValue = ReadHriPedigreeOption(args, "--delay-ms");
+    var delay = int.TryParse(delayValue, out var parsedDelay)
+        ? Math.Clamp(parsedDelay, 0, 10000)
+        : 300;
+
+    using var hriPedigreeImporter = new HriResultsImporter(connectionString, Console.WriteLine, delay);
+    hriPedigreeImporter.BackfillPedigrees(maxRaces);
+    return;
+}
+
+// Update-only HRI metadata backfill for years already present in the database.
+// Matches by date/course/off time and fills NULL ratings/weights/draw; also
+// refreshes pedigrees for 2003-2008 horses.
+//   --backfill-hri-metadata --from 2003-01-01 --to 2016-12-31
+//       [--max-days N] [--delay-ms 200] [--no-pedigrees]
+if (args.Any(arg => string.Equals(arg, "--backfill-hri-metadata", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadHriMetaOption(string[] arguments, string name)
+    {
+        var index = Array.FindIndex(
+            arguments,
+            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
+    }
+
+    var metaFrom = DateTime.TryParse(ReadHriMetaOption(args, "--from"), out var parsedMetaFrom)
+        ? parsedMetaFrom.Date
+        : new DateTime(2003, 1, 1);
+    var metaTo = DateTime.TryParse(ReadHriMetaOption(args, "--to"), out var parsedMetaTo)
+        ? parsedMetaTo.Date
+        : new DateTime(2016, 12, 31);
+    var metaMaxDaysValue = ReadHriMetaOption(args, "--max-days");
+    int? metaMaxDays = int.TryParse(metaMaxDaysValue, out var parsedMetaMaxDays) && parsedMetaMaxDays > 0
+        ? parsedMetaMaxDays
+        : null;
+    var metaDelayValue = ReadHriMetaOption(args, "--delay-ms");
+    var metaDelay = int.TryParse(metaDelayValue, out var parsedMetaDelay)
+        ? Math.Clamp(parsedMetaDelay, 0, 10000)
+        : 200;
+    var metaPedigrees = !args.Any(arg => string.Equals(arg, "--no-pedigrees", StringComparison.OrdinalIgnoreCase));
+
+    using var hriMetaImporter = new HriResultsImporter(connectionString, Console.WriteLine, metaDelay);
+    hriMetaImporter.BackfillMetadata(metaFrom, metaTo, metaPedigrees, metaMaxDays);
+    return;
+}
+
 // Import Betfair Historical Data files (BASIC/ADVANCED/PRO). BASIC is free and
 // supplies BSP plus one-minute last-traded prices; ADVANCED/PRO also supply
 // traded volume and the available-to-back/lay ladder. The command reads
@@ -609,10 +1147,14 @@ if (args.Any(arg => string.Equals(arg, "--racingtv-status", StringComparison.Ord
 // Racing TV backfills. Sectionals are free from March 2023 (GB) and January
 // 2024 (IRE). The breeding pass reads sire/dam/damsire from the public
 // racecards and is useful from the start of the racecard archive (2009+).
+// The racecard pass fills the winner's prize (not total purse), class and
+// draw for the pre-2017 archive; Racing TV does not expose official ratings.
 //   --backfill-sectionals [--from 2023-03-01] [--to 2026-12-31] [--max-days 30] [--force]
 //   --backfill-breeding   [--from 2009-01-01] [--to 2026-12-31] [--max-days 30] [--force]
+//   --backfill-racingtv-racecard [--from 2009-01-01] [--to 2016-12-31] [--max-days 30] [--force]
 if (args.Any(arg => string.Equals(arg, "--backfill-sectionals", StringComparison.OrdinalIgnoreCase)) ||
-    args.Any(arg => string.Equals(arg, "--backfill-breeding", StringComparison.OrdinalIgnoreCase)))
+    args.Any(arg => string.Equals(arg, "--backfill-breeding", StringComparison.OrdinalIgnoreCase)) ||
+    args.Any(arg => string.Equals(arg, "--backfill-racingtv-racecard", StringComparison.OrdinalIgnoreCase)))
 {
     static string? ReadRacingTvOption(string[] arguments, string name)
     {
@@ -626,9 +1168,16 @@ if (args.Any(arg => string.Equals(arg, "--backfill-sectionals", StringComparison
         arg => string.Equals(arg, "--backfill-sectionals", StringComparison.OrdinalIgnoreCase));
     bool includeBreeding = args.Any(
         arg => string.Equals(arg, "--backfill-breeding", StringComparison.OrdinalIgnoreCase));
+    bool includeRacecardData = args.Any(
+        arg => string.Equals(arg, "--backfill-racingtv-racecard", StringComparison.OrdinalIgnoreCase));
     DateTime defaultFrom = includeSectionals
         ? builder.Configuration.GetValue<DateTime?>("RacingTv:SectionalBackfillFrom") ?? new DateTime(2023, 3, 1)
-        : builder.Configuration.GetValue<DateTime?>("RacingTv:BreedingBackfillFrom") ?? new DateTime(2009, 1, 1);
+        : includeBreeding
+            ? builder.Configuration.GetValue<DateTime?>("RacingTv:BreedingBackfillFrom") ?? new DateTime(2009, 1, 1)
+            : new DateTime(2009, 1, 1);
+    DateTime defaultTo = includeRacecardData && !includeSectionals && !includeBreeding
+        ? new DateTime(2016, 12, 31)
+        : DateTime.Today;
 
     var fromValue = ReadRacingTvOption(args, "--from");
     var toValue = ReadRacingTvOption(args, "--to");
@@ -639,7 +1188,7 @@ if (args.Any(arg => string.Equals(arg, "--backfill-sectionals", StringComparison
         : defaultFrom.Date;
     DateTime toDate = DateTime.TryParse(toValue, out var parsedRacingTvTo)
         ? parsedRacingTvTo.Date
-        : DateTime.Today;
+        : defaultTo;
     int? maxDays = int.TryParse(maxDaysValue, out var parsedMaxDays) && parsedMaxDays > 0
         ? parsedMaxDays
         : (int?)null;
@@ -655,14 +1204,17 @@ if (args.Any(arg => string.Equals(arg, "--backfill-sectionals", StringComparison
         toDate,
         includeSectionals,
         includeBreeding,
+        includeRacecardData,
         force,
         maxDays,
         Console.WriteLine).GetAwaiter().GetResult();
 
     Console.WriteLine(
-        $"[racingtv] {(includeSectionals ? "sectionals" : "breeding")}: " +
+        $"[racingtv] {(includeSectionals ? "sectionals" : includeBreeding ? "breeding" : "racecard")}: " +
         $"{racingTvSummary.SectionalRowsUpserted} sectional rows, " +
-        $"{racingTvSummary.PedigreeRowsUpserted} pedigree rows.");
+        $"{racingTvSummary.PedigreeRowsUpserted} pedigree rows, " +
+        $"{racingTvSummary.RacecardRacesUpdated} racecard rows, " +
+        $"{racingTvSummary.DrawsUpdated} draws.");
     return;
 }
 
@@ -1097,30 +1649,118 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-feature-blocks-dev", StringC
     }
 
     var blocksRepository = new RacingRepository(connectionString);
-    var blocksTemplate = blocksRepository.GetMLParameterById(85)
-        ?? blocksRepository.GetBestMLParameter()
-        ?? new MLParameter
-        {
-            Units = 128,
-            Layers = 2,
-            Dropout = 0.15,
-            LearningRate = 0.0007,
-            Epochs = 10,
-            BatchSize = 500,
-            Folds = 1,
-            RaceBatchSize = 64,
-            Seed = 42
-        };
+    int? blocksParameterId = int.TryParse(ReadBlocksArg(args, "--id"), out var parsedBlocksParameterId)
+        ? parsedBlocksParameterId
+        : null;
+    var blocksTemplate = blocksParameterId.HasValue
+        ? blocksRepository.GetMLParameterById(blocksParameterId.Value)
+            ?? throw new InvalidOperationException(
+                $"No MLParameters row with Id {blocksParameterId.Value} was found.")
+        : blocksRepository.GetMLParameterById(85)
+            ?? blocksRepository.GetBestMLParameter()
+            ?? new MLParameter
+            {
+                Units = 128,
+                Layers = 2,
+                Dropout = 0.15,
+                LearningRate = 0.0007,
+                Epochs = 10,
+                BatchSize = 500,
+                Folds = 1,
+                RaceBatchSize = 64,
+                Seed = 42
+            };
+    bool removeBlocks = args.Any(
+        arg => string.Equals(arg, "--remove-blocks", StringComparison.OrdinalIgnoreCase));
+    var blocksFeatureBlocks = ReadBlocksArg(args, "--feature-blocks");
+    if (!string.IsNullOrWhiteSpace(blocksFeatureBlocks))
+    {
+        blocksTemplate.FeatureBlocks = blocksFeatureBlocks;
+    }
+
+    static List<string> ParseBlocksFeatureList(string? value)
+    {
+        return (value ?? string.Empty)
+            .Split(new[] { ',', ';', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(item => item.Trim())
+            .Where(item => item.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    var blocksSeeds = ParseBlocksFeatureList(ReadBlocksArg(args, "--seeds"))
+        .Select(value => int.TryParse(value, out var parsed) ? parsed : 0)
+        .Where(value => value > 0)
+        .Distinct()
+        .ToList();
+    if (blocksSeeds.Count == 0)
+    {
+        blocksSeeds.Add(int.TryParse(ReadBlocksArg(args, "--seed"), out var parsedBlocksSeed)
+            ? parsedBlocksSeed
+            : 42);
+    }
+
+    var blocksDropFeatures = ParseBlocksFeatureList(ReadBlocksArg(args, "--drop-features"));
+    var blocksBaselineDropFeatures = ParseBlocksFeatureList(
+        ReadBlocksArg(args, "--baseline-drop-features"));
+    var blocksDropOneFeatures = ParseBlocksFeatureList(ReadBlocksArg(args, "--drop-one-features"));
+    var blocksDropOneWeights = ReadBlocksArg(args, "--drop-one-weights");
+    int? blocksMaxEpochs = int.TryParse(ReadBlocksArg(args, "--epochs"), out var parsedBlocksEpochs) &&
+        parsedBlocksEpochs > 0
+            ? parsedBlocksEpochs
+            : null;
+    var blocksDropOneSkip = ParseBlocksFeatureList(ReadBlocksArg(args, "--drop-one-skip"));
+    var blocksDropOneSkipFile = ReadBlocksArg(args, "--drop-one-skip-file");
+    if (!string.IsNullOrWhiteSpace(blocksDropOneSkipFile) && File.Exists(blocksDropOneSkipFile))
+    {
+        blocksDropOneSkip = blocksDropOneSkip
+            .Concat(
+                File.ReadAllLines(blocksDropOneSkipFile)
+                    .SelectMany(line => line.Split(
+                        new[] { ',', ';', '|', ' ', '\t' },
+                        StringSplitOptions.RemoveEmptyEntries)))
+            .Select(item => item.Trim())
+            .Where(item => item.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    var blocksDropOneBlockText = ReadBlocksArg(args, "--drop-one-block");
+    var blocksDropOneBlock = string.IsNullOrWhiteSpace(blocksDropOneBlockText)
+        ? FeatureBlocks.None
+        : FeatureBlockNames.Parse(blocksDropOneBlockText, FeatureBlocks.None);
+    var blocksPermuteFeatures = ParseBlocksFeatureList(ReadBlocksArg(args, "--permute-features"));
+    var blocksPermuteBlockText = ReadBlocksArg(args, "--permute-block");
+    var blocksPermuteBlock = string.IsNullOrWhiteSpace(blocksPermuteBlockText)
+        ? FeatureBlocks.None
+        : FeatureBlockNames.Parse(blocksPermuteBlockText, FeatureBlocks.None);
+    bool blocksPermuteOnly = blocksPermuteFeatures.Count > 0 ||
+        blocksPermuteBlock != FeatureBlocks.None;
+    int? blocksResumeSeed = int.TryParse(ReadBlocksArg(args, "--resume-seed"), out var parsedResumeSeed)
+        ? parsedResumeSeed
+        : null;
+
+    DateTime? blocksDevStart = DateTime.TryParse(
+        ReadBlocksArg(args, "--dev-start"),
+        out var parsedBlocksDevStart)
+        ? parsedBlocksDevStart
+        : null;
+    DateTime? blocksDevEnd = DateTime.TryParse(
+        ReadBlocksArg(args, "--dev-end"),
+        out var parsedBlocksDevEnd)
+        ? parsedBlocksDevEnd
+        : null;
     var blocksText = ReadBlocksArg(args, "--blocks")
-        ?? "TrainerForm,FormContext,DeepForm,WeatherBalance,WeatherExtended";
+        ?? (removeBlocks
+            ? blocksTemplate.FeatureBlocks ?? FeatureBlockNames.Format(FeatureBlocks.Default)
+            : blocksPermuteOnly
+                ? "none"
+                : "TrainerForm,FormContext,DeepForm,WeatherBalance,WeatherExtended");
     var blocksToTest = blocksText
         .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries)
         .Select(name => FeatureBlockNames.Parse(name, FeatureBlocks.None))
         .Where(block => block != FeatureBlocks.None)
         .ToList();
-    int blocksSeed = int.TryParse(ReadBlocksArg(args, "--seed"), out var parsedBlocksSeed)
-        ? parsedBlocksSeed
-        : 42;
     var blocksOutputIndex = Array.FindIndex(
         args,
         arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
@@ -1164,15 +1804,81 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-feature-blocks-dev", StringC
         builder.Configuration,
         blocksRepository,
         blocksTemplate,
-        blocksTemplate.DevStartDate ?? new DateTime(2024, 12, 13),
-        blocksTemplate.DevEndDate ?? new DateTime(2025, 11, 29),
+        blocksDevStart ?? blocksTemplate.DevStartDate ?? new DateTime(2024, 12, 13),
+        blocksDevEnd ?? blocksTemplate.DevEndDate ?? new DateTime(2025, 11, 29),
         blocksToTest,
-        blocksSeed,
+        blocksSeeds,
         Console.WriteLine,
         WriteBlocksReport,
-        blocksResumeReport);
+        blocksResumeReport,
+        removeBlocks,
+        blocksDropFeatures,
+        blocksPermuteFeatures,
+        blocksPermuteBlock,
+        blocksResumeSeed,
+        blocksPermuteOnly,
+        blocksDropOneFeatures,
+        blocksDropOneBlock,
+        blocksBaselineDropFeatures,
+        blocksDropOneWeights,
+        blocksMaxEpochs,
+        blocksDropOneSkip);
     WriteBlocksReport(blocksReport);
     Console.WriteLine($"[blocks-dev] report written to {blocksOutputPath}");
+    return;
+}
+
+// Persist a completed FeatureBlockDevSweep report into MLParameters. Each
+// candidate/seed becomes one row, grouped by ExperimentKey, so the three seeds
+// of a baseline or ablation can be queried together.
+if (args.Any(arg => string.Equals(arg, "--store-feature-block-report", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadStoreArg(string[] arguments, string name)
+    {
+        int index = Array.FindIndex(
+            arguments,
+            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
+    }
+
+    var storeReportPath = ReadStoreArg(args, "--report");
+    if (string.IsNullOrWhiteSpace(storeReportPath) || !File.Exists(storeReportPath))
+    {
+        Console.WriteLine($"[store] report not found: {storeReportPath}");
+        return;
+    }
+
+    var storeRepository = new RacingRepository(connectionString);
+    var storeTemplateId = int.TryParse(ReadStoreArg(args, "--id"), out var parsedStoreId)
+        ? parsedStoreId
+        : 97;
+    var storeTemplate = storeRepository.GetMLParameterById(storeTemplateId)
+        ?? throw new InvalidOperationException(
+            $"No MLParameters row with Id {storeTemplateId} was found.");
+
+    var storeExperiment = Guid.TryParse(ReadStoreArg(args, "--experiment"), out var parsedExperiment)
+        ? parsedExperiment
+        : Guid.NewGuid();
+
+    var storeReport = JsonSerializer.Deserialize<FeatureBlockDevSweep.Report>(
+        File.ReadAllText(storeReportPath),
+        new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+    if (storeReport is null || storeReport.Candidates.Count == 0)
+    {
+        Console.WriteLine($"[store] report has no candidates: {storeReportPath}");
+        return;
+    }
+
+    Console.WriteLine(
+        $"[store] report {storeReportPath}: {storeReport.Candidates.Count} candidate(s), " +
+        $"seeds [{string.Join(",", storeReport.Seeds)}], experiment {storeExperiment}");
+    FeatureBlockReportStore.Store(
+        storeRepository,
+        storeTemplate,
+        storeReport,
+        storeExperiment,
+        Console.WriteLine);
+    Console.WriteLine($"[store] experiment key: {storeExperiment}");
     return;
 }
 
@@ -1331,6 +2037,12 @@ if (args.Any(arg => string.Equals(arg, "--train-ensemble", StringComparison.Ordi
         overrides["Training:MinimumMarketRaceDate"] = trainMinimumDate;
     }
 
+    var trainFeatureBlocks = ReadTrainArg(args, "--feature-blocks");
+    if (!string.IsNullOrWhiteSpace(trainFeatureBlocks))
+    {
+        overrides["Training:FeatureBlocks"] = trainFeatureBlocks;
+    }
+
     var ensembleSizeValue = ReadTrainArg(args, "--ensemble-size");
     if (!string.IsNullOrWhiteSpace(ensembleSizeValue))
     {
@@ -1346,6 +2058,11 @@ if (args.Any(arg => string.Equals(arg, "--train-ensemble", StringComparison.Ordi
     if (args.Any(arg => string.Equals(arg, "--no-blind", StringComparison.OrdinalIgnoreCase)))
     {
         overrides["Training:MarketBlindEnsembleMembers"] = "0";
+    }
+
+    if (args.Any(arg => string.Equals(arg, "--no-lightgbm", StringComparison.OrdinalIgnoreCase)))
+    {
+        overrides["Training:LightGbmEnsembleMember"] = "false";
     }
 
     if (args.Any(arg => string.Equals(arg, "--force", StringComparison.OrdinalIgnoreCase)))
@@ -1401,6 +2118,53 @@ if (args.Any(arg => string.Equals(arg, "--train-ensemble", StringComparison.Ordi
 
     static string trainConfigValue(IConfiguration configuration, string key) =>
         configuration.GetValue<string>(key) ?? "(default)";
+}
+
+// Prepare a betting-simulator snapshot from the command line. The web page
+// uses the same service through the background worker; this branch makes a
+// 12-month run reproducible without keeping a browser request open.
+if (args.Any(arg => string.Equals(arg, "--prepare-simulator", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadSimulatorArg(string[] arguments, string name)
+    {
+        int index = Array.FindIndex(
+            arguments,
+            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
+    }
+
+    int simulatorMonths = int.TryParse(ReadSimulatorArg(args, "--months"), out var parsedMonths)
+        ? parsedMonths
+        : 12;
+    DateTime? simulatorFrom = DateTime.TryParse(ReadSimulatorArg(args, "--from"), out var parsedFrom)
+        ? parsedFrom
+        : null;
+    DateTime? simulatorTo = DateTime.TryParse(ReadSimulatorArg(args, "--to"), out var parsedTo)
+        ? parsedTo
+        : null;
+    var simulatorRequest = new SimulatorRunRequest
+    {
+        Months = simulatorMonths,
+        FromDate = simulatorFrom,
+        ToDate = simulatorTo
+    };
+
+    using var simulatorScope = app.Services.CreateScope();
+    var simulatorService = simulatorScope.ServiceProvider
+        .GetRequiredService<SimulatorSnapshotService>();
+    Console.WriteLine(
+        $"[simulator] preparing snapshot | months {simulatorMonths} | " +
+        $"from {simulatorFrom:yyyy-MM-dd} to {simulatorTo:yyyy-MM-dd}");
+    var simulatorResult = await simulatorService.PrepareAndStoreAsync(
+        simulatorRequest,
+        (message, percent) => Console.WriteLine(
+            $"[simulator]{(percent.HasValue ? $" {percent.Value,3}%" : string.Empty)} {message}"),
+        CancellationToken.None);
+    Console.WriteLine(
+        simulatorResult.Success
+            ? $"[simulator] snapshot ready: {simulatorResult.SnapshotKey}"
+            : $"[simulator] failed: {simulatorResult.Error}");
+    return;
 }
 
 // Configure the HTTP request pipeline.

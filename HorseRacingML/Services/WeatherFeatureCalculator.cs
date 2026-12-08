@@ -80,7 +80,7 @@ namespace HorseRacingML.Services
             }
 
             var normalizedSurface = FeatureText.NormalizeSurface(surface);
-            var normalizedGoing = FeatureText.NormalizeCategory(lastGoing);
+            var normalizedGoing = FeatureText.NormalizeGoing(lastGoing);
             var turf = normalizedSurface is not ("allweather" or "dirt" or "standard") &&
                        !normalizedGoing.Contains("standard", StringComparison.Ordinal);
 
@@ -146,7 +146,7 @@ namespace HorseRacingML.Services
         /// </summary>
         public static int? GoingIndex(string? going)
         {
-            var value = FeatureText.NormalizeCategory(going);
+            var value = FeatureText.NormalizeGoing(going);
             if (string.IsNullOrWhiteSpace(value) || value == "unknown")
             {
                 return null;

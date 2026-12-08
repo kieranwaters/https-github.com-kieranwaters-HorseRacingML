@@ -21,7 +21,8 @@ namespace HorseRacingML.ML
                 List<string> featureKeys,
                 Dictionary<string, int> featureDimensions,
                 Dictionary<string, Dictionary<string, int>> stringMaps,
-                NormalizationParameters normalization)
+                NormalizationParameters normalization,
+                int[]? featureIndices = null)
             {
                 TrainingRaces = trainingRaces ?? throw new ArgumentNullException(nameof(trainingRaces));
                 ValidationRaces = validationRaces ?? throw new ArgumentNullException(nameof(validationRaces));
@@ -32,6 +33,14 @@ namespace HorseRacingML.ML
 
                 Races = TrainingRaces.Concat(ValidationRaces).ToList();
                 FeatureCount = featureDimensions.Values.Sum();
+                if (featureIndices is not null && featureIndices.Length != FeatureCount)
+                {
+                    throw new ArgumentException(
+                        "The feature projection must contain one source offset per encoded dimension.",
+                        nameof(featureIndices));
+                }
+
+                FeatureIndices = featureIndices;
             }
 
             public List<RaceExample> TrainingRaces { get; }
@@ -42,6 +51,12 @@ namespace HorseRacingML.ML
             public Dictionary<string, Dictionary<string, int>> StringMaps { get; }
             public NormalizationParameters Normalization { get; }
             public int FeatureCount { get; }
+            /// <summary>
+            /// Optional target-to-source column map for a zero-copy feature
+            /// projection. When null, the runner vectors already match the
+            /// data set schema.
+            /// </summary>
+            public int[]? FeatureIndices { get; }
             public int RowCount => Races.Sum(r => r.Runners.Count);
             public int TrainingRowCount => TrainingRaces.Sum(r => r.Runners.Count);
             public int ValidationRowCount => ValidationRaces.Sum(r => r.Runners.Count);
@@ -537,9 +552,7 @@ namespace HorseRacingML.ML
             float[] destination,
             int offset)
         {
-            var normalized = string.Equals(key, "Surface", StringComparison.OrdinalIgnoreCase)
-                ? FeatureText.NormalizeSurface(value)
-                : FeatureText.NormalizeCategory(value);
+            var normalized = FeatureText.NormalizeFeatureString(key, value);
 
             if (stringMaps.TryGetValue(key, out var map) && map.TryGetValue(normalized, out var index))
             {
@@ -559,9 +572,9 @@ namespace HorseRacingML.ML
             "SP_Fraction", "SP_Decimal", "OpeningFraction", "TouchedHighFraction", "TouchedLowFraction",
             "MarketDecimalOdds", "MarketMoveEarlyPrice", "MarketMoveLowPrice", "MarketMoveHighPrice",
             "BetfairSelectionId", "BetfairSP", "BetfairPreOffHigh", "BetfairPreOffLow",
-            "BetfairLastTradedPrice", "BetfairTradedVolume", "BetfairProjectedSP",
+            "BetfairLastTradedPrice", "BetfairProjectedSP",
             "MarketAnchorPrice", "MarketAnchorCapturedUtc",
-            "BetfairAvailableToBack", "BetfairAvailableToLay", "BetfairTotalMatched",
+            "BetfairTotalMatched",
             "BetfairMarketId", "BetfairMarketName", "BetfairBspReconciled",
             "HorseName", "JockeyName", "TrainerName", "Title", "RaceMonth", "RaceDayOfWeek", "Season",
             "ActualOff", "ScheduledOff", "RaceDate", "CourseName", "DistanceText", "Status",
@@ -639,9 +652,7 @@ namespace HorseRacingML.ML
                         {
                             accumulator.DistinctStrings ??= new HashSet<string>(StringComparer.Ordinal);
                             var text = value as string ?? value.ToString() ?? string.Empty;
-                            accumulator.DistinctStrings.Add(key == "Surface"
-                                ? FeatureText.NormalizeSurface(text)
-                                : FeatureText.NormalizeCategory(text));
+                            accumulator.DistinctStrings.Add(FeatureText.NormalizeFeatureString(key, text));
                         }
                     }
                     else
@@ -916,6 +927,10 @@ namespace HorseRacingML.ML
             {
                 AddFixedDimensions(featureDims, FeatureBlockCatalog.Breeding);
             }
+            if (featureBlocks.HasFlag(FeatureBlocks.BeatenLengths))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.BeatenLengths);
+            }
         }
 
         private static void AddFixedDimensions(
@@ -980,6 +995,11 @@ namespace HorseRacingML.ML
 
         internal static bool IsFeatureEnabled(string key, FeatureBlocks featureBlocks)
         {
+            if (FeatureBlockCatalog.IsRetired(key))
+            {
+                return false;
+            }
+
             if (IsTrainerOrAgeFeature(key))
             {
                 return featureBlocks.HasFlag(FeatureBlocks.TrainerForm);
@@ -1040,6 +1060,11 @@ namespace HorseRacingML.ML
                 return featureBlocks.HasFlag(FeatureBlocks.Breeding);
             }
 
+            if (key.StartsWith("BeatenLengths", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.BeatenLengths);
+            }
+
             return IsLiveAvailableFeature(key);
         }
 
@@ -1087,8 +1112,14 @@ namespace HorseRacingML.ML
 
         internal static bool IsFeatureInBlock(string key, FeatureBlocks block)
         {
+            if (FeatureBlockCatalog.IsRetired(key))
+            {
+                return false;
+            }
+
             return block switch
             {
+                FeatureBlocks.Pace => IsPaceFeature(key),
                 FeatureBlocks.TrainerForm => IsTrainerOrAgeFeature(key),
                 FeatureBlocks.MarketMovement => key.StartsWith("MarketMove", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.WeatherBalance => key.StartsWith("WeatherBalance", StringComparison.OrdinalIgnoreCase),
@@ -1097,10 +1128,12 @@ namespace HorseRacingML.ML
                 FeatureBlocks.PriceData => IsPriceDataFeature(key),
                 FeatureBlocks.WeatherExtended => FeatureBlockCatalog.WeatherExtended.Contains(key, StringComparer.OrdinalIgnoreCase),
                 FeatureBlocks.TrackGeometry => key.StartsWith("TrackGeometry", StringComparison.OrdinalIgnoreCase),
-                FeatureBlocks.DeepForm => key.StartsWith("DeepForm", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.DeepForm =>
+                    key.StartsWith("DeepForm", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.MarketLiquidity => key.StartsWith("Betfair", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.Sectionals => key.StartsWith("Sectional", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.Breeding => key.StartsWith("Pedigree", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.BeatenLengths => key.StartsWith("BeatenLengths", StringComparison.OrdinalIgnoreCase),
                 _ => false
             };
         }
@@ -1115,6 +1148,74 @@ namespace HorseRacingML.ML
                    key.Equals("Age", StringComparison.OrdinalIgnoreCase) ||
                    key.Equals("AgeRelative", StringComparison.OrdinalIgnoreCase) ||
                    key.Equals("AgeProgression", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static readonly HashSet<string> PaceExactFeatures = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "HasPaceHistory",
+            "LastRunStyle",
+            "LastRunStyleKnown",
+            "FrontRunnerCount",
+            "ProminentRunnerCount",
+            "HeldUpRunnerCount",
+            "KnownPaceRunnerCount",
+            "UnknownPaceRunnerCount",
+            "LoneSpeedFlag",
+            "FieldPaceContention",
+            "FieldFrontRunSum",
+            "FieldMaxFrontRunRate",
+            "FieldMinFrontRunRate",
+            "FieldAvgFrontRunRate",
+            "FieldProminentSum",
+            "FieldMaxProminentRate",
+            "FieldMinProminentRate",
+            "FieldAvgProminentRate",
+            "FieldHeldUpSum",
+            "FieldMaxHeldUpRate",
+            "FieldMinHeldUpRate",
+            "FieldAvgHeldUpRate",
+            "PacePressure",
+            "OwnFrontRunMinusFieldMean",
+            "IsFrontRunner",
+            "IsLoneFrontRunner",
+            "FrontRunRateRankRelative",
+            "ProminentRateRankRelative",
+            "HeldUpRateRankRelative",
+            "AvgPaceScoreRankRelative",
+            "MarketRankMinusFrontRunRank",
+            "MarketRankMinusProminentRank",
+            "FieldMaxAvgSpeedLast5",
+            "FieldMinAvgSpeedLast5",
+            "FieldMeanAvgSpeedLast5",
+            "FieldMaxWinRateLast5",
+            "FieldMinWinRateLast5",
+            "FieldMeanWinRateLast5",
+            "FieldMaxAvgNormPosLast5",
+            "FieldMinAvgNormPosLast5",
+            "FieldMeanAvgNormPosLast5",
+            "KnownSpeedRunnerCount",
+            "OwnAvgSpeedMinusFieldMean",
+            "OwnWinRateMinusFieldMean",
+            "OwnAvgNormPosMinusFieldMean"
+        };
+
+        internal static bool IsPaceFeature(string key)
+        {
+            if (PaceExactFeatures.Contains(key))
+            {
+                return true;
+            }
+
+            return key.StartsWith("FrontRunRateLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("ProminentRateLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("ChasedRateLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("MidfieldRateLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("HeldUpRateLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("RearRateLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("KeenRateLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("SlowStartRateLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("AvgPaceScoreLast", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("PaceStartsLast", StringComparison.OrdinalIgnoreCase);
         }
 
         internal static bool IsLiveAvailableFeature(string key)

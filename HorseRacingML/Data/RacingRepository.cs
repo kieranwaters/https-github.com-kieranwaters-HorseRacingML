@@ -63,6 +63,19 @@ namespace HorseRacingML.Data
 
             StripBracketedText(race);
             race.Going = NormalizeGoing(race.Going);
+            if (!string.IsNullOrWhiteSpace(race.AgeRestriction))
+            {
+                race.AgeRestriction = FeatureText.NormalizeAgeRestriction(race.AgeRestriction);
+            }
+            var derivedRaceType = FeatureText.DeriveRaceType(race.RaceType, race.Title, race.Surface);
+            if (!string.Equals(derivedRaceType, "unknown", StringComparison.Ordinal))
+            {
+                race.RaceType = derivedRaceType;
+            }
+            if (!race.Class.HasValue)
+            {
+                race.Class = FeatureText.TryParseRaceClass(race.Title);
+            }
 
             const string sql = @"
 SET NOCOUNT ON;
@@ -289,6 +302,22 @@ END;";
         {
             StripBracketedText(race);
             race.Going = NormalizeGoing(race.Going);
+            if (!string.IsNullOrWhiteSpace(race.AgeRestriction))
+            {
+                race.AgeRestriction = FeatureText.NormalizeAgeRestriction(race.AgeRestriction);
+            }
+            // The result scraper does not populate RaceType and often leaves
+            // Class null. Fill both from the title/surface so new rows are
+            // usable in reports and training without a second backfill pass.
+            var derivedRaceType = FeatureText.DeriveRaceType(race.RaceType, race.Title, race.Surface);
+            if (!string.Equals(derivedRaceType, "unknown", StringComparison.Ordinal))
+            {
+                race.RaceType = derivedRaceType;
+            }
+            if (!race.Class.HasValue)
+            {
+                race.Class = FeatureText.TryParseRaceClass(race.Title);
+            }
             race.SourceRaceId = TruncateForColumn(race.SourceRaceId, 128);
             const string sql = @"
 DECLARE @NormalizedTitle NVARCHAR(512) = LTRIM(RTRIM(ISNULL(@Title,'')));
@@ -337,6 +366,164 @@ BEGIN
 END";
             using var conn = OpenConnection();
             return conn.QuerySingle<int>(sql, race);
+        }
+
+        private sealed class RaceTitleCandidate
+        {
+            public int RaceId { get; set; }
+            public TimeSpan? ScheduledOff { get; set; }
+            public string? Title { get; set; }
+        }
+
+        /// <summary>
+        /// Resolves an existing race for update-only backfills without inserting
+        /// a duplicate. The historical archive mixes UTC and local scheduled
+        /// times, so the candidate set is matched on the course/date, a title
+        /// containment check, and the source time shifted by -1h/0/+1h.
+        /// </summary>
+        public int FindRaceId(Race race)
+        {
+            if (race is null || race.CourseId <= 0)
+            {
+                return 0;
+            }
+
+            using var conn = OpenConnection();
+            var candidates = conn.Query<RaceTitleCandidate>(
+                @"SELECT RaceId, ScheduledOff, Title
+                  FROM dbo.Race
+                  WHERE CourseId = @CourseId AND RaceDate = @RaceDate",
+                new { race.CourseId, race.RaceDate }).ToList();
+            if (candidates.Count == 0)
+            {
+                return 0;
+            }
+
+            string sourceTitle = NormalizeRaceTitle(race.Title);
+            var sourceTimes = new[]
+            {
+                race.ScheduledOff,
+                race.ScheduledOff.Add(TimeSpan.FromHours(1)),
+                race.ScheduledOff.Add(TimeSpan.FromHours(-1))
+            };
+
+            RaceTitleCandidate? best = null;
+            double bestScore = double.MaxValue;
+            foreach (var candidate in candidates)
+            {
+                if (!candidate.ScheduledOff.HasValue)
+                {
+                    continue;
+                }
+
+                string candidateTitle = NormalizeRaceTitle(candidate.Title);
+                bool titleMatches = sourceTitle.Length >= 6 &&
+                    candidateTitle.Length >= 6 &&
+                    (string.Equals(candidateTitle, sourceTitle, StringComparison.Ordinal) ||
+                     candidateTitle.Contains(sourceTitle, StringComparison.Ordinal) ||
+                     sourceTitle.Contains(candidateTitle, StringComparison.Ordinal));
+                double timeDifference = sourceTimes
+                    .Min(time => Math.Abs((candidate.ScheduledOff.Value - time).TotalSeconds));
+                if (!titleMatches && timeDifference > 8 * 60)
+                {
+                    continue;
+                }
+
+                double score = (titleMatches ? 0 : 10_000) + timeDifference;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    best = candidate;
+                }
+            }
+
+            return best?.RaceId ?? 0;
+        }
+
+        private static string NormalizeRaceTitle(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            string text = Regex.Replace(value, @"\s*[\(\[][^\)\]]*[\)\]]", " ");
+            text = Regex.Replace(text, @"[^A-Za-z0-9]+", " ").Trim().ToLowerInvariant();
+            return Regex.Replace(text, @"\s+", " ");
+        }
+
+        /// <summary>
+        /// Fills race-level columns on an already matched race. Used by the
+        /// update-only passes so they do not insert a second header when the
+        /// source time is stored in a different timezone convention.
+        /// </summary>
+        public void UpdateRaceMetadata(int raceId, Race race)
+        {
+            if (raceId <= 0 || race is null)
+            {
+                return;
+            }
+
+            race.Going = NormalizeGoing(race.Going);
+            if (!string.IsNullOrWhiteSpace(race.AgeRestriction))
+            {
+                race.AgeRestriction = FeatureText.NormalizeAgeRestriction(race.AgeRestriction);
+            }
+
+            const string sql = @"
+UPDATE dbo.Race
+SET Class = COALESCE(Class, @Class),
+    Purse = COALESCE(Purse, @Purse),
+    RaceType = CASE WHEN LEN(LTRIM(RTRIM(ISNULL(RaceType,'')))) = 0
+                         AND LEN(LTRIM(RTRIM(ISNULL(@RaceType,'')))) > 0
+                    THEN @RaceType ELSE RaceType END,
+    AgeRestriction = CASE WHEN LEN(LTRIM(RTRIM(ISNULL(AgeRestriction,'')))) = 0
+                               AND LEN(LTRIM(RTRIM(ISNULL(@AgeRestriction,'')))) > 0
+                          THEN @AgeRestriction ELSE AgeRestriction END,
+    Surface = CASE WHEN LEN(LTRIM(RTRIM(ISNULL(Surface,'')))) = 0
+                        AND LEN(LTRIM(RTRIM(ISNULL(@Surface,'')))) > 0
+                   THEN @Surface ELSE Surface END,
+    Going = CASE WHEN LEN(LTRIM(RTRIM(ISNULL(Going,'')))) = 0
+                      AND LEN(LTRIM(RTRIM(ISNULL(@Going,'')))) > 0
+                 THEN @Going ELSE Going END,
+    DistanceYards = CASE WHEN ISNULL(DistanceYards, 0) = 0 AND @DistanceYards > 0
+                         THEN @DistanceYards ELSE DistanceYards END,
+    DistanceText = CASE WHEN LEN(LTRIM(RTRIM(ISNULL(DistanceText,'')))) = 0
+                             AND LEN(LTRIM(RTRIM(ISNULL(@DistanceText,'')))) > 0
+                        THEN @DistanceText ELSE DistanceText END,
+    RunnerCount = CASE WHEN RunnerCount IS NULL AND @RunnerCount IS NOT NULL
+                       THEN @RunnerCount ELSE RunnerCount END,
+    Status = CASE WHEN LEN(LTRIM(RTRIM(ISNULL(Status,'')))) = 0
+                       AND LEN(LTRIM(RTRIM(ISNULL(@Status,'')))) > 0
+                  THEN @Status ELSE Status END,
+    WinningTimeMs = COALESCE(WinningTimeMs, @WinningTimeMs),
+    WinningTimeText = CASE WHEN LEN(LTRIM(RTRIM(ISNULL(WinningTimeText,'')))) = 0
+                                AND LEN(LTRIM(RTRIM(ISNULL(@WinningTimeText,'')))) > 0
+                           THEN @WinningTimeText ELSE WinningTimeText END,
+    ActualOff = COALESCE(ActualOff, @ActualOff),
+    Source = COALESCE(Source, @Source),
+    SourceRaceId = COALESCE(SourceRaceId, @SourceRaceId)
+WHERE RaceId = @RaceId;";
+            using var conn = OpenConnection();
+            conn.Execute(sql, new
+            {
+                RaceId = raceId,
+                race.Class,
+                race.Purse,
+                race.RaceType,
+                race.AgeRestriction,
+                race.Surface,
+                race.Going,
+                race.DistanceYards,
+                race.DistanceText,
+                race.RunnerCount,
+                race.Status,
+                race.WinningTimeMs,
+                race.WinningTimeText,
+                race.ActualOff,
+                race.Source,
+                race.SourceRaceId
+            });
         }
 
         public void BulkInsertRunnerResults(IEnumerable<RunnerResult> results)
@@ -482,6 +669,7 @@ END";
                 .Where(r =>
                     (includePriceData &&
                      (r.OfficialRating.HasValue ||
+                      r.Draw.HasValue ||
                       !string.IsNullOrWhiteSpace(r.Headgear) ||
                       !string.IsNullOrWhiteSpace(r.Medication))) ||
                     (includeMarketMovement &&
@@ -500,6 +688,7 @@ END";
             if (includePriceData)
             {
                 table.Columns.Add("OfficialRating", typeof(short));
+                table.Columns.Add("Draw", typeof(byte));
                 table.Columns.Add("Headgear", typeof(string));
                 table.Columns.Add("Medication", typeof(string));
             }
@@ -520,6 +709,7 @@ END";
                 if (includePriceData)
                 {
                     values.Add(r.OfficialRating ?? (object)DBNull.Value);
+                    values.Add(r.Draw ?? (object)DBNull.Value);
                     values.Add(TruncateForColumn(r.Headgear, 128) ?? (object)DBNull.Value);
                     values.Add(TruncateForColumn(r.Medication, 128) ?? (object)DBNull.Value);
                 }
@@ -536,6 +726,7 @@ END";
             var columnTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["OfficialRating"] = "SMALLINT",
+                ["Draw"] = "TINYINT",
                 ["Headgear"] = "NVARCHAR(128)",
                 ["Medication"] = "NVARCHAR(128)",
                 ["OpeningFraction"] = "NVARCHAR(32)",
@@ -592,6 +783,79 @@ SET {updateSet}
 FROM dbo.RunnerResult rr
 JOIN #ResultMetadata m ON m.RaceId = rr.RaceId AND m.HorseId = rr.HorseId;
 DROP TABLE #ResultMetadata;";
+            cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>
+        /// Updates only DistanceBeatenText/DistanceBeatenLengths on existing
+        /// results. The beaten distance is server-rendered in the Sporting Life
+        /// result page rather than the JSON payload, so it needs a separate
+        /// re-scrape pass. COALESCE keeps any value already present.
+        /// </summary>
+        public void BulkUpdateDistanceBeaten(IEnumerable<RunnerResult> results)
+        {
+            var list = results?
+                .Where(r =>
+                    r.RaceId > 0 &&
+                    r.HorseId > 0 &&
+                    (!string.IsNullOrWhiteSpace(r.DistanceBeatenText) ||
+                     r.DistanceBeatenLengths.HasValue))
+                .GroupBy(r => (r.RaceId, r.HorseId))
+                .Select(g => g.First())
+                .ToList();
+            if (list is null || list.Count == 0)
+            {
+                return;
+            }
+
+            var table = new DataTable();
+            table.Columns.Add("RaceId", typeof(int));
+            table.Columns.Add("HorseId", typeof(int));
+            table.Columns.Add("DistanceBeatenText", typeof(string));
+            table.Columns.Add("DistanceBeatenLengths", typeof(decimal));
+            foreach (var r in list)
+            {
+                table.Rows.Add(
+                    r.RaceId,
+                    r.HorseId,
+                    TruncateForColumn(r.DistanceBeatenText, 64) ?? (object)DBNull.Value,
+                    r.DistanceBeatenLengths ?? (object)DBNull.Value);
+            }
+
+            using var conn = new SqlConnection(_connectionString);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+CREATE TABLE #DistanceBeaten
+(
+    RaceId INT NOT NULL,
+    HorseId INT NOT NULL,
+    DistanceBeatenText NVARCHAR(64) NULL,
+    DistanceBeatenLengths DECIMAL(9,2) NULL
+);";
+            cmd.ExecuteNonQuery();
+
+            using (var bulk = new SqlBulkCopy(conn)
+            {
+                DestinationTableName = "#DistanceBeaten",
+                BatchSize = 5000
+            })
+            {
+                foreach (DataColumn col in table.Columns)
+                {
+                    bulk.ColumnMappings.Add(col.ColumnName, col.ColumnName);
+                }
+                bulk.WriteToServer(table);
+            }
+
+            cmd.CommandText = @"
+CREATE INDEX IX_DistanceBeaten ON #DistanceBeaten(RaceId, HorseId);
+UPDATE rr
+SET DistanceBeatenText = COALESCE(m.DistanceBeatenText, rr.DistanceBeatenText),
+    DistanceBeatenLengths = COALESCE(m.DistanceBeatenLengths, rr.DistanceBeatenLengths)
+FROM dbo.RunnerResult rr
+JOIN #DistanceBeaten m ON m.RaceId = rr.RaceId AND m.HorseId = rr.HorseId;
+DROP TABLE #DistanceBeaten;";
             cmd.ExecuteNonQuery();
         }
 
@@ -923,6 +1187,8 @@ VALUES
 
             var g = Regex.Replace(going, @"[,;]?\s*in places.*$", string.Empty, RegexOptions.IgnoreCase);
             g = Regex.Replace(g, @"\s+on\s+.*$", string.Empty, RegexOptions.IgnoreCase);
+            g = Regex.Replace(g, @"\s*-\s*", " to ", RegexOptions.IgnoreCase);
+            g = Regex.Replace(g, @"[)\]]+\s*$", string.Empty);
             g = g.Trim();
 
             if (g.Length > GoingMaxLength)
@@ -1090,15 +1356,16 @@ IF NOT EXISTS (SELECT 1 FROM RunnerResult WHERE RaceId=@RaceId AND HorseId=@Hors
             }
 
             const string sql = @"
-IF EXISTS (SELECT 1 FROM Course WHERE Name = @Name AND ISNULL(Country,'') = ISNULL(@Country,''))
+IF EXISTS (SELECT 1 FROM Course WITH (UPDLOCK, HOLDLOCK) WHERE Name = @Name)
 BEGIN
     UPDATE Course
-    SET Latitude = COALESCE(Latitude, @Latitude),
+    SET Country = COALESCE(Country, @Country),
+        Latitude = COALESCE(Latitude, @Latitude),
         Longitude = COALESCE(Longitude, @Longitude),
         TimeZoneId = COALESCE(TimeZoneId, @TimeZoneId)
-    WHERE Name = @Name AND ISNULL(Country,'') = ISNULL(@Country,'');
+    WHERE Name = @Name;
 
-    SELECT TOP 1 CourseId FROM Course WHERE Name = @Name AND ISNULL(Country,'') = ISNULL(@Country,'') ORDER BY CourseId;
+    SELECT TOP 1 CourseId FROM Course WHERE Name = @Name ORDER BY CourseId;
 END
 ELSE
 BEGIN
@@ -1128,7 +1395,8 @@ INSERT INTO MLParameters(
     TestMarketRaceLogLoss, TestMarketTop1Accuracy, TestMarketTop3Accuracy,
     TestTemperature, TestMarketLogLoss, TestMarketBrier,
     TestFairMarketLogLoss, TestFairMarketBrier, TestBlendLogLoss, TestBlendBrier, TestBlendRaceLogLoss,
-    WinRateAlpha, WinRateBeta, SelectedOn, ModelArtifact, ModelHash, FeatureSchemaHash, EnsembleSize, IsActive)
+    WinRateAlpha, WinRateBeta, SelectedOn, ModelArtifact, ModelHash, FeatureSchemaHash, EnsembleSize,
+    ExperimentKey, DroppedFeatures, FeatureKeyCount, FeatureCount, IsActive)
 VALUES(
     @RunDate, @EarliestTrainingDate, @Units, @Dropout, @Layers, @LearningRate,
     @TrainAccuracy, @ValidationAccuracy, @ValidationLoss, @Epochs, @BatchSize, @Folds,
@@ -1145,10 +1413,52 @@ VALUES(
     @TestMarketRaceLogLoss, @TestMarketTop1Accuracy, @TestMarketTop3Accuracy,
     @TestTemperature, @TestMarketLogLoss, @TestMarketBrier,
     @TestFairMarketLogLoss, @TestFairMarketBrier, @TestBlendLogLoss, @TestBlendBrier, @TestBlendRaceLogLoss,
-    @WinRateAlpha, @WinRateBeta, @SelectedOn, @ModelArtifact, @ModelHash, @FeatureSchemaHash, @EnsembleSize, ISNULL(@IsActive, 0));
+    @WinRateAlpha, @WinRateBeta, @SelectedOn, @ModelArtifact, @ModelHash, @FeatureSchemaHash, @EnsembleSize,
+    @ExperimentKey, @DroppedFeatures, @FeatureKeyCount, @FeatureCount, ISNULL(@IsActive, 0));
 SELECT CAST(SCOPE_IDENTITY() as int);";
             using var conn = OpenConnection();
             return conn.QuerySingle<int>(sql, param);
+        }
+
+        /// <summary>
+        /// Replaces every MLParameters row belonging to one multi-seed
+        /// experiment. Keeping the delete/insert together makes rerunning an
+        /// imported benchmark report idempotent.
+        /// </summary>
+        public int ReplaceMLParameterExperiment(
+            Guid experimentKey,
+            IEnumerable<MLParameter> parameters)
+        {
+            if (experimentKey == Guid.Empty)
+            {
+                throw new ArgumentException("An experiment key is required.", nameof(experimentKey));
+            }
+
+            var rows = parameters?.Where(row => row is not null).ToList()
+                ?? new List<MLParameter>();
+
+            using (var conn = OpenConnection())
+            {
+                conn.Execute(
+                    "DELETE FROM MLParameters WHERE ExperimentKey = @ExperimentKey",
+                    new { ExperimentKey = experimentKey });
+            }
+
+            int inserted = 0;
+            foreach (var row in rows)
+            {
+                row.ExperimentKey = experimentKey;
+                if (row.RunDate == default)
+                {
+                    row.RunDate = DateTime.UtcNow;
+                }
+
+                row.IsActive = false;
+                row.Id = InsertMLParameter(row);
+                inserted++;
+            }
+
+            return inserted;
         }
 
         /// <summary>
@@ -1210,7 +1520,8 @@ SELECT TOP (1)
     TestMarketRaceLogLoss, TestMarketTop1Accuracy, TestMarketTop3Accuracy,
     TestTemperature, TestMarketLogLoss, TestMarketBrier,
     TestFairMarketLogLoss, TestFairMarketBrier, TestBlendLogLoss, TestBlendBrier, TestBlendRaceLogLoss,
-    WinRateAlpha, WinRateBeta, SelectedOn, ModelArtifact, ModelHash, FeatureSchemaHash, EnsembleSize, IsActive
+    WinRateAlpha, WinRateBeta, SelectedOn, ModelArtifact, ModelHash, FeatureSchemaHash, EnsembleSize,
+    ExperimentKey, DroppedFeatures, FeatureKeyCount, FeatureCount, IsActive
 FROM MLParameters
 WHERE ISNULL(IsActive, 0) = 1
 ORDER BY RunDate DESC, Id DESC;";
@@ -1412,6 +1723,10 @@ WHERE r.RaceId IN @Ids";
     ModelHash,
     FeatureSchemaHash,
     EnsembleSize,
+    ExperimentKey,
+    DroppedFeatures,
+    FeatureKeyCount,
+    FeatureCount,
     IsActive
 FROM MLParameters
 WHERE Units > 0
@@ -1423,6 +1738,7 @@ WHERE Units > 0
   -- Baseline rows are reference points, not trainable hyperparameter
   -- candidates. Keep them out of automatic selection.
   AND ISNULL(SelectedOn, '') <> 'Baseline'
+  AND ISNULL(SelectedOn, '') <> 'Ablation'
   AND ISNULL(SelectedOn, '') <> 'MarketRejected'
   AND COALESCE(DevBrier, ValidationBrier) IS NOT NULL
   AND COALESCE(DevBrier, ValidationBrier) > 0

@@ -29,6 +29,12 @@ namespace HorseRacingML.Jobs
     public sealed class BackgroundJobRecord
     {
         public Guid Id { get; set; } = Guid.NewGuid();
+        /// <summary>
+        /// Monotonic submission order. CreatedUtc can tie when several jobs are
+        /// queued within the same clock tick, which made queue positions
+        /// ambiguous.
+        /// </summary>
+        public long Sequence { get; set; }
         public BackgroundJobKind Kind { get; set; }
         public string DisplayName { get; set; } = string.Empty;
         public BackgroundJobStatus Status { get; set; } = BackgroundJobStatus.Queued;

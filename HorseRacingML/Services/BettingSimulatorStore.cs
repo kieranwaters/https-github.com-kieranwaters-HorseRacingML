@@ -280,9 +280,10 @@ namespace HorseRacingML.Services
         private static string BuildKey(BettingSimulationSnapshot snapshot)
         {
             var summary = snapshot.Summary;
-            var hash = string.IsNullOrWhiteSpace(summary.ModelHash)
+            var identity = summary.PredictionsModelHash ?? summary.ModelHash;
+            var hash = string.IsNullOrWhiteSpace(identity)
                 ? "model"
-                : summary.ModelHash![..Math.Min(12, summary.ModelHash.Length)];
+                : identity![..Math.Min(12, identity.Length)];
             var start = (summary.FirstRaceDate ?? summary.ValidationStart).ToString("yyyyMMdd");
             var end = (summary.LastRaceDate ?? summary.ValidationEnd).ToString("yyyyMMdd");
             var mode = summary.UsedSavedModel ? "saved" : "retrained";

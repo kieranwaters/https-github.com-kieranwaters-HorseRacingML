@@ -1,4 +1,5 @@
-﻿using HorseRacingML.Models;
+﻿using HorseRacingML.ML;
+using HorseRacingML.Models;
 using OpenQA.Selenium;
 using System;
 using System.Collections.Generic;
@@ -166,7 +167,7 @@ namespace HorseRacingML.Scraping
                 var match = AgeRestrictionRegex.Match(token);
                 if (match.Success)
                 {
-                    ageRestriction = match.Groups["value"].Value.Replace(" ", string.Empty);
+                    ageRestriction = FeatureText.NormalizeAgeRestriction(match.Groups["value"].Value);
                     break;
                 }
             }
