@@ -1,0 +1,187 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations;
+using System.Linq;
+using Microsoft.Extensions.Configuration;
+
+namespace HorseRacingML.Configuration
+{
+    /// <summary>
+    /// Strongly-typed <c>Training</c> section. Property initializers are the
+    /// single source of fallback defaults (they mirror <c>appsettings.json</c>);
+    /// previously the controller, trainer and simulator each re-read the same
+    /// keys with their own hard-coded fallbacks, and several had drifted from
+    /// the shipped values (commission 0.05 vs 0.02, LightGBM member on vs off,
+    /// keep-unpriced on vs off). Present keys always win via the binder.
+    /// </summary>
+    public sealed class TrainingOptions
+    {
+        [Range(0.01, 0.50)]
+        public double ValidationFraction { get; set; } = 0.10;
+
+        [Range(0.01, 0.40)]
+        public double DevFraction { get; set; } = 0.10;
+
+        [Range(0.01, 0.40)]
+        public double TestFraction { get; set; } = 0.10;
+
+        public DateTime MinimumRaceDate { get; set; } = new DateTime(2017, 1, 1);
+
+        /// <summary>Optional override; falls back to <see cref="MinimumRaceDate"/>.</summary>
+        public DateTime? MinimumMarketRaceDate { get; set; }
+
+        public DateTime SimulatorMinimumRaceDate { get; set; } = new DateTime(2017, 1, 1);
+
+        [Range(1_000, int.MaxValue)]
+        public int SimulatorMaxTrainingRaces { get; set; } = 200_000;
+
+        [Range(10_000, int.MaxValue)]
+        public int SimulatorMaxRunners { get; set; } = 1_000_000;
+
+        public bool RequirePreOffPrice { get; set; } = true;
+
+        public bool KeepUnpricedRunners { get; set; } = false;
+
+        public string Objective { get; set; } = "RaceSoftmax";
+
+        public float AuxiliaryWinLossWeight { get; set; } = 0.1f;
+
+        public float AuxiliaryFinishLossWeight { get; set; } = 0.1f;
+
+        public float AuxiliaryPlaceLossWeight { get; set; } = 0.1f;
+
+        public float PairwiseLossWeight { get; set; }
+
+        public float SmoothMaxLossWeight { get; set; } = 0.005f;
+
+        public float SmoothMaxScale { get; set; } = 1.0f;
+
+        public string? FeatureBlocks { get; set; }
+
+        public bool UseMarketOffset { get; set; } = true;
+
+        public string MarketOffsetMode { get; set; } = "LogProb";
+
+        public bool MarketBlind { get; set; }
+
+        public double MinimumBlendLogLossImprovement { get; set; } = 0.0002;
+
+        public bool UseMarketBlend { get; set; }
+
+        public int MarketAnchorMinutes { get; set; } = 5;
+
+        public bool UseFullDayMarketMovement { get; set; }
+
+        public double RecencyHalfLifeDays { get; set; } = 1825;
+
+        public int RaceBatchSize { get; set; } = 64;
+
+        public int Seed { get; set; } = 42;
+
+        public int SeedCount { get; set; } = 3;
+
+        public int EnsembleSize { get; set; } = 3;
+
+        /// <summary>
+        /// How seed-ensemble members are combined: "Arithmetic" averages
+        /// probabilities within the race (the default base), "Geometric"
+        /// averages log-probabilities.
+        /// </summary>
+        public string EnsembleCombination { get; set; } = "Arithmetic";
+
+        public int MarketBlindEnsembleMembers { get; set; }
+
+        public bool LightGbmEnsembleMember { get; set; }
+
+        public int LightGbmIterations { get; set; } = 200;
+
+        public bool RequireMarketEdge { get; set; } = true;
+
+        public float L2WeightDecay { get; set; } = 0.0005f;
+
+        public int EarlyStoppingPatience { get; set; } = 5;
+
+        public int EvaluationFrequency { get; set; } = 1;
+
+        public int LiveStateCacheMinutes { get; set; } = 5;
+
+        public bool BatchPrefetch { get; set; }
+
+        public bool ProfileTraining { get; set; }
+
+        public int MaxParallelTrials { get; set; } = 1;
+
+        public bool? EnablePaceFeatures { get; set; }
+
+        public string? ModelDirectory { get; set; }
+
+        // Top-level (non-section) keys read by trainer/controller/simulator.
+        public double WinRateAlpha { get; set; } = 1.0;
+
+        public double WinRateBeta { get; set; } = 9.0;
+
+        public static TrainingOptions Bind(IConfiguration configuration)
+        {
+            var options = configuration.GetSection("Training").Get<TrainingOptions>()
+                          ?? new TrainingOptions();
+            options.WinRateAlpha = configuration.GetValue<double?>("WinRateAlpha") ?? options.WinRateAlpha;
+            options.WinRateBeta = configuration.GetValue<double?>("WinRateBeta") ?? options.WinRateBeta;
+            return options;
+        }
+
+        public IEnumerable<string> Validate()
+        {
+            var results = new List<ValidationResult>();
+            Validator.TryValidateObject(this, new ValidationContext(this), results, validateAllProperties: true);
+            if (DevFraction + TestFraction >= 1.0)
+            {
+                results.Add(new ValidationResult("DevFraction + TestFraction must be less than 1."));
+            }
+
+            return results.Select(result => result.ErrorMessage ?? "Invalid training option.");
+        }
+    }
+
+    /// <summary>Strongly-typed <c>Betting</c> section. See <see cref="TrainingOptions"/>.</summary>
+    public sealed class BettingOptions
+    {
+        public decimal Bankroll { get; set; } = 100m;
+
+        public decimal? MaxKellyFraction { get; set; }
+
+        [Range(0, 1)]
+        public decimal CommissionRate { get; set; } = 0.02m;
+
+        public bool EnableSnapshotScheduler { get; set; }
+
+        public int SnapshotIntervalMinutes { get; set; } = 10;
+
+        public int SnapshotStartHour { get; set; } = 11;
+
+        public int SnapshotEndHour { get; set; } = 22;
+
+        public static BettingOptions Bind(IConfiguration configuration)
+            => configuration.GetSection("Betting").Get<BettingOptions>() ?? new BettingOptions();
+    }
+
+    /// <summary>Strongly-typed <c>Weather</c> section. See <see cref="TrainingOptions"/>.</summary>
+    public sealed class WeatherOptions
+    {
+        public bool Enabled { get; set; } = true;
+
+        public string ArchiveBaseUrl { get; set; } = "https://archive-api.open-meteo.com/v1/archive";
+
+        public string ForecastBaseUrl { get; set; } = "https://api.open-meteo.com/v1/forecast";
+
+        public int RequestTimeoutSeconds { get; set; } = 20;
+
+        public int PastDays { get; set; } = 14;
+
+        public int ForecastDays { get; set; } = 16;
+
+        public int LookbackDays { get; set; } = 20;
+
+        public static WeatherOptions Bind(IConfiguration configuration)
+            => configuration.GetSection("Weather").Get<WeatherOptions>() ?? new WeatherOptions();
+    }
+}

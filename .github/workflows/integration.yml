@@ -1,0 +1,52 @@
+name: integration
+
+# SQL Server integration tests (Category=Integration). Runs manually or on a
+# nightly schedule rather than on every push: the push/PR workflow
+# (.github/workflows/ci.yml) filters these out because it has no SQL Server.
+# Manual/nightly only, so a failure here never blocks a push, but a silently
+# skipped suite also cannot hide: the tests throw SkipException when the
+# connection string env var is absent.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      sql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: "HorseRacing1!TestOnly"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "sqlcmd -C -S localhost -U sa -P HorseRacing1!TestOnly -Q 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Restore
+        run: dotnet restore HorseRacingML.sln
+      - name: Build tests
+        run: dotnet build HorseRacingML/Tests/HorseRacingML.Tests.csproj --configuration Release --no-restore
+      - name: Integration tests
+        run: >-
+          dotnet test HorseRacingML/Tests/HorseRacingML.Tests.csproj
+          --configuration Release --no-build
+          --filter "Category=Integration"
+        env:
+          DOTNET_NOLOGO: true
+          HORSERACING_TEST_CONNECTION: "Server=localhost,1433;Initial Catalog=master;User Id=sa;Password=HorseRacing1!TestOnly;TrustServerCertificate=True;Connect Timeout=30"

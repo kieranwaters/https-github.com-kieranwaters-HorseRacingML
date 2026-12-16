@@ -101,6 +101,127 @@ namespace HorseRacingML.ML
                 return false;
             }
 
+            // Softmax can underflow a very unlikely runner to exactly zero.
+            // Floor it instead of forcing the whole race to abstain later.
+            var sanitized = new double[probabilities.Length];
+            double sum = 0d;
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                double value = probabilities[i];
+                if (!double.IsFinite(value) || value < 0d)
+                {
+                    probabilities = Array.Empty<double>();
+                    return false;
+                }
+
+                value = Math.Max(value, 1e-12d);
+                sanitized[i] = value;
+                sum += value;
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                probabilities = Array.Empty<double>();
+                return false;
+            }
+
+            for (int i = 0; i < sanitized.Length; i++)
+            {
+                sanitized[i] /= sum;
+            }
+
+            probabilities = sanitized;
+            return true;
+        }
+
+        /// <summary>
+        /// Scores a non-race-softmax runtime model across the field using the
+        /// same per-race normalisation and temperature transform as the binary
+        /// trainer. This avoids treating each sigmoid as an independent share
+        /// after the fact and keeps live probabilities aligned with evaluation.
+        /// </summary>
+        public bool TryCalculateBinaryRaceOdds(IReadOnlyList<RunnerFlow> flows, out double[] probabilities)
+        {
+            probabilities = Array.Empty<double>();
+            if (_runtime is null || _runtime.IsRaceSoftmax || flows is null || flows.Count == 0)
+            {
+                return false;
+            }
+
+            if (flows.Any(flow => flow is null || !flow.HasPreparedFeatures))
+            {
+                return false;
+            }
+
+            var raw = new double[flows.Count];
+            double sum = 0d;
+            for (int i = 0; i < flows.Count; i++)
+            {
+                var row = BuildRawFeatureMap(flows[i]);
+                if (!_runtime.TryPredictLogit(row, out var logit, out _))
+                {
+                    return false;
+                }
+
+                double probability = Sigmoid(logit);
+                if (!double.IsFinite(probability) || probability <= 0d)
+                {
+                    return false;
+                }
+
+                raw[i] = probability;
+                sum += probability;
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                return false;
+            }
+
+            double temperature = _runtime.Model.Temperature;
+            if (!double.IsFinite(temperature) || temperature <= 0d)
+            {
+                temperature = 1d;
+            }
+
+            var combined = new double[raw.Length];
+            double temperatureSum = 0d;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                double normalized = raw[i] / sum;
+                combined[i] = Math.Abs(temperature - 1d) < 1e-12
+                    ? normalized
+                    : Math.Pow(normalized, 1d / temperature);
+                temperatureSum += combined[i];
+            }
+
+            if (temperatureSum <= double.Epsilon || !double.IsFinite(temperatureSum))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < combined.Length; i++)
+            {
+                combined[i] = Math.Max(combined[i] / temperatureSum, 1e-12d);
+            }
+
+            double finalSum = 0d;
+            for (int i = 0; i < combined.Length; i++)
+            {
+                finalSum += combined[i];
+            }
+
+            if (finalSum <= double.Epsilon || !double.IsFinite(finalSum))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < combined.Length; i++)
+            {
+                combined[i] /= finalSum;
+            }
+
+            probabilities = combined;
             return true;
         }
 

@@ -1,4 +1,5 @@
 ﻿using HorseRacingML.Data;
+using HorseRacingML.Configuration;
 using HorseRacingML.Models;
 using HorseRacingML.Scraping;
 using HorseRacingML.Services;
@@ -37,13 +38,32 @@ namespace HorseRacingML.ML
         /// </summary>
         private static readonly SemaphoreSlim TrainingGate = new(1, 1);
 
+        /// <summary>
+        /// TF.NET 0.110's Graph does not implement IDisposable, so graph
+        /// cleanup is scoped through this reset guard instead: declared
+        /// right after the graph and before the session, it is disposed
+        /// after the session on every path (success or failure) and resets
+        /// the process-wide default graph so a failed candidate in a sweep
+        /// does not leak native graph memory into the next one.
+        /// </summary>
+        private readonly struct DefaultGraphReset : IDisposable
+        {
+            public void Dispose()
+            {
+                try { Tensorflow.ops.reset_default_graph(); } catch { }
+            }
+        }
+
         private readonly string _connectionString;
         private readonly float _winRateAlpha;
         private readonly float _winRateBeta;
         private readonly float _l2WeightDecay;
         private readonly float _auxiliaryWinLossWeight;
         private readonly float _auxiliaryFinishLossWeight;
+        private readonly float _auxiliaryPlaceLossWeight;
         private readonly float _pairwiseLossWeight;
+        private readonly float _smoothMaxLossWeight;
+        private readonly float _smoothMaxScale;
         private readonly int _earlyStoppingPatience;
         private readonly int _evaluationFrequency;
         private readonly int _liveStateCacheMinutes;
@@ -85,63 +105,55 @@ namespace HorseRacingML.ML
             _racingTvRepository = racingTvClient is null
                 ? null
                 : new RacingTvRepository(_connectionString);
-            _winRateAlpha = configuration.GetValue<float>("WinRateAlpha", 1f);
+            // Single source of defaults (see TrainingOptions): present keys
+            // win, missing keys use the shipped appsettings.json values.
+            var training = TrainingOptions.Bind(configuration);
+            var weather = WeatherOptions.Bind(configuration);
+            _winRateAlpha = (float)training.WinRateAlpha;
             // A prior of alpha/beta = 1/9 is close to the base win rate. The
             // previous 1/2 prior made an unraced horse look like a 50% winner
             // and made 0/0 indistinguishable from 50/100.
-            _winRateBeta = configuration.GetValue<float>("WinRateBeta", 9f);
-            _l2WeightDecay = Math.Max(0f, configuration.GetValue<float?>("Training:L2WeightDecay") ?? 1e-4f);
-            _auxiliaryWinLossWeight = ReadNonNegativeWeight(
-                configuration,
-                "Training:AuxiliaryWinLossWeight",
-                0.2f);
-            _auxiliaryFinishLossWeight = ReadNonNegativeWeight(
-                configuration,
-                "Training:AuxiliaryFinishLossWeight",
-                0.2f);
-            _pairwiseLossWeight = ReadNonNegativeWeight(
-                configuration,
-                "Training:PairwiseLossWeight",
-                0f);
-            _earlyStoppingPatience = Math.Max(0, configuration.GetValue<int?>("Training:EarlyStoppingPatience") ?? 5);
-            _evaluationFrequency = Math.Max(1, configuration.GetValue<int?>("Training:EvaluationFrequency") ?? 5);
-            _liveStateCacheMinutes = Math.Max(1, configuration.GetValue<int?>("Training:LiveStateCacheMinutes") ?? 5);
-            _batchPrefetch = configuration.GetValue<bool?>("Training:BatchPrefetch") ?? false;
-            _profileTraining = configuration.GetValue<bool?>("Training:ProfileTraining") ?? false;
-            _objective = (configuration.GetValue<string>("Training:Objective") ?? "RaceSoftmax").Trim();
-            _useMarketOffset = configuration.GetValue<bool?>("Training:UseMarketOffset") ?? true;
-            _marketOffsetMode = NormalizeOffsetMode(
-                configuration.GetValue<string>("Training:MarketOffsetMode") ?? "LogProb");
-            _marketBlind = configuration.GetValue<bool?>("Training:MarketBlind") ?? false;
-            _raceBatchSize = Math.Max(1, configuration.GetValue<int?>("Training:RaceBatchSize") ?? 64);
-            _seed = configuration.GetValue<int?>("Training:Seed") ?? 42;
-            _recencyHalfLifeDays = Math.Max(
-                0d,
-                configuration.GetValue<double?>("Training:RecencyHalfLifeDays") ?? 0d);
-            _marketAnchorMinutes = Math.Clamp(
-                configuration.GetValue<int?>("Training:MarketAnchorMinutes") ?? 5,
-                0,
-                24 * 60);
-            _useFullDayMarketMovement = configuration.GetValue<bool?>(
-                "Training:UseFullDayMarketMovement") ?? false;
+            _winRateBeta = (float)training.WinRateBeta;
+            _l2WeightDecay = Math.Max(0f, training.L2WeightDecay);
+            _auxiliaryWinLossWeight = SanitizeLossWeight(training.AuxiliaryWinLossWeight);
+            _auxiliaryFinishLossWeight = SanitizeLossWeight(training.AuxiliaryFinishLossWeight);
+            _auxiliaryPlaceLossWeight = SanitizeLossWeight(training.AuxiliaryPlaceLossWeight);
+            _pairwiseLossWeight = SanitizeLossWeight(training.PairwiseLossWeight);
+            _smoothMaxLossWeight = SanitizeLossWeight(training.SmoothMaxLossWeight);
+            _smoothMaxScale = float.IsFinite(training.SmoothMaxScale)
+                ? Math.Max(0.05f, training.SmoothMaxScale)
+                : 1f;
+            _earlyStoppingPatience = Math.Max(0, training.EarlyStoppingPatience);
+            _evaluationFrequency = Math.Max(1, training.EvaluationFrequency);
+            _liveStateCacheMinutes = Math.Max(1, training.LiveStateCacheMinutes);
+            _batchPrefetch = training.BatchPrefetch;
+            _profileTraining = training.ProfileTraining;
+            _objective = training.Objective.Trim();
+            _useMarketOffset = training.UseMarketOffset;
+            _marketOffsetMode = NormalizeOffsetMode(training.MarketOffsetMode);
+            _marketBlind = training.MarketBlind;
+            _raceBatchSize = Math.Max(1, training.RaceBatchSize);
+            _seed = training.Seed;
+            _recencyHalfLifeDays = Math.Max(0d, training.RecencyHalfLifeDays);
+            _marketAnchorMinutes = Math.Clamp(training.MarketAnchorMinutes, 0, 24 * 60);
+            _useFullDayMarketMovement = training.UseFullDayMarketMovement;
             // Controlled ablation switches. The default schema contains the
             // basic, movement, price, context, geometry, sectional and
             // breeding blocks; the remaining blocks can still be enabled
             // explicitly.
             var featureBlocks = FeatureBlockNames.Parse(
-                configuration.GetValue<string>("Training:FeatureBlocks"),
+                training.FeatureBlocks,
                 FeatureBlocks.Default);
             // Keep the original >= pace-features switch working.
-            if (configuration.GetValue<bool?>("Training:EnablePaceFeatures") == false)
+            if (training.EnablePaceFeatures == false)
             {
                 featureBlocks &= ~FeatureBlocks.Pace;
             }
             _featureBlocks = featureBlocks;
             _enablePaceFeatures = featureBlocks.HasFlag(FeatureBlocks.Pace);
-            _modelDirectory = ModelArtifactStore.ResolveDirectory(
-                configuration.GetValue<string>("Training:ModelDirectory"));
-            _weatherEnabled = configuration.GetValue<bool?>("Weather:Enabled") ?? true;
-            _weatherLookbackDays = Math.Clamp(configuration.GetValue<int?>("Weather:LookbackDays") ?? 20, 15, 30);
+            _modelDirectory = ModelArtifactStore.ResolveDirectory(training.ModelDirectory);
+            _weatherEnabled = weather.Enabled;
+            _weatherLookbackDays = Math.Clamp(weather.LookbackDays, 15, 30);
             if (_weatherEnabled)
             {
                 _weatherRepository = new WeatherRepository(_connectionString);
@@ -156,6 +168,8 @@ namespace HorseRacingML.ML
         internal float AuxiliaryWinLossWeight => _auxiliaryWinLossWeight;
 
         internal float AuxiliaryFinishLossWeight => _auxiliaryFinishLossWeight;
+
+        internal float AuxiliaryPlaceLossWeight => _auxiliaryPlaceLossWeight;
 
         public FeatureBlocks EnabledFeatureBlocks => _featureBlocks;
 
@@ -274,46 +288,49 @@ namespace HorseRacingML.ML
         }
 
         /// <summary>
-        /// Reads an auxiliary-loss weight. Negative, NaN and infinite values
-        /// disable the loss rather than poisoning the graph.
+        /// Sanitises an auxiliary-loss weight. Negative, NaN and infinite
+        /// values disable the loss rather than poisoning the graph (a plain
+        /// Math.Max would let NaN through).
         /// </summary>
-        private static float ReadNonNegativeWeight(
-            IConfiguration configuration,
-            string key,
-            float fallback)
+        private static float SanitizeLossWeight(float value)
+            => float.IsFinite(value) && value > 0f ? value : 0f;
+
+        public sealed class EpochCheckpoint
         {
-            float value = configuration.GetValue<float?>(key) ?? fallback;
-            return float.IsFinite(value) && value > 0f ? value : 0f;
+            public int Epoch { get; init; }
+            public TrainedModel Model { get; init; } = new();
+            public double MarketOffsetScale { get; init; }
         }
 
         public class TrainingResult
         {
-            public double TrainAccuracy { get; init; }
-            public double TrainLoss { get; init; }
-            public double TrainBrier { get; init; }
-            public double TrainRaceLogLoss { get; init; }
-            public double TrainTop3Accuracy { get; init; }
-            public double ValidationAccuracy { get; init; }
-            public double ValidationLoss { get; init; }
-            public double ValidationBrier { get; init; }
-            public double ValidationRaceLogLoss { get; init; }
-            public double ValidationTop3Accuracy { get; init; }
+            public double TrainAccuracy { get; set; }
+            public double TrainLoss { get; set; }
+            public double TrainBrier { get; set; }
+            public double TrainRaceLogLoss { get; set; }
+            public double TrainTop3Accuracy { get; set; }
+            public double ValidationAccuracy { get; set; }
+            public double ValidationLoss { get; set; }
+            public double ValidationBrier { get; set; }
+            public double ValidationRaceLogLoss { get; set; }
+            public double ValidationTop3Accuracy { get; set; }
             public double ValidationTemperature { get; init; } = 1.0;
             public double ValidationMarketLogLoss { get; init; }
             public double ValidationMarketBrier { get; init; }
             public string Objective { get; init; } = "RaceSoftmax";
             public float AuxiliaryWinLossWeight { get; init; }
             public float AuxiliaryFinishLossWeight { get; init; }
+            public float AuxiliaryPlaceLossWeight { get; init; }
             public int? BestEpoch { get; init; }
             public float MarketOffsetScale { get; init; }
             public string MarketOffsetMode { get; init; } = "Logit";
             public bool MarketBlind { get; init; }
             public int Seed { get; init; }
             public string NormalizationMode { get; init; } = "PerRaceSoftmax";
-            public IReadOnlyList<float> TrainingPredictions { get; init; } = Array.Empty<float>();
+            public IReadOnlyList<float> TrainingPredictions { get; set; } = Array.Empty<float>();
             public IReadOnlyList<float> TrainingLabels { get; init; } = Array.Empty<float>();
             public IReadOnlyList<int> TrainingRaceIds { get; init; } = Array.Empty<int>();
-            public IReadOnlyList<float> ValidationPredictions { get; init; } = Array.Empty<float>();
+            public IReadOnlyList<float> ValidationPredictions { get; set; } = Array.Empty<float>();
             public IReadOnlyList<float> ValidationLabels { get; init; } = Array.Empty<float>();
             public IReadOnlyList<int> ValidationRaceIds { get; init; } = Array.Empty<int>();
             public IReadOnlyList<RunnerExample> ValidationExamples { get; init; } = Array.Empty<RunnerExample>();
@@ -321,11 +338,104 @@ namespace HorseRacingML.ML
             public string? ModelHash { get; init; }
             public string? FeatureSchemaHash { get; init; }
             /// <summary>
+            /// Optional in-memory model snapshots captured at requested epochs.
+            /// </summary>
+            public IReadOnlyList<EpochCheckpoint> EpochCheckpoints { get; init; } = Array.Empty<EpochCheckpoint>();
+            /// <summary>
             /// In-memory model produced by this training run. It is populated
             /// even when <c>persistWeights</c> is false so the caller can build
             /// a seed ensemble from several dev-selected members.
             /// </summary>
             public TrainedModel? Model { get; init; }
+        }
+
+        /// <summary>
+        /// Resolves the base probability exponent that the deployed inference
+        /// runtime will apply to this result. Single-model results use the
+        /// artifact's own exponent; ensemble results use the top-level
+        /// artifact exponent (or the default) because members are not
+        /// softened individually.
+        /// </summary>
+        public static double ResolveFinalProbabilityExponent(
+            TrainingResult result,
+            double? topLevelOverride = null)
+        {
+            if (result is null ||
+                !string.Equals(result.Objective, "RaceSoftmax", StringComparison.OrdinalIgnoreCase))
+            {
+                return 1d;
+            }
+
+            if (topLevelOverride.HasValue)
+            {
+                return topLevelOverride.Value;
+            }
+
+            if (result.Model is not null && !result.Model.IsEnsemble)
+            {
+                return result.Model.ProbabilityExponent;
+            }
+
+            return TrainedModel.DefaultProbabilityExponent;
+        }
+
+        /// <summary>
+        /// Applies the runtime's base final-race softening to a training
+        /// result and refreshes its reported metrics. Use this on final
+        /// single-model or combined-ensemble predictions before reporting or
+        /// publishing a simulator snapshot; never apply it to ensemble member
+        /// predictions before combination.
+        /// </summary>
+        public static TrainingResult ApplyFinalProbabilityExponent(
+            TrainingResult result,
+            double? topLevelOverride = null)
+        {
+            if (result is null)
+            {
+                throw new ArgumentNullException(nameof(result));
+            }
+
+            double exponent = ResolveFinalProbabilityExponent(result, topLevelOverride);
+            if (Math.Abs(exponent - 1d) < 1e-12)
+            {
+                return result;
+            }
+
+            result.ValidationPredictions = RaceMetrics.ApplyProbabilityExponent(
+                result.ValidationPredictions,
+                result.ValidationRaceIds,
+                exponent);
+            if (result.ValidationPredictions.Count > 0)
+            {
+                var validation = RaceMetrics.Compute(
+                    result.ValidationRaceIds,
+                    result.ValidationPredictions,
+                    result.ValidationLabels);
+                result.ValidationAccuracy = validation.Top1Accuracy;
+                result.ValidationTop3Accuracy = validation.Top3Accuracy;
+                result.ValidationLoss = validation.RunnerLogLoss;
+                result.ValidationBrier = validation.Brier;
+                result.ValidationRaceLogLoss = validation.RaceLogLoss;
+            }
+
+            if (result.TrainingPredictions.Count > 0)
+            {
+                result.TrainingPredictions = RaceMetrics.ApplyProbabilityExponent(
+                    result.TrainingPredictions,
+                    result.TrainingRaceIds,
+                    exponent);
+                var training = RaceMetrics.Compute(
+                    result.TrainingRaceIds,
+                    result.TrainingPredictions,
+                    result.TrainingLabels);
+                result.TrainAccuracy = training.Top1Accuracy;
+                result.TrainTop3Accuracy = training.Top3Accuracy;
+                result.TrainLoss = training.RunnerLogLoss;
+                result.TrainBrier = training.Brier;
+                result.TrainRaceLogLoss = training.RaceLogLoss;
+            }
+
+            return result;
         }
 
 
@@ -335,11 +445,13 @@ namespace HorseRacingML.ML
         }
 
         /// <summary>
-        /// Loads the history in compact form. The database is read twice: the
-        /// first pass derives the feature schema, the second encodes each race
-        /// into float vectors as it arrives. The large per-runner dictionaries
-        /// are released race-by-race instead of being retained for the whole
-        /// history, which is what made the full dataset exceed available RAM.
+        /// Loads the history in compact form. When no saved schema is supplied
+        /// the feature schema is accumulated and encoded races are staged in a
+        /// temporary spool during a single chronological feature-engineering
+        /// pass. Once the schema is complete the staged rows are replayed into
+        /// float vectors and the large per-runner dictionaries are still
+        /// released race-by-race instead of being retained for the whole
+        /// history.
         /// </summary>
         public TrainingDataset LoadEncodedTrainingDataset(
             ISet<int>? includeRaceIds = null,
@@ -348,9 +460,11 @@ namespace HorseRacingML.ML
             bool requireMarketPrice = false,
             ISet<int>? metadataRaceIds = null,
             bool? marketBlind = null,
-            FeatureMetadata? metadataOverride = null)
+            FeatureMetadata? metadataOverride = null,
+            CancellationToken cancellationToken = default)
         {
             DatasetFeatureMetadata metadata;
+            List<RaceExample> races;
             if (metadataOverride is not null)
             {
                 // Saved-model inference uses the artifact's own schema. This
@@ -366,24 +480,73 @@ namespace HorseRacingML.ML
                         pair => pair.Key,
                         pair => new Dictionary<string, int>(pair.Value),
                         StringComparer.OrdinalIgnoreCase));
-            }
-            else
-            {
-                metadata = BuildFeatureMetadataFromDatabase(
-                    metadataRaceIds ?? includeRaceIds,
+                races = EncodeRacesFromDatabase(
+                    metadata,
+                    includeRaceIds,
                     null,
                     includeIdentifiers,
                     minimumRaceDate,
                     requireMarketPrice,
-                    marketBlind ?? _marketBlind);
+                    cancellationToken);
             }
-            var races = EncodeRacesFromDatabase(
-                metadata,
-                includeRaceIds,
-                null,
-                includeIdentifiers,
-                minimumRaceDate,
-                requireMarketPrice);
+            else
+            {
+                bool metadataBlind = marketBlind ?? _marketBlind;
+                bool metadataFromAllIncluded = metadataRaceIds is null;
+                bool includeAll = includeRaceIds is null;
+                ISet<int>? combinedIncludeRaceIds;
+                if (includeAll)
+                {
+                    combinedIncludeRaceIds = null;
+                }
+                else if (metadataFromAllIncluded)
+                {
+                    combinedIncludeRaceIds = includeRaceIds;
+                }
+                else
+                {
+                    var combined = new HashSet<int>(includeRaceIds!);
+                    combined.UnionWith(metadataRaceIds!);
+                    combinedIncludeRaceIds = combined;
+                }
+
+                var accumulator = new FeatureMetadataAccumulator(metadataBlind, _featureBlocks);
+                using var spool = new PreparedRaceSpool();
+                ProcessPreparedRaces(
+                    combinedIncludeRaceIds,
+                    null,
+                    includeIdentifiers,
+                    minimumRaceDate,
+                    race =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (metadataFromAllIncluded || metadataRaceIds!.Contains(race.RaceId))
+                        {
+                            foreach (var row in race.Rows)
+                            {
+                                accumulator.ObserveRow(row);
+                            }
+                        }
+
+                        if (includeAll || includeRaceIds!.Contains(race.RaceId))
+                        {
+                            spool.WriteRace(race);
+                        }
+                    },
+                    requireMarketPrice);
+
+                metadata = accumulator.Build();
+                races = new List<RaceExample>();
+                foreach (var preparedRace in spool.ReadRaces())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    races.Add(EncodeRace(
+                        preparedRace,
+                        metadata.FeatureKeys,
+                        metadata.FeatureDimensions,
+                        metadata.StringMaps));
+                }
+            }
 
             var normalization = new NormalizationParameters
             {
@@ -729,7 +892,8 @@ namespace HorseRacingML.ML
             double blendModelWeight = 1d,
             double blendMarketWeight = 0d,
             bool activateModel = false,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            IReadOnlyCollection<int>? checkpointEpochs = null)
         {
             TrainingGate.Wait(cancellationToken);
             try
@@ -745,7 +909,8 @@ namespace HorseRacingML.ML
                     blendModelWeight,
                     blendMarketWeight,
                     activateModel,
-                    cancellationToken);
+                    cancellationToken,
+                    checkpointEpochs);
             }
             finally
             {
@@ -764,7 +929,8 @@ namespace HorseRacingML.ML
             double blendModelWeight = 1d,
             double blendMarketWeight = 0d,
             bool activateModel = false,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            IReadOnlyCollection<int>? checkpointEpochs = null)
         {
             if (dataset is null)
                 throw new ArgumentNullException(nameof(dataset));
@@ -781,7 +947,8 @@ namespace HorseRacingML.ML
                     blendModelWeight,
                     blendMarketWeight,
                     activateModel,
-                    cancellationToken);
+                    cancellationToken,
+                    checkpointEpochs);
             }
 
             var gpus = tf.config.list_physical_devices("GPU");
@@ -873,7 +1040,15 @@ namespace HorseRacingML.ML
             }
 
             var graph = tf.Graph().as_default();
-            try { tf.set_random_seed(binarySeed); } catch { }
+            // Reset scoped to this method (see DefaultGraphReset): also runs
+            // on failure paths, which previously skipped it entirely.
+            using var graphReset = new DefaultGraphReset();
+            try { tf.set_random_seed(binarySeed); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(
+                    $"[train] set_random_seed({binarySeed}) failed; this run will not be reproducible: {ex.Message}");
+            }
 
             var x = tf.placeholder(tf.float32, shape: new TensorShape(-1, featureCount), name: "x");
             var y = tf.placeholder(tf.float32, shape: new TensorShape(-1, 1), name: "y");
@@ -1260,6 +1435,7 @@ namespace HorseRacingML.ML
                 AuxiliaryFinishLossWeight = binaryAuxFinishWeight,
                 MarketOffsetScale = 0f,
                 NormalizationMode = "PerRaceNormalized",
+                Seed = binarySeed,
                 Metadata = new FeatureMetadata
                 {
                     Keys = new List<string>(featureKeys),
@@ -1286,8 +1462,6 @@ namespace HorseRacingML.ML
             HyperparameterCompleted(param, trainAcc, valAcc, trainLoss, valLoss, trainBrier, valBrier);
 
             try { Tensorflow.ops.reset_default_graph(); } catch { }
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
 
             return new TrainingResult
             {
@@ -1341,7 +1515,8 @@ namespace HorseRacingML.ML
             bool includeIdentifiers = false,
             bool requireMarketPrice = false,
             ISet<int>? metadataRaceIds = null,
-            bool? marketBlind = null)
+            bool? marketBlind = null,
+            CancellationToken cancellationToken = default)
         {
             if (trainingRaceIds is null)
                 throw new ArgumentNullException(nameof(trainingRaceIds));
@@ -1357,7 +1532,8 @@ namespace HorseRacingML.ML
                 includeIdentifiers,
                 requireMarketPrice: requireMarketPrice,
                 metadataRaceIds: metadataRaceIds,
-                marketBlind: marketBlind);
+                marketBlind: marketBlind,
+                cancellationToken: cancellationToken);
         }
 
         /// <summary>
@@ -1372,7 +1548,8 @@ namespace HorseRacingML.ML
             DateTime? minimumRaceDate = null,
             bool requireMarketPrice = false,
             ISet<int>? metadataRaceIds = null,
-            bool? marketBlind = null)
+            bool? marketBlind = null,
+            CancellationToken cancellationToken = default)
         {
             if (trainingRaceIds is null) throw new ArgumentNullException(nameof(trainingRaceIds));
             if (validationRaceIds is null) throw new ArgumentNullException(nameof(validationRaceIds));
@@ -1388,7 +1565,8 @@ namespace HorseRacingML.ML
                 minimumRaceDate,
                 requireMarketPrice,
                 metadataRaceIds,
-                marketBlind);
+                marketBlind,
+                cancellationToken: cancellationToken);
             var holdout = SplitDataset(full, trainingRaceIds, validationRaceIds);
             return (holdout, full);
         }
@@ -1405,7 +1583,8 @@ namespace HorseRacingML.ML
             DateTime? minimumRaceDate = null,
             bool requireMarketPrice = false,
             ISet<int>? metadataRaceIds = null,
-            bool? marketBlind = null)
+            bool? marketBlind = null,
+            CancellationToken cancellationToken = default)
         {
             if (trainingRaceIds is null) throw new ArgumentNullException(nameof(trainingRaceIds));
             if (validationRaceIds is null) throw new ArgumentNullException(nameof(validationRaceIds));
@@ -1419,7 +1598,8 @@ namespace HorseRacingML.ML
                 minimumRaceDate,
                 requireMarketPrice,
                 metadataRaceIds,
-                marketBlind);
+                marketBlind,
+                cancellationToken: cancellationToken);
             return SplitDataset(full, trainingRaceIds, validationRaceIds);
         }
 
@@ -1553,184 +1733,6 @@ namespace HorseRacingML.ML
             }
 
             return results;
-        }
-
-        private static double GetMarketProbability(Dictionary<string, object?> row)
-        {
-            if (!row.TryGetValue("MarketImpliedProb", out var value) || value is null)
-            {
-                return 0d;
-            }
-
-            try
-            {
-                double probability = Convert.ToDouble(value, CultureInfo.InvariantCulture);
-                if (probability > 1e-6 && probability < 1d - 1e-6)
-                {
-                    return probability;
-                }
-            }
-            catch
-            {
-                // Missing/invalid market probability means no offset.
-            }
-
-            return 0d;
-        }
-
-        private static double[] BuildMarketOffsets(double[] marketProbabilities, bool useLogProbOffset)
-        {
-            var offsets = new double[marketProbabilities.Length];
-            if (!useLogProbOffset)
-            {
-                for (int i = 0; i < marketProbabilities.Length; i++)
-                {
-                    double probability = marketProbabilities[i];
-                    offsets[i] = probability > 1e-6 && probability < 1d - 1e-6
-                        ? Math.Log(probability / (1d - probability))
-                        : 0d;
-                }
-
-                return offsets;
-            }
-
-            int priced = 0;
-            double sum = 0d;
-            for (int i = 0; i < marketProbabilities.Length; i++)
-            {
-                double probability = marketProbabilities[i];
-                if (probability > 1e-6 && probability < 1d - 1e-6)
-                {
-                    offsets[i] = Math.Log(probability);
-                    sum += offsets[i];
-                    priced++;
-                }
-            }
-
-            double mean = priced > 0 ? sum / priced : 0d;
-            double allSum = 0d;
-            for (int i = 0; i < offsets.Length; i++)
-            {
-                if (marketProbabilities[i] <= 1e-6 || marketProbabilities[i] >= 1d - 1e-6)
-                {
-                    offsets[i] = mean;
-                }
-                allSum += offsets[i];
-            }
-
-            double centre = offsets.Length > 0 ? allSum / offsets.Length : 0d;
-            for (int i = 0; i < offsets.Length; i++)
-            {
-                offsets[i] -= centre;
-            }
-
-            return offsets;
-        }
-
-        private static double[] NormalizeFeatures(float[] features, NormalizationParameters normalization)
-        {
-            if (features is null)
-                throw new ArgumentNullException(nameof(features));
-            if (normalization is null)
-                throw new ArgumentNullException(nameof(normalization));
-
-            var normalized = new double[features.Length];
-            var means = normalization.Mean ?? Array.Empty<float>();
-            var stds = normalization.StdDev ?? Array.Empty<float>();
-
-            for (int i = 0; i < features.Length; i++)
-            {
-                double value = double.IsFinite(features[i]) ? features[i] : 0d;
-                double mean = i < means.Length && double.IsFinite(means[i]) ? means[i] : 0d;
-                double std = i < stds.Length && double.IsFinite(stds[i]) ? stds[i] : 0d;
-                if (Math.Abs(std) < 1e-8)
-                {
-                    normalized[i] = 0d;
-                }
-                else
-                {
-                    normalized[i] = (value - mean) / std;
-                }
-            }
-
-            return normalized;
-        }
-
-        private static double ForwardPass(double[] inputs, List<LayerWeights> hiddenLayers, LayerWeights outputLayer)
-        {
-            return Sigmoid(ForwardPassLogit(inputs, hiddenLayers, outputLayer));
-        }
-
-        private static double ForwardPassLogit(double[] inputs, List<LayerWeights> hiddenLayers, LayerWeights outputLayer)
-        {
-            if (inputs is null)
-                throw new ArgumentNullException(nameof(inputs));
-            if (hiddenLayers is null)
-                throw new ArgumentNullException(nameof(hiddenLayers));
-            if (outputLayer is null)
-                throw new ArgumentNullException(nameof(outputLayer));
-
-            var activations = inputs;
-            foreach (var layer in hiddenLayers)
-            {
-                activations = ApplyRelu(ApplyLayer(activations, layer));
-            }
-
-            var output = ApplyLayer(activations, outputLayer);
-            if (output.Length == 0)
-            {
-                return 0d;
-            }
-
-            return output[0];
-        }
-
-        private static double[] ApplyLayer(double[] inputs, LayerWeights layer)
-        {
-            if (inputs is null)
-                throw new ArgumentNullException(nameof(inputs));
-            if (layer is null)
-                throw new ArgumentNullException(nameof(layer));
-
-            var weights = layer.Weights ?? Array.Empty<float[]>();
-            var bias = layer.Bias ?? Array.Empty<float>();
-            int outputCount = Math.Max(bias.Length, weights.Length > 0 ? weights[0]?.Length ?? 0 : 0);
-            var outputs = new double[outputCount];
-
-            for (int j = 0; j < outputCount; j++)
-            {
-                double sum = j < bias.Length ? bias[j] : 0d;
-                int inputCount = Math.Min(inputs.Length, weights.Length);
-                for (int i = 0; i < inputCount; i++)
-                {
-                    var weightRow = weights[i];
-                    if (weightRow == null || j >= weightRow.Length)
-                    {
-                        continue;
-                    }
-
-                    sum += inputs[i] * weightRow[j];
-                }
-
-                outputs[j] = sum;
-            }
-
-            return outputs;
-        }
-
-        private static double[] ApplyRelu(double[] values)
-        {
-            if (values is null)
-                throw new ArgumentNullException(nameof(values));
-
-            var result = new double[values.Length];
-            for (int i = 0; i < values.Length; i++)
-            {
-                var value = values[i];
-                result[i] = value > 0d ? value : 0d;
-            }
-
-            return result;
         }
 
         private static double Sigmoid(double value)

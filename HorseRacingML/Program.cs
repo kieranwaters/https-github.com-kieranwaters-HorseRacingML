@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HorseRacingML.Cli;
 using HorseRacingML.Controllers;
 using HorseRacingML.Data;
 using HorseRacingML.Jobs;
@@ -47,6 +48,12 @@ AppDomain.CurrentDomain.ProcessExit += (_, _) =>
 var connectionString = builder.Configuration.GetConnectionString("HorseRacingDb")
     ?? throw new InvalidOperationException("Connection string 'HorseRacingDb' is not configured.");
 
+// Create the local database and its schema on first run so the app does not
+// depend on a database that was set up by hand outside of source control.
+// This runs before every CLI command below (it previously sat mid-file, so
+// commands above it silently assumed the database already existed).
+DatabaseBootstrapper.EnsureDatabase(connectionString);
+
 // Controlled benchmark of the best saved hyperparameter combination. Run it
 // twice to isolate the new features:
 //   --benchmark-best --disable-pace-features
@@ -58,13 +65,7 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-best", StringComparison.Ordi
         builder.Configuration["Training:EnablePaceFeatures"] = "false";
     }
 
-    static string? ReadOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var featureBlocksValue = ReadOption(args, "--feature-blocks");
     if (!string.IsNullOrWhiteSpace(featureBlocksValue))
@@ -109,9 +110,7 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-best", StringComparison.Ordi
         : Path.Combine(
             Path.GetTempPath(),
             $"feature-benchmark-{FeatureBlockNames.Format(benchmarkTrainer.EnabledFeatureBlocks).Replace(',', '-')}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-    File.WriteAllText(
-        outputPath,
-        JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+    ReportWriter.WriteJson(outputPath, report);
     Console.WriteLine($"[benchmark] report written to {outputPath}");
     return;
 }
@@ -120,15 +119,14 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-best", StringComparison.Ordi
 // feature blocks, persists the artifact, and records a candidate MLParameters
 // row. Activation is opt-in so ROI/CLV can be checked first:
 //   --train-best [--feature-blocks Pace,MarketMovement,PriceData] [--activate]
-if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalIgnoreCase)))
+// Add --train-full to keep the dev/test report but retrain the persisted
+// artifact on every eligible race (including the newest data).
+var trainBestRequested = args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalIgnoreCase));
+var trainFullRequested = args.Any(arg => string.Equals(arg, "--train-full", StringComparison.OrdinalIgnoreCase));
+if (trainBestRequested || trainFullRequested)
 {
-    static string? ReadTrainOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    bool trainOnAllData = trainFullRequested;
+    static string? ReadTrainOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var trainFeatureBlocks = ReadTrainOption(args, "--feature-blocks");
     if (!string.IsNullOrWhiteSpace(trainFeatureBlocks))
@@ -158,7 +156,8 @@ if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalI
         arg => string.Equals(arg, "--activate", StringComparison.OrdinalIgnoreCase));
 
     var candidateRepository = new RacingRepository(connectionString);
-    var candidateReference = candidateRepository.GetBestMLParameter()
+    var candidateReference = (trainOnAllData ? candidateRepository.GetActiveMLParameter() : null)
+        ?? candidateRepository.GetBestMLParameter()
         ?? throw new InvalidOperationException("No eligible saved ML parameter was found.");
     var candidateTrainer = new HyperparameterTrainer(builder.Configuration);
     var candidateReport = PaceFeatureBenchmark.Run(
@@ -168,7 +167,8 @@ if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalI
         candidateReference,
         Console.WriteLine,
         persistWeights: true,
-        activateModel: activateCandidate);
+        activateModel: activateCandidate,
+        trainOnAllData: trainOnAllData);
 
     var candidate = PaceFeatureBenchmark.Clone(
         candidateReference,
@@ -180,7 +180,9 @@ if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalI
     candidate.TrainingStartDate = candidateReport.TrainStartDate ?? candidate.EarliestTrainingDate;
     // The persisted weights are retrained on train+dev, so the end of the dev
     // window is the cutoff after which saved-model inference is safe.
-    candidate.TrainingEndDate = candidateReport.DevEndDate ?? candidateReport.TrainEndDate;
+    candidate.TrainingEndDate = candidateReport.TrainedOnAllData
+        ? candidateReport.FullDataEndDate ?? candidateReport.TestEndDate
+        : candidateReport.DevEndDate ?? candidateReport.TrainEndDate;
     candidate.DevStartDate = candidateReport.DevStartDate;
     candidate.DevEndDate = candidateReport.DevEndDate;
     candidate.TestStartDate = candidateReport.TestStartDate;
@@ -214,6 +216,8 @@ if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalI
     candidate.ValidationBrier = candidateReport.DevModelBrier;
     candidate.DevLoss = candidateReport.DevModelLogLoss;
     candidate.ValidationLoss = candidateReport.DevModelLogLoss;
+    candidate.DevRaceLogLoss = candidateReport.DevRaceLogLoss;
+    candidate.DevTop3Accuracy = candidateReport.DevTop3Accuracy;
     candidate.DevTemperature = candidateReport.Temperature;
     candidate.DevMarketBrier = candidateReport.DevMarketBrier;
     candidate.DevMarketLogLoss = candidateReport.DevMarketLogLoss;
@@ -221,18 +225,28 @@ if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalI
     candidate.DevBlendLogLoss = candidateReport.DevBlendLogLoss;
     candidate.TestBrier = candidateReport.TestModelBrier;
     candidate.TestLoss = candidateReport.TestModelLogLoss;
+    candidate.TestRaceLogLoss = candidateReport.TestRaceLogLoss;
+    candidate.TestTop3Accuracy = candidateReport.TestTop3Accuracy;
     candidate.TestTemperature = candidateReport.Temperature;
     candidate.TestMarketBrier = candidateReport.TestMarketBrier;
     candidate.TestMarketLogLoss = candidateReport.TestMarketLogLoss;
     candidate.TestBlendBrier = candidateReport.TestBlendBrier;
     candidate.TestBlendLogLoss = candidateReport.TestBlendLogLoss;
-    candidate.TrainingRaceCount = candidateReport.TrainRaces + candidateReport.DevRaces;
+    candidate.TrainingRaceCount = candidateReport.TrainedOnAllData
+        ? candidateReport.FullDataRaceCount ?? (candidateReport.TrainRaces + candidateReport.DevRaces + candidateReport.TestRaces)
+        : candidateReport.TrainRaces + candidateReport.DevRaces;
     candidate.DevRaceCount = candidateReport.DevRaces;
     candidate.TestRaceCount = candidateReport.TestRaces;
-    candidate.TrainingRowCount = candidateReport.TrainRows + candidateReport.DevRows;
+    candidate.TrainingRowCount = candidateReport.TrainedOnAllData
+        ? candidateReport.FullDataRowCount ?? (candidateReport.TrainRows + candidateReport.DevRows + candidateReport.TestRows)
+        : candidateReport.TrainRows + candidateReport.DevRows;
     candidate.DevRowCount = candidateReport.DevRows;
     candidate.TestRowCount = candidateReport.TestRows;
-    candidate.SelectedOn = "Test";
+    candidate.SelectedOn = candidateReport.TrainedOnAllData ? "FullData" : "Test";
+    if (candidateReport.FullDataMarketOffsetScale.HasValue)
+    {
+        candidate.MarketOffsetScale = candidateReport.FullDataMarketOffsetScale;
+    }
     candidate.ModelArtifact = candidateReport.ModelArtifactFileName;
     candidate.ModelHash = candidateReport.ModelHash;
     candidate.FeatureSchemaHash = candidateReport.FeatureSchemaHash;
@@ -249,7 +263,8 @@ if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalI
     }
 
     Console.WriteLine(
-        $"[train-best] candidate Id {candidateId} {(activateCandidate ? "activated" : "saved but not activated")}: " +
+        $"[train-best] candidate Id {candidateId} {(activateCandidate ? "activated" : "saved but not activated")}" +
+        $"{(candidateReport.TrainedOnAllData ? $" (full-data retrain on {candidateReport.FullDataRaceCount} races)" : string.Empty)}: " +
         $"dev Brier {candidateReport.DevModelBrier:F6}, test Brier {candidateReport.TestModelBrier:F6}, " +
         $"artifact {candidateReport.ModelArtifactFileName ?? "n/a"}");
     return;
@@ -261,13 +276,7 @@ if (args.Any(arg => string.Equals(arg, "--train-best", StringComparison.OrdinalI
 //   --benchmark-blocks --minimum-race-date 2017-01-01 --require-pre-off-price true --keep-unpriced-runners false
 if (args.Any(arg => string.Equals(arg, "--benchmark-blocks", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadBlockOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadBlockOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     builder.Configuration["Training:FeatureBlocks"] = "all";
 
@@ -316,9 +325,7 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-blocks", StringComparison.Or
         : Path.Combine(
             Path.GetTempPath(),
             $"feature-block-benchmark-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-    File.WriteAllText(
-        blockOutputPath,
-        JsonSerializer.Serialize(blockReport, new JsonSerializerOptions { WriteIndented = true }));
+    ReportWriter.WriteJson(blockOutputPath, blockReport);
     Console.WriteLine($"[blocks] report written to {blockOutputPath}");
     return;
 }
@@ -372,9 +379,7 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-lightgbm", StringComparison.
         : Path.Combine(
             Path.GetTempPath(),
             $"lightgbm-benchmark-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-    File.WriteAllText(
-        lgbmOutputPath,
-        JsonSerializer.Serialize(lgbmReport, new JsonSerializerOptions { WriteIndented = true }));
+    ReportWriter.WriteJson(lgbmOutputPath, lgbmReport);
     Console.WriteLine($"[lightgbm] report written to {lgbmOutputPath}");
     return;
 }
@@ -434,9 +439,7 @@ if (args.Any(arg => string.Equals(arg, "--tune-pace", StringComparison.OrdinalIg
         : Path.Combine(
             Path.GetTempPath(),
             $"pace-sweep-{(sweepTrainer.EnablePaceFeatures ? "on" : "off")}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-    File.WriteAllText(
-        outputPath,
-        JsonSerializer.Serialize(sweepReport, new JsonSerializerOptions { WriteIndented = true }));
+    ReportWriter.WriteJson(outputPath, sweepReport);
     Console.WriteLine($"[sweep] report written to {outputPath}");
     return;
 }
@@ -462,10 +465,6 @@ if (args.Any(arg => string.Equals(arg, "--backfill-run-styles", StringComparison
     Console.WriteLine($"[run-style] classified {classified} rows.");
     return;
 }
-
-// Create the local database and its schema on first run so the app does not
-// depend on a database that was set up by hand outside of source control.
-DatabaseBootstrapper.EnsureDatabase(connectionString);
 
 // Closing-line value report: bet price versus the last recorded pre-off
 // RunnerFlow price. Needs the Betfair/Sporting Life snapshot history.
@@ -502,13 +501,7 @@ if (args.Any(arg => string.Equals(arg, "--clv-report", StringComparison.OrdinalI
 // Add --force to revisit dates that already look complete.
 if (args.Any(arg => string.Equals(arg, "--backfill-results", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadResultsOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadResultsOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var fromValue = ReadResultsOption(args, "--from");
     var toValue = ReadResultsOption(args, "--to");
@@ -542,13 +535,7 @@ var drawBackfillRequested = args.Any(arg => string.Equals(arg, "--backfill-draw"
 if (drawBackfillRequested ||
     args.Any(arg => string.Equals(arg, "--backfill-price-data", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadPriceOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadPriceOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var fromValue = ReadPriceOption(args, "--from");
     var toValue = ReadPriceOption(args, "--to");
@@ -581,13 +568,7 @@ if (drawBackfillRequested ||
 //   --backfill-market-movement --from 2017-01-01 --to 2026-11-18 --parallelism 8
 if (args.Any(arg => string.Equals(arg, "--backfill-market-movement", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadMovementOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadMovementOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var fromValue = ReadMovementOption(args, "--from");
     var toValue = ReadMovementOption(args, "--to");
@@ -621,13 +602,7 @@ if (args.Any(arg => string.Equals(arg, "--backfill-market-movement", StringCompa
 //   --backfill-distance-beaten --from 2017-01-01 --to 2026-11-25 --parallelism 8
 if (args.Any(arg => string.Equals(arg, "--backfill-distance-beaten", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadDistanceOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadDistanceOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var fromValue = ReadDistanceOption(args, "--from");
     var toValue = ReadDistanceOption(args, "--to");
@@ -969,13 +944,7 @@ if (args.Any(arg => string.Equals(arg, "--betfair-historical-probe", StringCompa
 // much smaller and faster to import.
 if (args.Any(arg => string.Equals(arg, "--download-betfair-historical", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadBetfairDownloadOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadBetfairDownloadOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var downloadFrom = DateTime.TryParse(ReadBetfairDownloadOption(args, "--from"), out var parsedDownloadFrom)
         ? parsedDownloadFrom.Date
@@ -1011,13 +980,7 @@ if (args.Any(arg => string.Equals(arg, "--download-betfair-historical", StringCo
 //   --import-hri --from 2000-01-01 --to 2002-12-31 [--max-days N] [--force]
 if (args.Any(arg => string.Equals(arg, "--import-hri", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadHriOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadHriOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var hriFrom = DateTime.TryParse(ReadHriOption(args, "--from"), out var parsedHriFrom)
         ? parsedHriFrom.Date
@@ -1040,18 +1003,55 @@ if (args.Any(arg => string.Equals(arg, "--import-hri", StringComparison.OrdinalI
     return;
 }
 
+// Import overseas past-performance CSV rows used as historical features for
+// horses running in the UK or Ireland. These rows never become training races.
+//   --import-overseas-form <file.csv> [--source NAME] [--dry-run] [--no-create-horses]
+if (args.Any(arg => string.Equals(arg, "--import-overseas-form", StringComparison.OrdinalIgnoreCase)))
+{
+    var importIndex = Array.FindIndex(
+        args,
+        arg => string.Equals(arg, "--import-overseas-form", StringComparison.OrdinalIgnoreCase));
+    string? importPath = importIndex >= 0 &&
+                          importIndex + 1 < args.Length &&
+                          !args[importIndex + 1].StartsWith("--", StringComparison.Ordinal)
+        ? args[importIndex + 1]
+        : null;
+    if (string.IsNullOrWhiteSpace(importPath))
+    {
+        Console.Error.WriteLine(
+            "Usage: --import-overseas-form <file.csv> [--source NAME] [--dry-run] [--no-create-horses]");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    try
+    {
+        var importer = new OverseasFormCsvImporter(connectionString, Console.WriteLine);
+        var summary = importer.ImportFile(
+            importPath,
+            defaultSource: CliArguments.ReadOption(args, "--source"),
+            dryRun: CliArguments.HasFlag(args, "--dry-run"),
+            createMissingHorses: !CliArguments.HasFlag(args, "--no-create-horses"));
+        if (summary.Failed > 0)
+        {
+            Environment.ExitCode = 1;
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[overseas-form] import failed: {ex.Message}");
+        Environment.ExitCode = 1;
+    }
+
+    return;
+}
+
 // Re-read the already imported HRI race pages and fill sire/dam/sex/colour in
 // HorsePedigree. Existing Racing TV values are preserved.
 //   --backfill-hri-pedigree [--max-races N] [--delay-ms 300]
 if (args.Any(arg => string.Equals(arg, "--backfill-hri-pedigree", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadHriPedigreeOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadHriPedigreeOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var maxRacesValue = ReadHriPedigreeOption(args, "--max-races");
     int? maxRaces = int.TryParse(maxRacesValue, out var parsedMaxRaces) && parsedMaxRaces > 0
@@ -1074,13 +1074,7 @@ if (args.Any(arg => string.Equals(arg, "--backfill-hri-pedigree", StringComparis
 //       [--max-days N] [--delay-ms 200] [--no-pedigrees]
 if (args.Any(arg => string.Equals(arg, "--backfill-hri-metadata", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadHriMetaOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadHriMetaOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var metaFrom = DateTime.TryParse(ReadHriMetaOption(args, "--from"), out var parsedMetaFrom)
         ? parsedMetaFrom.Date
@@ -1156,13 +1150,7 @@ if (args.Any(arg => string.Equals(arg, "--backfill-sectionals", StringComparison
     args.Any(arg => string.Equals(arg, "--backfill-breeding", StringComparison.OrdinalIgnoreCase)) ||
     args.Any(arg => string.Equals(arg, "--backfill-racingtv-racecard", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadRacingTvOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadRacingTvOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     bool includeSectionals = args.Any(
         arg => string.Equals(arg, "--backfill-sectionals", StringComparison.OrdinalIgnoreCase));
@@ -1226,13 +1214,7 @@ if (args.Any(arg => string.Equals(arg, "--backfill-sectionals", StringComparison
 //       [--from 2023-03-01] [--to yyyy-MM-dd] [--max-days 30] [--force]
 if (args.Any(arg => string.Equals(arg, "--backfill-atr-sectionals", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadAtTheRacesOption(string[] arguments, string name)
-    {
-        var index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadAtTheRacesOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var atrRepository = new RacingTvRepository(connectionString);
     using var atrClient = new AtTheRacesClient(builder.Configuration);
@@ -1269,6 +1251,65 @@ if (args.Any(arg => string.Equals(arg, "--backfill-atr-sectionals", StringCompar
     Console.WriteLine(
         $"[atr] {atrSummary.RowsInserted} rows inserted for {atrSummary.RacesWithSourceData} races; " +
         $"{atrSummary.RacesWithoutSourceData} gaps had no timed source data.");
+    return;
+}
+
+// BHA public racecard feed: timestamped racecard entries, official going /
+// GoingStick / rails / stalls / watering / distance changes, and non-runner
+// declarations. Content-hash deduped, so rerunning only records changed
+// versions and refreshes LastObservedUtc for unchanged cards.
+//   --sync-bha-racecards [--from yyyy-MM-dd] [--to yyyy-MM-dd] [--max-days N] [--upcoming-only]
+//   --bha-racecard-status
+if (args.Any(arg =>
+        string.Equals(arg, "--sync-bha-racecards", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(arg, "--backfill-bha-racecards", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadBhaOption(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
+
+    DateTime bhaToday = DateTime.Today;
+    DateTime? bhaFrom = DateTime.TryParse(ReadBhaOption(args, "--from"), out var parsedBhaFrom)
+        ? parsedBhaFrom.Date
+        : (DateTime?)null;
+    DateTime? bhaTo = DateTime.TryParse(ReadBhaOption(args, "--to"), out var parsedBhaTo)
+        ? parsedBhaTo.Date
+        : (DateTime?)null;
+    int? bhaMaxDays = int.TryParse(ReadBhaOption(args, "--max-days"), out var parsedBhaMaxDays) &&
+                      parsedBhaMaxDays > 0
+        ? parsedBhaMaxDays
+        : (int?)null;
+    bool bhaUpcomingOnly = args.Any(arg =>
+        string.Equals(arg, "--upcoming-only", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(arg, "--skip-started", StringComparison.OrdinalIgnoreCase));
+    bool bhaForce = args.Any(arg => string.Equals(arg, "--force", StringComparison.OrdinalIgnoreCase));
+    bool bhaFixturesOnly = args.Any(arg => string.Equals(arg, "--fixtures-only", StringComparison.OrdinalIgnoreCase));
+
+    DateTime bhaStart = bhaFrom ?? bhaTo ?? bhaToday;
+    DateTime bhaEnd = bhaTo ?? bhaToday;
+    using var bhaClient = new BhaRacecardClient(builder.Configuration);
+    var bhaRepository = new BhaRacecardRepository(connectionString);
+    var bhaService = new BhaRacecardIngestionService(bhaClient, bhaRepository, builder.Configuration);
+    bhaService.CaptureDateRangeAsync(
+        bhaStart,
+        bhaEnd,
+        bhaMaxDays,
+        bhaUpcomingOnly,
+        Console.WriteLine,
+        resumeCompleted: !bhaForce,
+        fixturesOnly: bhaFixturesOnly).GetAwaiter().GetResult();
+    return;
+}
+
+// Snapshot coverage report for the BHA racecard / condition / identity tables:
+//   dotnet run --project HorseRacingML -- --bha-racecard-status
+if (args.Any(arg => string.Equals(arg, "--bha-racecard-status", StringComparison.OrdinalIgnoreCase)))
+{
+    var bhaStatusRepository = new BhaRacecardRepository(connectionString);
+    var counts = bhaStatusRepository.GetCounts();
+    Console.WriteLine(
+        $"[bha] conditions={counts.ConditionSnapshots}, conditionHistory={counts.ConditionHistoryRows}, " +
+        $"racecards={counts.RacecardSnapshots}, runners={counts.RunnerSnapshots}, " +
+        $"nonRunners={counts.NonRunnerEvents}, identities={counts.HorseSourceIdentities} " +
+        $"(linked={counts.LinkedHorseSourceIdentities}).");
     return;
 }
 
@@ -1344,6 +1385,22 @@ if (weatherMode.HasValue)
 // Add services to the container.
 builder.Services.AddControllersWithViews();
 
+// Strongly-typed configuration validated at startup. Services that still
+// take IConfiguration bind through the same POCOs (TrainingOptions.Bind
+// etc.), so there is one source of defaults for both paths.
+builder.Services.AddOptions<HorseRacingML.Configuration.TrainingOptions>()
+    .BindConfiguration("Training")
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+builder.Services.AddOptions<HorseRacingML.Configuration.BettingOptions>()
+    .BindConfiguration("Betting")
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+builder.Services.AddOptions<HorseRacingML.Configuration.WeatherOptions>()
+    .BindConfiguration("Weather")
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
 // Register the repository so parsed data can be inserted into the database
 builder.Services.AddScoped(_ => new RacingRepository(connectionString));
 
@@ -1370,6 +1427,14 @@ builder.Services.AddSingleton(_ => new RacingTvClient(builder.Configuration));
 builder.Services.AddSingleton<RacingTvBackfillService>();
 builder.Services.AddSingleton<RacingTvStatusService>();
 
+// BHA racecard snapshots, official going/course conditions, non-runners and
+// canonical horse source identities. The scheduler is controlled by
+// RacecardCapture:Enabled.
+builder.Services.AddSingleton(_ => new BhaRacecardClient(builder.Configuration));
+builder.Services.AddSingleton(_ => new BhaRacecardRepository(connectionString));
+builder.Services.AddSingleton<BhaRacecardIngestionService>();
+builder.Services.AddHostedService<BhaRacecardSnapshotScheduler>();
+
 // Background job pipeline. Jobs run outside the HTTP request path and are
 // protected against duplicate concurrent submissions by kind.
 builder.Services.AddSingleton<BackgroundJobStore>();
@@ -1392,13 +1457,7 @@ var app = builder.Build();
 // member alone. No retraining and no artifact changes.
 if (args.Any(arg => string.Equals(arg, "--evaluate-ensemble-combination", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadCombinationArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadCombinationArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var combinationRepository = new RacingRepository(connectionString);
     int combinationId = int.TryParse(ReadCombinationArg(args, "--id"), out var parsedCombinationId)
@@ -1408,6 +1467,7 @@ if (args.Any(arg => string.Equals(arg, "--evaluate-ensemble-combination", String
     if (combinationRow is null)
     {
         Console.WriteLine($"[combine] could not find MLParameters row {combinationId}");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1433,9 +1493,7 @@ if (args.Any(arg => string.Equals(arg, "--evaluate-ensemble-combination", String
         : Path.Combine(
             Path.GetTempPath(),
             $"ensemble-combination-{combinationId}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-    File.WriteAllText(
-        combinationOutputPath,
-        JsonSerializer.Serialize(combinationReport, new JsonSerializerOptions { WriteIndented = true }));
+    ReportWriter.WriteJson(combinationOutputPath, combinationReport);
     Console.WriteLine($"[combine] report written to {combinationOutputPath}");
     return;
 }
@@ -1445,13 +1503,7 @@ if (args.Any(arg => string.Equals(arg, "--evaluate-ensemble-combination", String
 // MLParameters row to point at the calibrated bytes.
 if (args.Any(arg => string.Equals(arg, "--apply-field-calibration", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadApplyArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadApplyArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var applyRepository = new RacingRepository(connectionString);
     int applyId = int.TryParse(ReadApplyArg(args, "--id"), out var parsedApplyId)
@@ -1461,6 +1513,7 @@ if (args.Any(arg => string.Equals(arg, "--apply-field-calibration", StringCompar
     if (applyRow is null)
     {
         Console.WriteLine($"[calibration] could not find MLParameters row {applyId}");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1473,6 +1526,7 @@ if (args.Any(arg => string.Equals(arg, "--apply-field-calibration", StringCompar
     if (!File.Exists(reportPath))
     {
         Console.WriteLine($"[calibration] report not found: {reportPath}");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1481,6 +1535,7 @@ if (args.Any(arg => string.Equals(arg, "--apply-field-calibration", StringCompar
         fieldParameters.ValueKind != JsonValueKind.Array)
     {
         Console.WriteLine("[calibration] report has no FieldBucketParameters");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1514,6 +1569,7 @@ if (args.Any(arg => string.Equals(arg, "--apply-field-calibration", StringCompar
     if (buckets.Count == 0)
     {
         Console.WriteLine("[calibration] no field-bucket parameters found");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1543,13 +1599,7 @@ if (args.Any(arg => string.Equals(arg, "--apply-field-calibration", StringCompar
 // only change is the post-combination calibration.
 if (args.Any(arg => string.Equals(arg, "--apply-simulator-calibration", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadSimulatorCalibrationArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadSimulatorCalibrationArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var simulatorCalibrationRepository = new RacingRepository(connectionString);
     int simulatorCalibrationId = int.TryParse(
@@ -1588,13 +1638,7 @@ if (args.Any(arg => string.Equals(arg, "--apply-simulator-calibration", StringCo
 // frozen for test.
 if (args.Any(arg => string.Equals(arg, "--benchmark-calibration", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadCalibrationArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadCalibrationArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var calibrationRepository = new RacingRepository(connectionString);
     int calibrationId = int.TryParse(ReadCalibrationArg(args, "--id"), out var parsedCalibrationId)
@@ -1604,6 +1648,7 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-calibration", StringComparis
     if (calibrationRow is null)
     {
         Console.WriteLine($"[calibration] could not find MLParameters row {calibrationId}");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1620,7 +1665,8 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-calibration", StringComparis
         calibrationRow.DevEndDate ?? new DateTime(2025, 11, 29),
         calibrationRow.TestStartDate ?? new DateTime(2025, 11, 30),
         calibrationRow.TestEndDate ?? new DateTime(2026, 11, 21),
-        Console.WriteLine);
+        Console.WriteLine,
+        trainedThrough: calibrationRow.TrainingEndDate);
     var calibrationOutputIndex = Array.FindIndex(
         args,
         arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
@@ -1629,10 +1675,204 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-calibration", StringComparis
         : Path.Combine(
             Path.GetTempPath(),
             $"calibration-{calibrationId}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-    File.WriteAllText(
-        calibrationOutputPath,
-        JsonSerializer.Serialize(calibrationReport, new JsonSerializerOptions { WriteIndented = true }));
+    ReportWriter.WriteJson(calibrationOutputPath, calibrationReport);
     Console.WriteLine($"[calibration] report written to {calibrationOutputPath}");
+    return;
+}
+
+// Fresh-seed calibration robustness check: train one new seed from a saved
+// parameter template on the template's train+dev window, then fit/confirm
+// calibration on the chronological test window. Nothing is persisted/activated.
+if (args.Any(arg => string.Equals(arg, "--benchmark-seed-calibration", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadSeedCalibrationArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
+
+    var seedCalibrationRepository = new RacingRepository(connectionString);
+    int seedCalibrationId = int.TryParse(ReadSeedCalibrationArg(args, "--id"), out var parsedSeedCalibrationId)
+        ? parsedSeedCalibrationId
+        : seedCalibrationRepository.GetBestMLParameter()?.Id ?? 136;
+    var seedCalibrationRow = seedCalibrationRepository.GetMLParameterById(seedCalibrationId)
+        ?? throw new InvalidOperationException($"No MLParameters row with Id {seedCalibrationId} was found.");
+    int seedCalibrationSeed = int.TryParse(ReadSeedCalibrationArg(args, "--seed"), out var parsedSeedCalibrationSeed)
+        ? parsedSeedCalibrationSeed
+        : 45;
+    var seedCalibrationReport = CalibrationEvaluator.RunFreshSeed(
+        builder.Configuration,
+        seedCalibrationRepository,
+        seedCalibrationRow,
+        seedCalibrationSeed,
+        Console.WriteLine);
+    var seedCalibrationOutputIndex = Array.FindIndex(
+        args,
+        arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
+    var seedCalibrationOutputPath = seedCalibrationOutputIndex >= 0 && seedCalibrationOutputIndex + 1 < args.Length
+        ? args[seedCalibrationOutputIndex + 1]
+        : Path.Combine(
+            Path.GetTempPath(),
+            $"seed-calibration-{seedCalibrationId}-{seedCalibrationSeed}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+    ReportWriter.WriteJson(seedCalibrationOutputPath, seedCalibrationReport);
+    Console.WriteLine($"[seed-cal] report written to {seedCalibrationOutputPath}");
+    return;
+}
+
+// Two-stage multi-seed ensemble benchmark: dev Pareto gate, then frozen
+// ensemble evaluation on test. Uses the template artifact for its seed when
+// the schema matches; nothing is persisted or activated.
+if (args.Any(arg => string.Equals(arg, "--benchmark-multiseed-ensemble", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadMultiSeedArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
+
+    var multiSeedRepository = new RacingRepository(connectionString);
+    int multiSeedId = int.TryParse(ReadMultiSeedArg(args, "--id"), out var parsedMultiSeedId)
+        ? parsedMultiSeedId
+        : multiSeedRepository.GetBestMLParameter()?.Id ?? 136;
+    var multiSeedRow = multiSeedRepository.GetMLParameterById(multiSeedId)
+        ?? throw new InvalidOperationException($"No MLParameters row with Id {multiSeedId} was found.");
+
+    var multiSeedConfigsText = ReadMultiSeedArg(args, "--seed-configs")
+        ?? $"{multiSeedRow.Seed ?? 42}:{Math.Max(1, multiSeedRow.Epochs)}:{multiSeedRow.DevTemperature ?? multiSeedRow.TestTemperature ?? 1.0}";
+    var multiSeedConfigs = new List<MultiSeedEnsembleBenchmark.SeedConfig>();
+    foreach (var entry in multiSeedConfigsText.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+    {
+        var parts = entry.Split(':');
+        if (parts.Length < 2 ||
+            !int.TryParse(parts[0], out var seedValue) ||
+            !int.TryParse(parts[1], out var epochsValue))
+        {
+            throw new InvalidOperationException($"Invalid --seed-configs entry '{entry}' (expected seed:epochs[:temperature]).");
+        }
+
+        double temperatureValue = 1.0;
+        if (parts.Length >= 3)
+        {
+            temperatureValue = double.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        multiSeedConfigs.Add(new MultiSeedEnsembleBenchmark.SeedConfig
+        {
+            Seed = seedValue,
+            Epochs = Math.Max(1, epochsValue),
+            Temperature = temperatureValue
+        });
+    }
+
+    var multiSeedReport = MultiSeedEnsembleBenchmark.Run(
+        builder.Configuration,
+        multiSeedRepository,
+        multiSeedRow,
+        multiSeedConfigs,
+        Console.WriteLine);
+    var multiSeedOutputIndex = Array.FindIndex(
+        args,
+        arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
+    var multiSeedOutputPath = multiSeedOutputIndex >= 0 && multiSeedOutputIndex + 1 < args.Length
+        ? args[multiSeedOutputIndex + 1]
+        : Path.Combine(
+            Path.GetTempPath(),
+            $"multiseed-ensemble-{multiSeedId}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+    ReportWriter.WriteJson(multiSeedOutputPath, multiSeedReport);
+    Console.WriteLine($"[multi] report written to {multiSeedOutputPath}");
+    return;
+}
+
+// Model + pre-off market constrained blend and test error analysis.
+if (args.Any(arg => string.Equals(arg, "--benchmark-market-blend", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadMarketBlendArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
+
+    var marketBlendRepository = new RacingRepository(connectionString);
+    int marketBlendId = int.TryParse(ReadMarketBlendArg(args, "--id"), out var parsedMarketBlendId)
+        ? parsedMarketBlendId
+        : marketBlendRepository.GetBestMLParameter()?.Id ?? 137;
+    var marketBlendRow = marketBlendRepository.GetMLParameterById(marketBlendId)
+        ?? throw new InvalidOperationException($"No MLParameters row with Id {marketBlendId} was found.");
+    var marketBlendDirectory = builder.Configuration.GetValue<string>("Training:ModelDirectory");
+    var marketBlendPath = ModelArtifactStore.ResolveArtifactPath(marketBlendDirectory, marketBlendRow.ModelArtifact);
+    var marketBlendStart = marketBlendRow.TestStartDate ?? new DateTime(2025, 12, 3);
+    var marketBlendEnd = marketBlendRow.TestEndDate ?? DateTime.Today;
+    var marketBlendReport = CalibrationEvaluator.RunMarketBlendAndErrorAnalysis(
+        builder.Configuration,
+        marketBlendRepository,
+        new HyperparameterTrainer(builder.Configuration),
+        marketBlendRow,
+        marketBlendPath,
+        marketBlendStart,
+        marketBlendEnd,
+        Console.WriteLine);
+    var marketBlendOutputIndex = Array.FindIndex(
+        args,
+        arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
+    var marketBlendOutputPath = marketBlendOutputIndex >= 0 && marketBlendOutputIndex + 1 < args.Length
+        ? args[marketBlendOutputIndex + 1]
+        : Path.Combine(
+            Path.GetTempPath(),
+            $"market-blend-{marketBlendId}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+    ReportWriter.WriteJson(marketBlendOutputPath, marketBlendReport);
+    Console.WriteLine($"[market-test] report written to {marketBlendOutputPath}");
+    return;
+}
+
+// Controlled dev-only epoch sweep: one training run, checkpoints at the
+// requested epochs, evaluated on the chronological dev split only.
+if (args.Any(arg => string.Equals(arg, "--benchmark-epoch-sweep", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadEpochSweepArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
+
+    var epochSweepRepository = new RacingRepository(connectionString);
+    int epochSweepId = int.TryParse(ReadEpochSweepArg(args, "--id"), out var parsedEpochSweepId)
+        ? parsedEpochSweepId
+        : epochSweepRepository.GetBestMLParameter()?.Id ?? 136;
+    var epochSweepRow = epochSweepRepository.GetMLParameterById(epochSweepId)
+        ?? throw new InvalidOperationException($"No MLParameters row with Id {epochSweepId} was found.");
+    int epochSweepSeed = int.TryParse(ReadEpochSweepArg(args, "--seed"), out var parsedEpochSweepSeed)
+        ? parsedEpochSweepSeed
+        : epochSweepRow.Seed ?? 44;
+    var epochSweepEpochsText = ReadEpochSweepArg(args, "--epochs") ?? "3,5,8,10,15";
+    var epochSweepEpochs = epochSweepEpochsText
+        .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries)
+        .Select(value => int.Parse(value, System.Globalization.CultureInfo.InvariantCulture))
+        .ToList();
+    int? epochSweepUnits = int.TryParse(ReadEpochSweepArg(args, "--units"), out var parsedEpochSweepUnits)
+        ? parsedEpochSweepUnits
+        : null;
+    int? epochSweepLayers = int.TryParse(ReadEpochSweepArg(args, "--layers"), out var parsedEpochSweepLayers)
+        ? parsedEpochSweepLayers
+        : null;
+    double? epochSweepDropout = double.TryParse(
+        ReadEpochSweepArg(args, "--dropout"),
+        System.Globalization.NumberStyles.Float,
+        System.Globalization.CultureInfo.InvariantCulture,
+        out var parsedEpochSweepDropout)
+            ? parsedEpochSweepDropout
+            : null;
+    double? epochSweepLearningRate = double.TryParse(
+        ReadEpochSweepArg(args, "--learning-rate"),
+        System.Globalization.NumberStyles.Float,
+        System.Globalization.CultureInfo.InvariantCulture,
+        out var parsedEpochSweepLearningRate)
+            ? parsedEpochSweepLearningRate
+            : null;
+    var epochSweepReport = EpochSweepBenchmark.Run(
+        builder.Configuration,
+        epochSweepRepository,
+        epochSweepRow,
+        epochSweepSeed,
+        epochSweepEpochs,
+        Console.WriteLine,
+        epochSweepUnits,
+        epochSweepLayers,
+        epochSweepDropout,
+        epochSweepLearningRate);
+    var epochSweepOutputIndex = Array.FindIndex(
+        args,
+        arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
+    var epochSweepOutputPath = epochSweepOutputIndex >= 0 && epochSweepOutputIndex + 1 < args.Length
+        ? args[epochSweepOutputIndex + 1]
+        : Path.Combine(
+            Path.GetTempPath(),
+            $"epoch-sweep-{epochSweepId}-{epochSweepSeed}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+    ReportWriter.WriteJson(epochSweepOutputPath, epochSweepReport);
+    Console.WriteLine($"[epoch-sweep] report written to {epochSweepOutputPath}");
     return;
 }
 
@@ -1640,13 +1880,7 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-calibration", StringComparis
 // encoded once with all blocks; no test retraining and no artifact changes.
 if (args.Any(arg => string.Equals(arg, "--benchmark-feature-blocks-dev", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadBlocksArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadBlocksArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var blocksRepository = new RacingRepository(connectionString);
     int? blocksParameterId = int.TryParse(ReadBlocksArg(args, "--id"), out var parsedBlocksParameterId)
@@ -1739,6 +1973,16 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-feature-blocks-dev", StringC
     int? blocksResumeSeed = int.TryParse(ReadBlocksArg(args, "--resume-seed"), out var parsedResumeSeed)
         ? parsedResumeSeed
         : null;
+
+    DateTime? blocksTrainStart = DateTime.TryParse(
+        ReadBlocksArg(args, "--train-start"),
+        out var parsedBlocksTrainStart)
+        ? parsedBlocksTrainStart
+        : null;
+    if (blocksTrainStart.HasValue)
+    {
+        blocksTemplate.TrainingStartDate = blocksTrainStart.Value;
+    }
 
     DateTime? blocksDevStart = DateTime.TryParse(
         ReadBlocksArg(args, "--dev-start"),
@@ -1833,18 +2077,13 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-feature-blocks-dev", StringC
 // of a baseline or ablation can be queried together.
 if (args.Any(arg => string.Equals(arg, "--store-feature-block-report", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadStoreArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadStoreArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var storeReportPath = ReadStoreArg(args, "--report");
     if (string.IsNullOrWhiteSpace(storeReportPath) || !File.Exists(storeReportPath))
     {
         Console.WriteLine($"[store] report not found: {storeReportPath}");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1866,6 +2105,7 @@ if (args.Any(arg => string.Equals(arg, "--store-feature-block-report", StringCom
     if (storeReport is null || storeReport.Candidates.Count == 0)
     {
         Console.WriteLine($"[store] report has no candidates: {storeReportPath}");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1887,32 +2127,42 @@ if (args.Any(arg => string.Equals(arg, "--store-feature-block-report", StringCom
 // retraining and no artifact persistence.
 if (args.Any(arg => string.Equals(arg, "--benchmark-pairwise", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadSweepArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadSweepArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var pairwiseRepository = new RacingRepository(connectionString);
-    var pairwiseTemplate = pairwiseRepository.GetMLParameterById(85)
-        ?? pairwiseRepository.GetBestMLParameter()
-        ?? new MLParameter
-        {
-            Units = 128,
-            Layers = 2,
-            Dropout = 0.15,
-            LearningRate = 0.0007,
-            Epochs = 10,
-            BatchSize = 500,
-            Folds = 1,
-            RaceBatchSize = 64,
-            Seed = 42
-        };
+    int? pairwiseId = int.TryParse(ReadSweepArg(args, "--id"), out var parsedPairwiseId)
+        ? parsedPairwiseId
+        : null;
+    var pairwiseTemplate = pairwiseId.HasValue
+        ? pairwiseRepository.GetMLParameterById(pairwiseId.Value)
+            ?? throw new InvalidOperationException(
+                $"No MLParameters row with Id {pairwiseId.Value} was found.")
+        : pairwiseRepository.GetMLParameterById(85)
+            ?? pairwiseRepository.GetBestMLParameter()
+            ?? new MLParameter
+            {
+                Units = 128,
+                Layers = 2,
+                Dropout = 0.15,
+                LearningRate = 0.0007,
+                Epochs = 10,
+                BatchSize = 500,
+                Folds = 1,
+                RaceBatchSize = 64,
+                Seed = 42
+            };
+    Console.WriteLine($"[pairwise] template MLParameters row {pairwiseTemplate.Id}");
     var pairwiseDevStart = pairwiseTemplate.DevStartDate ?? new DateTime(2024, 12, 13);
     var pairwiseDevEnd = pairwiseTemplate.DevEndDate ?? new DateTime(2025, 11, 29);
-    var weightsText = ReadSweepArg(args, "--weights") ?? "0,0.02,0.05,0.1";
+    bool smoothMaxSweep = args.Any(arg => string.Equals(arg, "--smooth-max", StringComparison.OrdinalIgnoreCase));
+    double? smoothMaxScale = double.TryParse(
+        ReadSweepArg(args, "--smooth-max-scale"),
+        System.Globalization.NumberStyles.Float,
+        System.Globalization.CultureInfo.InvariantCulture,
+        out var parsedSmoothMaxScale)
+            ? parsedSmoothMaxScale
+            : null;
+    var weightsText = ReadSweepArg(args, "--weights") ?? (smoothMaxSweep ? "0,0.005,0.01,0.02" : "0,0.02,0.05,0.1");
     var pairwiseWeights = weightsText
         .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries)
         .Select(value => double.Parse(value, System.Globalization.CultureInfo.InvariantCulture))
@@ -1931,7 +2181,9 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-pairwise", StringComparison.
         pairwiseDevEnd,
         pairwiseWeights,
         pairwiseSeeds,
-        Console.WriteLine);
+        Console.WriteLine,
+        smoothMaxSweep,
+        smoothMaxScale);
     var pairwiseOutputIndex = Array.FindIndex(
         args,
         arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
@@ -1940,12 +2192,58 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-pairwise", StringComparison.
         : Path.Combine(
             Path.GetTempPath(),
             $"pairwise-sweep-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-    File.WriteAllText(
-        pairwiseOutputPath,
-        JsonSerializer.Serialize(pairwiseReport, new JsonSerializerOptions { WriteIndented = true }));
+    ReportWriter.WriteJson(pairwiseOutputPath, pairwiseReport);
     Console.WriteLine(
         $"[pairwise] best Brier weight {pairwiseReport.BestBrierWeight:0.00}, best log-loss weight {pairwiseReport.BestLogLossWeight:0.00}");
     Console.WriteLine($"[pairwise] report written to {pairwiseOutputPath}");
+    return;
+}
+
+// Shared-dataset dev screen for ranking-loss variants (pairwise, smooth-max,
+// top-3 place auxiliary head) and candidate feature blocks.
+//   --benchmark-suggestions [--id 138] [--seed 42] [--epochs 10] [--output path]
+if (args.Any(arg => string.Equals(arg, "--benchmark-suggestions", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadSuggestionArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
+
+    var suggestionRepository = new RacingRepository(connectionString);
+    int suggestionId = int.TryParse(ReadSuggestionArg(args, "--id"), out var parsedSuggestionId)
+        ? parsedSuggestionId
+        : suggestionRepository.GetBestMLParameter()?.Id ?? 138;
+    var suggestionTemplate = suggestionRepository.GetMLParameterById(suggestionId)
+        ?? throw new InvalidOperationException($"No MLParameters row with Id {suggestionId} was found.");
+    int suggestionSeed = int.TryParse(ReadSuggestionArg(args, "--seed"), out var parsedSuggestionSeed)
+        ? parsedSuggestionSeed
+        : 42;
+    int? suggestionEpochs = int.TryParse(ReadSuggestionArg(args, "--epochs"), out var parsedSuggestionEpochs) &&
+                            parsedSuggestionEpochs > 0
+        ? parsedSuggestionEpochs
+        : null;
+    var suggestionOutputIndex = Array.FindIndex(
+        args,
+        arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
+    var suggestionOutputPath = suggestionOutputIndex >= 0 && suggestionOutputIndex + 1 < args.Length
+        ? args[suggestionOutputIndex + 1]
+        : Path.Combine(
+            Path.GetTempPath(),
+            $"suggestions-{suggestionId}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+    var suggestionCandidatesValue = ReadSuggestionArg(args, "--candidates");
+    var suggestionCandidates = string.IsNullOrWhiteSpace(suggestionCandidatesValue)
+        ? null
+        : suggestionCandidatesValue
+            .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries)
+            .ToList();
+    var suggestionReport = SuggestionBenchmark.Run(
+        builder.Configuration,
+        suggestionRepository,
+        suggestionTemplate,
+        suggestionSeed,
+        suggestionEpochs,
+        Console.WriteLine,
+        report => ReportWriter.WriteJson(suggestionOutputPath, report),
+        suggestionCandidates);
+    ReportWriter.WriteJson(suggestionOutputPath, suggestionReport);
+    Console.WriteLine($"[suggestions] report written to {suggestionOutputPath}");
     return;
 }
 
@@ -1954,13 +2252,7 @@ if (args.Any(arg => string.Equals(arg, "--benchmark-pairwise", StringComparison.
 // not activate or modify an artifact.
 if (args.Any(arg => string.Equals(arg, "--blend-evaluate", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadBlendArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadBlendArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var blendRepository = new RacingRepository(connectionString);
     int newId = int.TryParse(ReadBlendArg(args, "--new-id"), out var parsedNewId)
@@ -1974,6 +2266,7 @@ if (args.Any(arg => string.Equals(arg, "--blend-evaluate", StringComparison.Ordi
     if (newRow is null || oldRow is null)
     {
         Console.WriteLine($"[blend] could not find MLParameters rows new={newId}, old={oldId}");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -2009,10 +2302,58 @@ if (args.Any(arg => string.Equals(arg, "--blend-evaluate", StringComparison.Ordi
         : Path.Combine(
             Path.GetTempPath(),
             $"blend-evaluation-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-    File.WriteAllText(
-        blendOutputPath,
-        JsonSerializer.Serialize(blendReport, new JsonSerializerOptions { WriteIndented = true }));
+    ReportWriter.WriteJson(blendOutputPath, blendReport);
     Console.WriteLine($"[blend] report written to {blendOutputPath}");
+    return;
+}
+
+// Dev-fitted tail-risk treatments for a saved artifact: market-relative
+// residual caps and low-information shrinkage. No artifact is modified.
+//   --benchmark-tail-risk [--id 92] [--output <path>]
+if (args.Any(arg => string.Equals(arg, "--benchmark-tail-risk", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadTailArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
+
+    var tailRepository = new RacingRepository(connectionString);
+    int tailId = int.TryParse(ReadTailArg(args, "--id"), out var parsedTailId)
+        ? parsedTailId
+        : tailRepository.GetBestMLParameter()?.Id ?? 0;
+    var tailRow = tailId > 0 ? tailRepository.GetMLParameterById(tailId) : null;
+    if (tailRow is null || string.IsNullOrWhiteSpace(tailRow.ModelArtifact))
+    {
+        Console.WriteLine($"[tail] no artifact found for MLParameters row {tailId}");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    var tailModelDirectory = builder.Configuration.GetValue<string>("Training:ModelDirectory");
+    var tailModelPath = ModelArtifactStore.ResolveArtifactPath(
+        tailModelDirectory,
+        tailRow.ModelArtifact);
+    if (!File.Exists(tailModelPath))
+    {
+        Console.WriteLine($"[tail] artifact file not found: {tailModelPath}");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    var tailReport = TailRiskEvaluator.Run(
+        builder.Configuration,
+        tailRepository,
+        new HyperparameterTrainer(builder.Configuration),
+        tailRow,
+        tailModelPath,
+        Console.WriteLine);
+    var tailOutputIndex = Array.FindIndex(
+        args,
+        arg => string.Equals(arg, "--output", StringComparison.OrdinalIgnoreCase));
+    var tailOutputPath = tailOutputIndex >= 0 && tailOutputIndex + 1 < args.Length
+        ? args[tailOutputIndex + 1]
+        : Path.Combine(
+            Path.GetTempPath(),
+            $"tail-risk-{tailId}-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+    ReportWriter.WriteJsonReport(tailOutputPath, tailReport);
+    Console.WriteLine($"[tail] report written to {tailOutputPath}");
     return;
 }
 
@@ -2021,13 +2362,7 @@ if (args.Any(arg => string.Equals(arg, "--blend-evaluate", StringComparison.Ordi
 // active artifact without keeping a browser request open.
 if (args.Any(arg => string.Equals(arg, "--train-ensemble", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadTrainArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadTrainArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     var overrides = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
     var trainMinimumDate = ReadTrainArg(args, "--minimum-race-date");
@@ -2120,18 +2455,75 @@ if (args.Any(arg => string.Equals(arg, "--train-ensemble", StringComparison.Ordi
         configuration.GetValue<string>(key) ?? "(default)";
 }
 
+// Refit an existing RaceSoftmax ensemble on the complete eligible history
+// through the latest race, reusing the source artifact's feature schema and
+// per-member seeds/temperatures. This is the deployment retrain for the live
+// Day Report after the source row's holdout evaluation is complete:
+//   --retrain-full-ensemble [--source-id 146] [--epochs 2]
+//       [--seeds 44,43,42] [--temperatures 1.02,1.00,0.97] [--no-activate]
+if (args.Any(arg => string.Equals(arg, "--retrain-full-ensemble", StringComparison.OrdinalIgnoreCase)))
+{
+    static string? ReadRetrainArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
+
+    var retrainOptions = new FullHistoryEnsembleRetrainOptions
+    {
+        Activate = !args.Any(arg => string.Equals(arg, "--no-activate", StringComparison.OrdinalIgnoreCase))
+    };
+    if (int.TryParse(ReadRetrainArg(args, "--source-id"), out var parsedSourceId))
+    {
+        retrainOptions.SourceParameterId = parsedSourceId;
+    }
+    if (DateTime.TryParse(ReadRetrainArg(args, "--minimum-race-date"), out var parsedRetrainFrom))
+    {
+        retrainOptions.MinimumRaceDate = parsedRetrainFrom.Date;
+    }
+    if (DateTime.TryParse(ReadRetrainArg(args, "--to"), out var parsedRetrainTo))
+    {
+        retrainOptions.MaximumRaceDate = parsedRetrainTo.Date;
+    }
+    if (int.TryParse(ReadRetrainArg(args, "--epochs"), out var parsedRetrainEpochs) &&
+        parsedRetrainEpochs > 0)
+    {
+        retrainOptions.Epochs = parsedRetrainEpochs;
+    }
+    var retrainSeedsValue = ReadRetrainArg(args, "--seeds");
+    if (!string.IsNullOrWhiteSpace(retrainSeedsValue))
+    {
+        retrainOptions.Seeds = retrainSeedsValue
+            .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(int.Parse)
+            .ToList();
+    }
+    var retrainTemperaturesValue = ReadRetrainArg(args, "--temperatures");
+    if (!string.IsNullOrWhiteSpace(retrainTemperaturesValue))
+    {
+        retrainOptions.Temperatures = retrainTemperaturesValue
+            .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(value => float.Parse(value, System.Globalization.CultureInfo.InvariantCulture))
+            .ToList();
+    }
+
+    var retrainRepository = new RacingRepository(connectionString);
+    var retrainTrainer = new HyperparameterTrainer(builder.Configuration);
+    var retrainResult = FullHistoryEnsembleRetrainer.Run(
+        retrainRepository,
+        retrainTrainer,
+        builder.Configuration,
+        retrainOptions,
+        message => Console.WriteLine(message));
+    Console.WriteLine(
+        $"[full-retrain] finished: row {retrainResult.ParameterId}, artifact {retrainResult.ArtifactFileName}, " +
+        $"members {retrainResult.MemberCount}, races {retrainResult.TrainingRaceCount}, " +
+        $"through {retrainResult.TrainingEndDate:yyyy-MM-dd}, activated={retrainResult.Activated}");
+    return;
+}
+
 // Prepare a betting-simulator snapshot from the command line. The web page
 // uses the same service through the background worker; this branch makes a
 // 12-month run reproducible without keeping a browser request open.
 if (args.Any(arg => string.Equals(arg, "--prepare-simulator", StringComparison.OrdinalIgnoreCase)))
 {
-    static string? ReadSimulatorArg(string[] arguments, string name)
-    {
-        int index = Array.FindIndex(
-            arguments,
-            argument => string.Equals(argument, name, StringComparison.OrdinalIgnoreCase));
-        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : null;
-    }
+    static string? ReadSimulatorArg(string[] arguments, string name) => CliArguments.ReadOption(arguments, name);
 
     int simulatorMonths = int.TryParse(ReadSimulatorArg(args, "--months"), out var parsedMonths)
         ? parsedMonths
@@ -2164,6 +2556,11 @@ if (args.Any(arg => string.Equals(arg, "--prepare-simulator", StringComparison.O
         simulatorResult.Success
             ? $"[simulator] snapshot ready: {simulatorResult.SnapshotKey}"
             : $"[simulator] failed: {simulatorResult.Error}");
+    if (!simulatorResult.Success)
+    {
+        Environment.ExitCode = 1;
+    }
+
     return;
 }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Dapper;
 using HorseRacingML.Models;
+using HorseRacingML.Scraping;
 using Microsoft.Data.SqlClient;
 
 namespace HorseRacingML.Data
@@ -146,10 +147,55 @@ VALUES
     (@HorseId, @SireName, @DamName, @DamSireName, @Sex, @Colour, @FoalingDate,
      @SourceHorseId, @SourceSlug, @Source, @FetchedUtc);";
 
+            const string identitySql = @"
+MERGE dbo.HorseSourceIdentity AS target
+USING (SELECT 'RacingTV' AS Source, @SourceHorseId AS SourceHorseId) AS source
+ON target.Source = source.Source AND target.SourceHorseId = source.SourceHorseId
+WHEN MATCHED THEN UPDATE SET
+    HorseId = COALESCE(target.HorseId, @HorseId),
+    SourceName = COALESCE(@SourceName, target.SourceName),
+    NormalizedName = COALESCE(@NormalizedName, target.NormalizedName),
+    Sex = COALESCE(@Sex, target.Sex),
+    LastSeenUtc = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT
+    (HorseId, Source, SourceHorseId, SourceName, NormalizedName, Sex, FirstSeenUtc, LastSeenUtc)
+VALUES
+    (@HorseId, 'RacingTV', @SourceHorseId, @SourceName, @NormalizedName, @Sex,
+     SYSUTCDATETIME(), SYSUTCDATETIME());";
+
             int affected = 0;
             foreach (var row in list)
             {
                 affected += connection.Execute(sql, row, transaction);
+
+                string? sourceId = row.SourceHorseId.HasValue && row.SourceHorseId.Value > 0
+                    ? row.SourceHorseId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    : row.SourceSlug?.Trim();
+                if (string.IsNullOrWhiteSpace(sourceId))
+                {
+                    continue;
+                }
+
+                string? horseName = connection.QueryFirstOrDefault<string>(
+                    "SELECT Name FROM dbo.Horse WHERE HorseId = @HorseId;",
+                    new { row.HorseId },
+                    transaction);
+                string normalizedName = RunnerMatcher.NormalizeHorseName(horseName);
+                if (string.IsNullOrWhiteSpace(normalizedName))
+                {
+                    normalizedName = horseName?.Trim() ?? sourceId;
+                }
+                connection.Execute(
+                    identitySql,
+                    new
+                    {
+                        row.HorseId,
+                        SourceHorseId = sourceId,
+                        SourceName = row.SourceSlug,
+                        NormalizedName = normalizedName,
+                        row.Sex
+                    },
+                    transaction);
             }
 
             transaction.Commit();

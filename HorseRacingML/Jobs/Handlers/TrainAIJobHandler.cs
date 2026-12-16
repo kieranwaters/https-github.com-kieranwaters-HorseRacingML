@@ -19,8 +19,15 @@ namespace HorseRacingML.Jobs
                 : (JsonSerializer.Deserialize<MLParameterBatch>(batchJson) ?? new MLParameterBatch());
 
             var controller = ActivatorUtilities.CreateInstance<HyperparameterController>(context.Services);
+            controller.ProgressSink = context.Report;
             context.Report("Training started", 0);
             await controller.RunTrainAI(batch, context.CancellationToken);
+            if (!controller.LastTrainingRunSucceeded)
+            {
+                throw new InvalidOperationException(
+                    "Training finished without producing a model; see the application log for the reason.");
+            }
+
             context.Report("Training finished", 100);
         }
     }

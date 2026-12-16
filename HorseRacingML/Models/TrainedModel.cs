@@ -44,6 +44,12 @@ namespace HorseRacingML.ML
         /// </summary>
         public float AuxiliaryFinishLossWeight { get; set; }
         /// <summary>
+        /// Weight of the auxiliary top-3 place softmax head. Like the win and
+        /// finish heads it only shapes the shared trunk during training and is
+        /// not part of the persisted inference graph.
+        /// </summary>
+        public float AuxiliaryPlaceLossWeight { get; set; }
+        /// <summary>
         /// Weight of the training-only winner-versus-field pairwise ranking
         /// regulariser. It is not part of the inference graph.
         /// </summary>
@@ -73,6 +79,12 @@ namespace HorseRacingML.ML
         /// </summary>
         public float BlendMarketWeight { get; set; }
         public string NormalizationMode { get; set; } = "Raw";
+        /// <summary>
+        /// Training seed used to initialise this network. Older artifacts do
+        /// not contain it; ensemble retraining uses it when present so the
+        /// deployed members keep their original seeds.
+        /// </summary>
+        public int? Seed { get; set; }
         public FeatureMetadata Metadata { get; set; } = new FeatureMetadata();
         public NormalizationParameters Normalization { get; set; } = new NormalizationParameters();
 
@@ -104,6 +116,17 @@ namespace HorseRacingML.ML
 
         public bool IsEnsemble => Members is { Count: > 0 };
 
+        public const string ArithmeticEnsembleCombination = "Arithmetic";
+        public const string GeometricEnsembleCombination = "Geometric";
+
+        /// <summary>
+        /// Combination rule for seed-ensemble members: "Arithmetic" averages
+        /// probabilities within the race, "Geometric" averages log
+        /// probabilities. Old artifacts without this property default to the
+        /// historical geometric rule; new training writes the configured mode.
+        /// </summary>
+        public string EnsembleCombination { get; set; } = GeometricEnsembleCombination;
+
         /// <summary>
         /// Optional ML.NET LightGBM ranking model stored next to this JSON
         /// artifact. When set, the member is scored by LightGBM (scores are
@@ -118,6 +141,23 @@ namespace HorseRacingML.ML
         /// maximum field size; the last bucket should normally be int.MaxValue.
         /// </summary>
         public List<FieldCalibrationBucket> FieldCalibration { get; set; } = new();
+
+        /// <summary>
+        /// Base final-race probability softening applied once at the top
+        /// level of <see cref="TrainedModelRuntime"/>: each probability is
+        /// raised to this power and the race is renormalised
+        /// (p_i proportional to p_i^gamma). Values below 1 soften
+        /// overconfident outputs without changing the ranking; 1 disables
+        /// the transform. The default 0.94 is the dev-selected exponent for
+        /// the model-92 live ensemble (blend evaluator: dev/test race log
+        /// loss improved with Top1/Top3 unchanged). Ensemble members' values
+        /// are ignored while they are scored as part of an ensemble; the
+        /// top-level artifact's value is the one applied. Artifacts saved
+        /// before this property existed deserialize with the default.
+        /// </summary>
+        public const float DefaultProbabilityExponent = 0.94f;
+
+        public float ProbabilityExponent { get; set; } = DefaultProbabilityExponent;
     }
 
     public class FieldCalibrationBucket

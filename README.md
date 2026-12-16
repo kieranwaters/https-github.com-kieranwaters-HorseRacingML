@@ -569,6 +569,38 @@ the dev market gate fails, or `--units/--layers/--dropout/--learning-rate/--epoc
 override the template hyperparameters. Results are inserted into `MLParameters`; a
 passing run also persists and activates the ensemble artifact.
 
+Once a row has passed its chronological dev/test evaluation, the same ensemble can be
+refitted on the complete eligible history for live scoring (for example the Day Report):
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --retrain-full-ensemble `
+  --source-id 146 --epochs 2
+```
+
+The retrainer reuses the source artifact's feature schema and per-member seeds and
+temperatures, trains each member through the latest race, saves a new artifact, and
+inserts an active `MLParameters` row with `SelectedOn = 'FullData'`. The source row's
+dev/test metrics are copied to the new row for provenance; the source row remains in
+the table as the holdout evaluation record. Pass `--no-activate` to save without
+switching the live model.
+
+Full training and evaluator runs (typically 30 min to 2 hours) should be launched
+detached with `scripts/Run-Detached.ps1` rather than from a background shell: shell
+jobs tied to an agent/terminal session are reaped after roughly an hour, which kills
+the run mid-flight with no error. The script creates the process via WMI
+(`Win32_Process.Create`), so it is parented to the WMI service and survives the
+launching shell exiting:
+
+```powershell
+.\scripts\Run-Detached.ps1 `
+  -File "dotnet" `
+  -ArgumentList "run --project HorseRacingML -c Release -- --train-ensemble --minimum-race-date 2017-01-01 --seed-count 3 --ensemble-size 3" `
+  -WorkingDirectory $PWD `
+  -LogFile "$env:TEMP\train-ensemble.log"
+# Poll progress:  Get-Content "$env:TEMP\train-ensemble.log" -Tail 20
+# Stop it:        taskkill /PID <wrapper-pid-printed-at-launch> /T /F
+```
+
 ### Market anchor
 
 `Training:MarketAnchorMinutes` (default `5`) aligns historical and live prices at T-N
@@ -637,6 +669,100 @@ dotnet run --project HorseRacingML -- --benchmark-best --output "$env:TEMP\pace-
 The benchmark never persists weights. It reports dev and test model metrics, fair-market
 and blend metrics, and the deltas against the saved reference parameter row.
 
+## BHA racecard snapshots, course conditions and non-runners
+
+The BHA public racecard feed is now ingested into timestamped snapshot tables. It fills
+three gaps that the results/history sources do not cover well:
+
+* **Exact pre-race declarations** (`RacecardSnapshot`, `RacecardRunnerSnapshot`): current
+  trainer/jockey, declared weight, BHA rating, jockey claim, penalty, headgear, wind-surgery
+  flag, reserve status, cloth and draw. This is the actual racecard state at capture time,
+  rather than a fallback to the horse's previous result.
+* **Official going and course configuration** (`CourseConditionSnapshot`,
+  `CourseConditionTrackSnapshot`, `CourseConditionHistory`): GoingStick readings, official
+  going text, rails, stalls, watering, inspections, weather notes and race-distance
+  changes, preserving each version returned in the feed's going history.
+* **Non-runner and field revisions** (`NonRunnerEvent`): withdrawal reason, declaration
+  time and the runner's identity as the field changes. Withdrawn entries also remain in
+  the runner snapshot with `IsNonRunner = 1`.
+
+A fourth table, `HorseSourceIdentity`, maps source-specific horse ids to the internal
+`Horse` row: BHA `animalId`, Racing TV pedigree ids and future Sporting Life/HRI ids.
+Matching avoids linking two horses with conflicting country suffixes (for example `(IRE)`
+versus `(FR)`), and the migration seeds existing `HorsePedigree` Racing TV ids.
+
+### Capturing snapshots
+
+The scheduler runs when `RacecardCapture:Enabled` is true and captures today plus the
+next `DaysAhead` fixture days at `IntervalMinutes` intervals during racing hours. Started
+races are skipped by the scheduler. A manual sync/backfill captures every race in the
+selected range:
+
+```powershell
+# Today only (also handy for a manual near-off refresh)
+dotnet run --project HorseRacingML -c Release -- --sync-bha-racecards
+
+# A specific range; --max-days is useful for a smoke test
+dotnet run --project HorseRacingML -c Release -- --sync-bha-racecards `
+  --from 2026-12-01 --to 2026-12-14 --max-days 5
+
+# Only races that have not started yet
+dotnet run --project HorseRacingML -c Release -- --sync-bha-racecards --upcoming-only
+
+# Light historical backfill: official conditions + non-runner events,
+# without per-race entry requests (faster and less rate-limit heavy)
+dotnet run --project HorseRacingML -c Release -- --sync-bha-racecards `
+  --from 2025-01-01 --to 2026-12-15 --fixtures-only
+
+# Row counts for the new tables
+dotnet run --project HorseRacingML -c Release -- --bha-racecard-status
+```
+
+Each capture is content-hash deduplicated: an unchanged card advances `LastObservedUtc`
+instead of inserting another copy, while a changed going report, weight, jockey,
+equipment, non-runner reason or withdrawal time inserts a new version with a new
+`CapturedUtc`. Repeated captures therefore retain the declaration-to-off timeline.
+
+`CapturedUtc` is the real request time. A historical backfill fetched after a race will
+be timestamped after that race; filter on `CapturedUtc < ScheduledOff` (or use
+prospectively captured rows) before using these tables as pre-race model features.
+
+Configuration:
+
+```json
+"Bha": {
+  "BaseUrl": "https://api09.horseracing.software/bha/v1/",
+  "WebsiteUrl": "https://www.britishhorseracing.com/racing/fixtures/upcoming/",
+  "AppJsUrl": "https://www.britishhorseracing.com/wp-content/themes/bha/library/js/angular/app.js?ver=1.19",
+  "ApiToken": "",
+  "RequestDelayMs": 500,
+  "TimeoutSeconds": 30
+},
+"RacecardCapture": {
+  "Enabled": true,
+  "IntervalMinutes": 30,
+  "DaysAhead": 1,
+  "StartHour": 7,
+  "EndHour": 23
+}
+```
+
+When `Bha:ApiToken` is blank the client discovers the public read-only token published
+by the BHA website bundle. Set `Bha:ApiToken` (or `Bha__ApiToken`) if the website changes
+and discovery fails. The feed is an unofficial public web endpoint rather than a licensed
+bulk contract; keep `RequestDelayMs` conservative, respect BHA terms, and note that this
+ingestion currently covers British fixtures only. The client limits concurrency
+(`Bha:MaxConcurrency`), honours `Retry-After`/backs off on HTTP 429, and skips completed
+fixtures on resume. Older archived years do not expose the live `/entries` endpoint; the
+service falls back to `/results` there, so fields absent from that endpoint
+(weight/claim/penalty/wind surgery) remain null until the 2026+ archive or prospective
+captures supply them.
+
+Historical backfills are also possible (the feed returned fixture history for 2020 and
+2023 in testing), but pre-race timestamps only exist from the point you start capturing.
+This step adds the raw storage and identity map; adding model feature blocks and
+retraining against the existing chronological split is a separate step.
+
 ## Feature blocks
 
 `Training:FeatureBlocks` selects the feature schema. The default schema is:
@@ -669,12 +795,99 @@ The table lists every block; the default set is the JSON above.
 | `Sectionals` | Prior-run furlong splits from Racing TV / RaceiQ: finishing-speed percentage, last 1f/2f/3f times, last-3f percentile, early and closing position, pace style, plus field aggregates. The current race's own splits are used only to update history, never as its own features. |
 | `Breeding` | Rolling sire, dam and damsire progeny statistics (win rate, average finish, surface/going/distance splits) plus field-relative sire/dam strength. The pedigree is read from the Racing TV public racecard; raw names are not model features. |
 | `BeatenLengths` | Rolling margins from prior runs: last/3-run/5-run average and best/worst beaten lengths, a trend, distance-normalised lengths per furlong, field rank and the gap to the field mean. Winners enter history as 0 lengths beaten; non-finishers stay unknown. The current race's margin is only used to advance history, never as its own feature, so there is no post-race leakage. |
+| `Racecard` | Opt-in BHA snapshot block: exact declared weight/rating/draw/age/trainer/jockey/headgear when a runner snapshot exists, plus GoingStick, distance-change flag, condition-in-places flag, non-runner count/fraction and declared field size. When enabled, exact snapshot weight/rating/draw/trainer/jockey/headgear replace the previous-result fallback in the existing price/trainer features. Historical backfills rely on the latest linked snapshot, so this block is retrospective until enough prospective snapshots exist; live upcoming matching still needs to be wired before activating a model trained with it. |
+| `OverseasForm` | Opt-in overseas past-performance block: normalised starts/wins/placed rate, finishing-position averages, recent form, surface/distance/going-band/race-type match stats and field-relative rank for horses running in UK/Irish races. Reads `OverseasRunnerResult` only and uses runs strictly before the target date; raw foreign ratings/class are excluded. Not in the default schema. |
 
 The feature columns are always built on the live path, even if a block is disabled in
 the current configuration; the block switch only controls which columns enter the trained
 schema. That means a model trained with a block can still be scored after a restart with
 a different `Training:FeatureBlocks` setting. Any block change changes the feature schema
 hash, so retrain before activating a model.
+
+### Overseas past-performance history (`OverseasForm`)
+
+The recommended first way to use overseas data is as **historical context for horses
+running in UK/Irish races**, not as extra training races. This is implemented as the
+opt-in `OverseasForm` feature block. The default `Training:FeatureBlocks` schema does
+not include it, so the existing model remains a UK/Ireland-only baseline until a paired
+out-of-time benchmark demonstrates an improvement.
+
+Overseas runs are stored in `dbo.OverseasRunnerResult` and linked to the internal
+`Horse` row by explicit `horse_id` or by normalised horse name (country suffix removed).
+Only non-UK/Irish countries are accepted. The importer is idempotent: repeated rows with
+the same `source` + `source_race_id` + `source_runner_id` (or a deterministic natural
+key when source ids are absent) update in place.
+
+Import a CSV (ISO dates such as `2024-05-01` are recommended):
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- `
+  --import-overseas-form "C:\data\overseas-form.csv" `
+  --source RacingPost
+
+# Validate without writing anything
+dotnet run --project HorseRacingML -c Release -- `
+  --import-overseas-form "C:\data\overseas-form.csv" --dry-run
+
+# Match existing Horse rows only; unmatched horses are reported as failures
+dotnet run --project HorseRacingML -c Release -- `
+  --import-overseas-form "C:\data\overseas-form.csv" --no-create-horses
+```
+
+CSV columns (aliases are accepted for common variants such as `horse`, `date`,
+`track`, `pos`, `field_size`, `rating`):
+
+| Column | Required | Notes |
+| --- | --- | --- |
+| `horse_name` / `horse_id` | one | Internal `horse_id` is matched directly; otherwise the cleaned name is matched/created. |
+| `race_date` | yes | `yyyy-MM-dd`, `yyyy/MM/dd`, `dd/MM/yyyy` or ISO parseable. |
+| `country` | yes | Overseas jurisdiction, e.g. `FR`, `GER`, `USA`, `AUS`, `JPN`, `HK`. UK/IRE rows are rejected. |
+| `source`, `source_race_id`, `source_runner_id` | no | Provenance and idempotency keys. `--source` supplies the default label. |
+| `course_name`, `race_type`, `surface`, `going` | no | Normalised to the UK/Irish canonical categories. |
+| `distance_yards` / `distance_metres` | no | Used for distance-band matching; numeric or `1m 2f` text for yards. |
+| `finish_pos`, `runner_count`, `outcome_code` | no | `finish_pos` accepts ordinals (`1st`, `2`) or non-finish codes (`PU`, `F`, `UR`). Non-runners are skipped. |
+| `beaten_lengths`, `official_rating`, `age`, `weight_lbs` | no | Stored for provenance only; foreign ratings/class are **not** raw model features. |
+
+The block adds only normalised, jurisdiction-safe summaries: overseas starts/wins/placed
+rate, average and last normalised finishing position, days since last overseas run,
+last-3/last-5 form, same surface/distance-band/similar-going-band/race-type records, plus
+field-relative rank and gap features. The target race must be in GB/IRE (explicit
+`Course.Country`/venue country, or a known UK/Irish course name when older rows have no
+country). A runner’s overseas runs are included only when `RaceDate` is **strictly before**
+the target race date, so the same day’s result or any later run cannot leak into features.
+Overseas rows are never added to the training race set.
+
+Evaluate it as a paired ablation on the same chronological split:
+
+```powershell
+# Fast dev screen against the active/reference schema
+dotnet run --project HorseRacingML -c Release -- `
+  --benchmark-feature-blocks-dev `
+  --id <reference-parameter-id> `
+  --blocks OverseasForm `
+  --seeds 42,43,44 `
+  --output "$env:TEMP\overseas-dev.json"
+
+# Full train/dev/test confirmation on strictly later races
+dotnet run --project HorseRacingML -c Release -- `
+  --benchmark-blocks `
+  --blocks OverseasForm `
+  --minimum-race-date 2017-01-01 `
+  --require-pre-off-price true `
+  --keep-unpriced-runners false `
+  --output "$env:TEMP\overseas-test.json"
+```
+
+The dev sweep compares the active reference schema with and without `OverseasForm` and
+reports paired multi-seed deltas for race log loss and top-1/top-3 accuracy. The full
+block benchmark compares its standard baseline (`Pace,MarketMovement` plus the
+unblocked base features) with and without `OverseasForm`, and now includes dev/test
+race log loss, top-1/top-3, Brier and binned expected calibration error alongside the
+blend metrics. Only enable the block in the live schema after it improves the held-out
+UK/Irish test races consistently, for example by adding `OverseasForm` to
+`Training:FeatureBlocks` and retraining. Overseas sports with different going/surface
+conventions remain a domain-shift risk; the block is deliberately conservative rather
+than pooling foreign races into training.
 
 Benchmark every block against the same split and the best saved hyperparameter row with:
 
@@ -724,6 +937,9 @@ dotnet run --project HorseRacingML -c Release -- --benchmark-feature-blocks-dev 
 Add `--blocks Pace,DeepForm,WeatherBalance` to screen only those removals. The mode is
 recorded in the checkpoint, so an add-mode report cannot be resumed as a removal sweep.
 Removal candidates are named `No<Block>` in the JSON report.
+
+Use `--train-start yyyy-MM-dd` (and optionally `--dev-start` / `--dev-end`) for a faster
+recent-window screen before committing to a full-history run.
 
 Use `--seeds 42,43,44` to train every candidate once per seed. Each seed gets its own
 `Baseline` row, and the report's `Aggregates` section pairs each candidate with the

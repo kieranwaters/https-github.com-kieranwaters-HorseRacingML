@@ -293,7 +293,7 @@ namespace HorseRacingML.Services
                 }
                 else
                 {
-                    weather = FetchDaily(course, fetchStart, fetchEnd, log);
+                    weather = FetchDaily(course, fetchStart, fetchEnd, log, cancellationToken);
                     if (weather.Count == 0)
                     {
                         log?.Invoke($"  {course.Name} {yearGroup.Key}: no weather returned; skipped.");
@@ -405,7 +405,8 @@ namespace HorseRacingML.Services
             Course course,
             DateTime startDate,
             DateTime endDate,
-            Action<string>? log)
+            Action<string>? log,
+            CancellationToken cancellationToken = default)
         {
             var today = DateTime.Today;
             if (endDate < startDate || startDate > today.AddDays(_forecastDays))
@@ -424,7 +425,8 @@ namespace HorseRacingML.Services
                     course.Longitude!.Value,
                     course.TimeZoneId,
                     startDate,
-                    archiveEnd);
+                    archiveEnd,
+                    cancellationToken);
                 foreach (var day in archive)
                 {
                     combined[day.WeatherDate.Date] = day;
@@ -440,7 +442,8 @@ namespace HorseRacingML.Services
                     course.CourseId,
                     course.Latitude!.Value,
                     course.Longitude!.Value,
-                    course.TimeZoneId);
+                    course.TimeZoneId,
+                    cancellationToken);
 
                 foreach (var day in forecast)
                 {

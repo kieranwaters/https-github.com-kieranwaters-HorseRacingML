@@ -404,8 +404,24 @@ ORDER BY date, course, off, race_id, pos";
                 });
         }
 
+        // Identifiers cannot be parameters, so the interpolated table/column
+        // names are restricted to this fixed allowlist of the three lookup
+        // tables this importer stages names into.
+        private static readonly HashSet<(string Table, string IdColumn)> AllowedLookups = new()
+        {
+            ("Horse", "HorseId"),
+            ("Trainer", "TrainerId"),
+            ("Jockey", "JockeyId"),
+        };
+
         private void EnsureLookup(SqlConnection sql, string table, string idColumn, IEnumerable<string> names, Dictionary<string, int> cache)
         {
+            if (!AllowedLookups.Contains((table, idColumn)))
+            {
+                throw new ArgumentException(
+                    $"Unsupported lookup target '{table}.{idColumn}'.", nameof(table));
+            }
+
             var missing = names
                 .Where(n => !string.IsNullOrWhiteSpace(n) && !cache.ContainsKey(n))
                 .Select(n => Truncate(n, 256)!)
@@ -422,8 +438,8 @@ ORDER BY date, course, off, race_id, pos";
                 bulk.WriteToServer(data);
             }
 
-            sql.Execute($"INSERT INTO {table}(Name) SELECT DISTINCT n.Name FROM #NewNames n WHERE NOT EXISTS (SELECT 1 FROM {table} t WHERE t.Name = n.Name)");
-            foreach (var row in sql.Query<IdName>($"SELECT t.{idColumn} AS Id, t.Name FROM {table} t INNER JOIN #NewNames n ON n.Name = t.Name"))
+            sql.Execute($"INSERT INTO [{table}](Name) SELECT DISTINCT n.Name FROM #NewNames n WHERE NOT EXISTS (SELECT 1 FROM [{table}] t WHERE t.Name = n.Name)");
+            foreach (var row in sql.Query<IdName>($"SELECT t.[{idColumn}] AS Id, t.Name FROM [{table}] t INNER JOIN #NewNames n ON n.Name = t.Name"))
             {
                 cache.TryAdd(CleanName(row.Name), row.Id);
             }

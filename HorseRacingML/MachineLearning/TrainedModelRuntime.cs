@@ -33,6 +33,9 @@ namespace HorseRacingML.ML
         private readonly MLContext? _lightGbmContext;
         private readonly ITransformer? _lightGbmModel;
         private readonly IReadOnlyList<FieldCalibrationBucket> _fieldCalibration;
+        private readonly double _probabilityExponent;
+        private readonly bool _useArithmeticEnsembleCombination;
+        private bool _isEnsembleMember;
 
         private TrainedModelRuntime(TrainedModel model)
             : this(model, Array.Empty<TrainedModelRuntime>())
@@ -72,6 +75,14 @@ namespace HorseRacingML.ML
             _blendMarketWeight = double.IsFinite(model.BlendMarketWeight)
                 ? model.BlendMarketWeight
                 : 0d;
+            _probabilityExponent = model.ProbabilityExponent > 0f &&
+                double.IsFinite(model.ProbabilityExponent)
+                ? model.ProbabilityExponent
+                : 1d;
+            _useArithmeticEnsembleCombination = string.Equals(
+                model.EnsembleCombination,
+                TrainedModel.ArithmeticEnsembleCombination,
+                StringComparison.OrdinalIgnoreCase);
             _useLogProbOffset = string.Equals(
                 model.MarketOffsetMode,
                 "LogProb",
@@ -131,6 +142,9 @@ namespace HorseRacingML.ML
         }
 
         public bool IsRaceSoftmax { get; }
+
+        /// <summary>Base softening exponent applied to final race probabilities (1 = disabled).</summary>
+        public double ProbabilityExponent => _probabilityExponent;
 
         public bool IsEnsemble => _members.Count > 0;
 
@@ -214,60 +228,115 @@ namespace HorseRacingML.ML
                 }
 
                 ApplyFieldCalibration(probabilities, runners.Count);
+                ApplyBaseSoftening(probabilities);
                 return true;
             }
 
             if (_members.Count > 0)
             {
-                var logSums = new double[runners.Count];
-                int membersUsed = 0;
-                foreach (var member in _members)
+                if (_useArithmeticEnsembleCombination)
                 {
-                    if (!member.TryPredictEncodedRace(runners, out var memberProbabilities) ||
-                        memberProbabilities.Length != runners.Count)
+                    var sums = new double[runners.Count];
+                    int membersUsed = 0;
+                    foreach (var member in _members)
                     {
-                        return false;
-                    }
-
-                    for (int i = 0; i < runners.Count; i++)
-                    {
-                        double probability = memberProbabilities[i];
-                        if (!double.IsFinite(probability))
+                        if (!member.TryPredictEncodedRace(runners, out var memberProbabilities) ||
+                            memberProbabilities.Length != runners.Count)
                         {
                             return false;
                         }
 
-                        logSums[i] += Math.Log(Math.Max(probability, MinimumProbability));
+                        for (int i = 0; i < runners.Count; i++)
+                        {
+                            double probability = memberProbabilities[i];
+                            if (!double.IsFinite(probability) || probability < 0d)
+                            {
+                                return false;
+                            }
+
+                            sums[i] += probability;
+                        }
+
+                        membersUsed++;
                     }
 
-                    membersUsed++;
-                }
+                    if (membersUsed == 0)
+                    {
+                        return false;
+                    }
 
-                if (membersUsed == 0)
-                {
-                    return false;
-                }
+                    double total = 0d;
+                    var combined = new double[runners.Count];
+                    for (int i = 0; i < runners.Count; i++)
+                    {
+                        combined[i] = sums[i] / membersUsed;
+                        total += combined[i];
+                    }
 
-                double total = 0d;
-                var combined = new double[runners.Count];
-                for (int i = 0; i < runners.Count; i++)
-                {
-                    combined[i] = Math.Exp(logSums[i] / membersUsed);
-                    total += combined[i];
-                }
+                    if (total <= double.Epsilon || !double.IsFinite(total))
+                    {
+                        return false;
+                    }
 
-                if (total <= double.Epsilon || !double.IsFinite(total))
-                {
-                    return false;
+                    probabilities = new double[runners.Count];
+                    for (int i = 0; i < runners.Count; i++)
+                    {
+                        probabilities[i] = combined[i] / total;
+                    }
                 }
-
-                probabilities = new double[runners.Count];
-                for (int i = 0; i < runners.Count; i++)
+                else
                 {
-                    probabilities[i] = combined[i] / total;
+                    var logSums = new double[runners.Count];
+                    int membersUsed = 0;
+                    foreach (var member in _members)
+                    {
+                        if (!member.TryPredictEncodedRace(runners, out var memberProbabilities) ||
+                            memberProbabilities.Length != runners.Count)
+                        {
+                            return false;
+                        }
+
+                        for (int i = 0; i < runners.Count; i++)
+                        {
+                            double probability = memberProbabilities[i];
+                            if (!double.IsFinite(probability))
+                            {
+                                return false;
+                            }
+
+                            logSums[i] += Math.Log(Math.Max(probability, MinimumProbability));
+                        }
+
+                        membersUsed++;
+                    }
+
+                    if (membersUsed == 0)
+                    {
+                        return false;
+                    }
+
+                    double total = 0d;
+                    var combined = new double[runners.Count];
+                    for (int i = 0; i < runners.Count; i++)
+                    {
+                        combined[i] = Math.Exp(logSums[i] / membersUsed);
+                        total += combined[i];
+                    }
+
+                    if (total <= double.Epsilon || !double.IsFinite(total))
+                    {
+                        return false;
+                    }
+
+                    probabilities = new double[runners.Count];
+                    for (int i = 0; i < runners.Count; i++)
+                    {
+                        probabilities[i] = combined[i] / total;
+                    }
                 }
 
                 ApplyFieldCalibration(probabilities, runners.Count);
+                ApplyBaseSoftening(probabilities);
                 return true;
             }
 
@@ -324,7 +393,44 @@ namespace HorseRacingML.ML
             }
 
             ApplyFieldCalibration(probabilities, runners.Count);
+            ApplyBaseSoftening(probabilities);
             return true;
+        }
+
+        /// <summary>
+        /// Applies the base probability exponent once, after the ensemble
+        /// combination and field calibration: p_i becomes
+        /// p_i^gamma / sum(p^gamma). For gamma &gt; 0 this is strictly
+        /// increasing in p_i, so the within-race ranking (Top1/Top3) is
+        /// unchanged. Ensemble members skip it so a member exponent cannot
+        /// compound with the top-level artifact's exponent.
+        /// </summary>
+        private void ApplyBaseSoftening(double[] probabilities)
+        {
+            if (_isEnsembleMember ||
+                probabilities.Length < 2 ||
+                Math.Abs(_probabilityExponent - 1d) < 1e-12)
+            {
+                return;
+            }
+
+            double sum = 0;
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                double p = double.IsFinite(probabilities[i]) ? probabilities[i] : 0d;
+                probabilities[i] = Math.Pow(Math.Max(p, MinimumProbability), _probabilityExponent);
+                sum += probabilities[i];
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                return;
+            }
+
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                probabilities[i] /= sum;
+            }
         }
 
         private void ApplyFieldCalibration(double[] probabilities, int fieldSize)
@@ -447,6 +553,10 @@ namespace HorseRacingML.ML
                     // Members may deliberately use different feature schemas
                     // (for example a market-blind member in a market-aware
                     // ensemble). Each member encodes its own feature vector.
+                    // The base probability exponent is a top-level transform:
+                    // members must not apply their own copy, or the softening
+                    // would compound once per member.
+                    memberRuntime._isEnsembleMember = true;
                     members.Add(memberRuntime);
                 }
 
@@ -609,6 +719,7 @@ namespace HorseRacingML.ML
                 }
 
                 ApplyFieldCalibration(probabilities, rows.Count);
+                ApplyBaseSoftening(probabilities);
                 return true;
             }
 
@@ -620,6 +731,7 @@ namespace HorseRacingML.ML
                 }
 
                 ApplyFieldCalibration(probabilities, rows.Count);
+                ApplyBaseSoftening(probabilities);
                 return true;
             }
 
@@ -666,6 +778,7 @@ namespace HorseRacingML.ML
             }
 
             ApplyFieldCalibration(probabilities, rows.Count);
+            ApplyBaseSoftening(probabilities);
             return true;
         }
 
@@ -752,9 +865,60 @@ namespace HorseRacingML.ML
         {
             probabilities = Array.Empty<double>();
             int count = rows.Count;
-            var logSums = new double[count];
-            var memberCounts = new int[count];
+            if (_useArithmeticEnsembleCombination)
+            {
+                var sums = new double[count];
+                var memberCounts = new int[count];
+                foreach (var member in _members)
+                {
+                    if (!member.TryPredictRace(rows, out var memberProbabilities) ||
+                        memberProbabilities.Length != count)
+                    {
+                        return false;
+                    }
 
+                    for (int i = 0; i < count; i++)
+                    {
+                        double probability = memberProbabilities[i];
+                        if (!double.IsFinite(probability) || probability < 0d)
+                        {
+                            return false;
+                        }
+
+                        sums[i] += probability;
+                        memberCounts[i]++;
+                    }
+                }
+
+                var values = new double[count];
+                double sum = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (memberCounts[i] == 0)
+                    {
+                        return false;
+                    }
+
+                    values[i] = sums[i] / memberCounts[i];
+                    sum += values[i];
+                }
+
+                if (sum <= double.Epsilon || !double.IsFinite(sum))
+                {
+                    return false;
+                }
+
+                probabilities = new double[count];
+                for (int i = 0; i < count; i++)
+                {
+                    probabilities[i] = values[i] / sum;
+                }
+
+                return true;
+            }
+
+            var logSums = new double[count];
+            var logMemberCounts = new int[count];
             foreach (var member in _members)
             {
                 if (!member.TryPredictRace(rows, out var memberProbabilities) ||
@@ -772,24 +936,24 @@ namespace HorseRacingML.ML
                     }
 
                     logSums[i] += Math.Log(Math.Max(probability, MinimumProbability));
-                    memberCounts[i]++;
+                    logMemberCounts[i]++;
                 }
             }
 
-            var values = new double[count];
-            double sum = 0;
+            var logValues = new double[count];
+            double logSum = 0;
             for (int i = 0; i < count; i++)
             {
-                if (memberCounts[i] == 0)
+                if (logMemberCounts[i] == 0)
                 {
                     return false;
                 }
 
-                values[i] = Math.Exp(logSums[i] / memberCounts[i]);
-                sum += values[i];
+                logValues[i] = Math.Exp(logSums[i] / logMemberCounts[i]);
+                logSum += logValues[i];
             }
 
-            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            if (logSum <= double.Epsilon || !double.IsFinite(logSum))
             {
                 return false;
             }
@@ -797,7 +961,7 @@ namespace HorseRacingML.ML
             probabilities = new double[count];
             for (int i = 0; i < count; i++)
             {
-                probabilities[i] = values[i] / sum;
+                probabilities[i] = logValues[i] / logSum;
             }
 
             return true;

@@ -1,5 +1,6 @@
 ﻿using HorseRacingML.ML;
 using HorseRacingML.Models;
+using HorseRacingML.Services;
 using OpenQA.Selenium;
 using System;
 using System.Collections.Generic;
@@ -133,7 +134,7 @@ namespace HorseRacingML.Scraping
             return fallback;
         }
 
-        private static ParsedRaceMetadata ParseRaceMetadata(RaceDayReport race)
+        internal static ParsedRaceMetadata ParseRaceMetadata(RaceDayReport race)
         {
             var tokens = EnumerateDetailTokens(race.RaceDetails)
                 .Concat(EnumerateDetailTokens(race.RaceTitle))
@@ -340,7 +341,7 @@ namespace HorseRacingML.Scraping
             return "Turf";
         }
 
-        private readonly record struct ParsedRaceMetadata(
+        internal readonly record struct ParsedRaceMetadata(
             string? DistanceText,
             int DistanceYards,
             byte? Class,
@@ -469,63 +470,23 @@ namespace HorseRacingML.Scraping
             }
         }
 
+        // Delegates to BettingMath: these were byte-identical copies that
+        // could drift from the simulator's staking maths.
         private static decimal CalculateSequentialStake(decimal bankroll, decimal kellyFraction)
-        {
-            if (bankroll <= 0m || kellyFraction <= 0m)
-            {
-                return 0m;
-            }
-
-            var stake = bankroll * kellyFraction;
-            if (stake <= 0m)
-            {
-                return 0m;
-            }
-
-            if (stake > bankroll)
-            {
-                stake = bankroll;
-            }
-
-            stake = decimal.Round(stake, 2, MidpointRounding.ToZero);
-
-            return stake;
-        }
+            => BettingMath.CalculateSequentialStake(bankroll, kellyFraction);
 
         private static decimal CalculateAiDecimalOdds(double aiProbability)
-        {
-            if (aiProbability <= 0)
-            {
-                return 0m;
-            }
+            => BettingMath.CalculateAiDecimalOdds(aiProbability);
 
-            var inverted = 1.0 / aiProbability;
-
-            if (!double.IsFinite(inverted) || inverted <= 0)
-            {
-                return 0m;
-            }
-
-            if (inverted > (double)decimal.MaxValue)
-            {
-                return decimal.MaxValue;
-            }
-
-            return (decimal)inverted;
-        }
-
-        private static bool NormalizeAiOdds(ICollection<RunnerFlow> flows, bool useMarketFallbackForDegeneracy)
+        internal static bool NormalizeAiOdds(ICollection<RunnerFlow> flows)
         {
             if (flows is null || flows.Count == 0)
             {
                 return false;
             }
 
-            // Kept for configuration compatibility. We abstain instead of
-            // fabricating a distribution from the market when the model is
-            // degenerate.
-            _ = useMarketFallbackForDegeneracy;
-
+            // Degenerate/near-uniform model output abstains rather than
+            // fabricating a distribution from the market.
             var valid = flows
                 .Where(f => f.AiOdds.HasValue && double.IsFinite(f.AiOdds.Value) && f.AiOdds.Value > 0)
                 .ToList();
@@ -636,214 +597,6 @@ namespace HorseRacingML.Scraping
             Console.WriteLine("\t\tApplied legacy probability fallback due to degenerate trained model outputs.");
             return true;
         }
-        private static bool TryResolveDegenerateDistribution(ICollection<RunnerFlow> flows)
-        {
-            if (flows is null || flows.Count == 0)
-            {
-                return false;
-            }
-
-            var winner = ResolveLikelyWinnerFromFeatures(flows);
-            if (winner == null || !winner.AiOdds.HasValue || !double.IsFinite(winner.AiOdds.Value) || winner.AiOdds.Value <= 0)
-            {
-                return false;
-            }
-
-            var winnerProbability = winner.AiOdds.Value;
-            const double probabilityFloor = 1e-6;
-            bool substitutedWinnerProbability = false;
-            if (winnerProbability <= probabilityFloor)
-            {
-                if (winner.BackPrice1.HasValue && winner.BackPrice1.Value > 1m)
-                {
-                    winnerProbability = 1.0 / (double)winner.BackPrice1.Value;
-                    substitutedWinnerProbability = true;
-                }
-                else
-                {
-                    winnerProbability = probabilityFloor;
-                }
-            }
-            var others = flows.Where(f => !ReferenceEquals(f, winner)).ToList();
-            var leftoverMass = Math.Max(1.0 - winnerProbability, 0);
-
-            if (others.Count > 0)
-            {
-                var weights = new Dictionary<RunnerFlow, double>();
-                foreach (var flow in others)
-                {
-                    double weight = 0d;
-
-                    if (flow.BackPrice1.HasValue && flow.BackPrice1.Value > 1m)
-                    {
-                        weight = 1.0 / (double)flow.BackPrice1.Value;
-                    }
-                    else if (flow.AiOdds.HasValue && double.IsFinite(flow.AiOdds.Value) && flow.AiOdds.Value > 0)
-                    {
-                        weight = flow.AiOdds.Value;
-                    }
-                    else
-                    {
-                        weight = 1d;
-                    }
-
-                    if (!double.IsFinite(weight) || weight < 0)
-                    {
-                        weight = 0d;
-                    }
-
-                    weights[flow] = weight;
-                }
-
-                var weightSum = weights.Values.Sum();
-                if (weightSum <= double.Epsilon)
-                {
-                    var uniform = others.Count > 0 ? leftoverMass / others.Count : 0d;
-                    foreach (var flow in others)
-                    {
-                        flow.AiOdds = uniform;
-                    }
-                }
-                else
-                {
-                    foreach (var kvp in weights)
-                    {
-                        var share = leftoverMass * (kvp.Value / weightSum);
-                        kvp.Key.AiOdds = Math.Max(share, 0d);
-                    }
-                }
-            }
-
-            winner.AiOdds = winnerProbability;
-
-            var validAfter = flows
-                .Where(f => f.AiOdds.HasValue && double.IsFinite(f.AiOdds.Value) && f.AiOdds.Value >= 0)
-                .ToList();
-            var missingAfter = flows.Count - validAfter.Count;
-            if (missingAfter > 0)
-            {
-                Console.WriteLine($"\t\tMissing AI predictions detected for {missingAfter} runner(s); surviving probabilities may be inflated relative to the full field.");
-            }
-
-            var winnerName = !string.IsNullOrWhiteSpace(winner.HorseName)
-                ? winner.HorseName!
-                : (winner.SelectionId ?? "unknown");
-
-            if (substitutedWinnerProbability)
-            {
-                Console.WriteLine($"\t\tWinner probability substituted with market-implied value {winnerProbability.ToString("0.####", CultureInfo.InvariantCulture)} for {winnerName}.");
-            }
-            else
-            {
-                Console.WriteLine($"\t\tInterpreting degenerate predictions as winner-only probability; assigning {winnerProbability.ToString("0.####", CultureInfo.InvariantCulture)} to {winnerName}.");
-            }
-            if (others.Count > 0 && leftoverMass > 0)
-            {
-                Console.WriteLine($"\t\tRedistributed remaining {leftoverMass.ToString("0.####", CultureInfo.InvariantCulture)} probability mass across {others.Count} runner(s) using market-derived weights.");
-            }
-
-            var normalized = validAfter.Sum(f => f.AiOdds!.Value);
-            Console.WriteLine($"\t\tNormalized probability sum: {normalized.ToString("0.####", CultureInfo.InvariantCulture)}.");
-
-            return true;
-        }
-
-        private static RunnerFlow? ResolveLikelyWinnerFromFeatures(IEnumerable<RunnerFlow> flows)
-        {
-            if (flows is null)
-            {
-                return null;
-            }
-
-            var flowList = flows.ToList();
-            if (flowList.Count == 0)
-            {
-                return null;
-            }
-
-            var booleanKeys = new[] { "AiLikelyWinner", "LikelyWinner", "PredictedWinner", "IsAiWinner" };
-            foreach (var flow in flowList)
-            {
-                if (flow.FeatureValues == null)
-                {
-                    continue;
-                }
-
-                foreach (var key in booleanKeys)
-                {
-                    if (IsFeatureTrue(flow.FeatureValues, key))
-                    {
-                        return flow;
-                    }
-                }
-            }
-
-            var selectionHint = FindFirstFeatureString(flowList, "AiLikelyWinnerSelectionId", "LikelyWinnerSelectionId", "PredictedWinnerSelectionId");
-            if (!string.IsNullOrWhiteSpace(selectionHint))
-            {
-                var match = flowList.FirstOrDefault(f => !string.IsNullOrWhiteSpace(f.SelectionId) && string.Equals(f.SelectionId, selectionHint, StringComparison.OrdinalIgnoreCase));
-                if (match != null)
-                {
-                    return match;
-                }
-            }
-
-            var horseIdHint = FindFirstFeatureString(flowList, "AiLikelyWinnerHorseId", "LikelyWinnerHorseId", "PredictedWinnerHorseId");
-            if (!string.IsNullOrWhiteSpace(horseIdHint))
-            {
-                foreach (var flow in flowList)
-                {
-                    if (flow.FeatureValues != null && flow.FeatureValues.TryGetValue("HorseId", out var horseIdObj) && horseIdObj != null)
-                    {
-                        var horseIdText = ConvertToInvariantString(horseIdObj);
-                        if (!string.IsNullOrWhiteSpace(horseIdText) && string.Equals(horseIdText, horseIdHint, StringComparison.OrdinalIgnoreCase))
-                        {
-                            return flow;
-                        }
-                    }
-                }
-            }
-
-            var horseNameHint = FindFirstFeatureString(flowList, "AiLikelyWinnerHorse", "AiLikelyWinnerHorseName", "LikelyWinnerHorse", "LikelyWinnerHorseName", "PredictedWinnerHorse", "PredictedWinnerHorseName");
-            if (!string.IsNullOrWhiteSpace(horseNameHint))
-            {
-                var match = flowList.FirstOrDefault(f => !string.IsNullOrWhiteSpace(f.HorseName) && string.Equals(f.HorseName, horseNameHint, StringComparison.OrdinalIgnoreCase));
-                if (match != null)
-                {
-                    return match;
-                }
-            }
-
-            var marketFavourite = flowList
-               .Where(f => f != null && f.AiOdds.HasValue && f.BackPrice1.HasValue && f.BackPrice1.Value > 1m)
-               .OrderBy(f => f.BackPrice1.Value)
-               .FirstOrDefault();
-            if (marketFavourite != null)
-            {
-                return marketFavourite;
-            }
-
-            var aiCandidate = flowList
-                .Where(f => f != null && f.AiOdds.HasValue && double.IsFinite(f.AiOdds.Value) && f.AiOdds.Value > 0)
-                .OrderByDescending(f => f.AiOdds.Value)
-                .FirstOrDefault();
-            if (aiCandidate != null)
-            {
-                return aiCandidate;
-            }
-
-            var fallbackMarket = flowList
-                .Where(f => f != null && f.BackPrice1.HasValue && f.BackPrice1.Value > 1m)
-                .OrderBy(f => f.BackPrice1.Value)
-                .FirstOrDefault();
-            if (fallbackMarket != null)
-            {
-                return fallbackMarket;
-            }
-
-            return flowList.FirstOrDefault();
-        }
-
         private static string ReadFirstNonEmptyText(IWebDriver driver, params string[] selectors)
         {
             if (driver == null || selectors == null || selectors.Length == 0)
@@ -899,66 +652,6 @@ namespace HorseRacingML.Scraping
                 return string.Empty;
             }
         }
-        private static bool IsFeatureTrue(Dictionary<string, object?> features, string key)
-        {
-            if (!features.TryGetValue(key, out var value) || value is null)
-            {
-                return false;
-            }
-
-            switch (value)
-            {
-                case bool b:
-                    return b;
-                case string s:
-                    var trimmed = s.Trim();
-                    if (bool.TryParse(trimmed, out var parsed))
-                    {
-                        return parsed;
-                    }
-
-                    if (double.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var numericFromString))
-                    {
-                        return Math.Abs(numericFromString) > double.Epsilon;
-                    }
-
-                    return false;
-                default:
-                    if (value is IConvertible convertible)
-                    {
-                        try
-                        {
-                            return convertible.ToBoolean(CultureInfo.InvariantCulture);
-                        }
-                        catch
-                        {
-                            try
-                            {
-                                var numeric = convertible.ToDouble(CultureInfo.InvariantCulture);
-                                return Math.Abs(numeric) > double.Epsilon;
-                            }
-                            catch
-                            {
-                                return false;
-                            }
-                        }
-                    }
-
-                    return false;
-            }
-        }
-
-        private static string? ConvertToInvariantString(object value)
-        {
-            return value switch
-            {
-                null => null,
-                string s => s,
-                IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
-                _ => value.ToString()
-            };
-        }
-
         private static decimal? ParsePercentage(string text)
         {
             if (string.IsNullOrWhiteSpace(text))
@@ -1087,37 +780,30 @@ namespace HorseRacingML.Scraping
                 return null;
             }
 
-            var normalized = text
-                .Replace('\u00a0', ' ')
-                .Replace(",", string.Empty)
-                .Trim();
+            // Single shared parser: fractions ("5/2" -> 3.5), Evens and plain
+            // decimals. The previous local implementation matched the "5" in
+            // "5/2" first, so its fractional branch was unreachable.
+            var parsed = MarketOddsParser.Parse(text);
+            if (parsed.HasValue)
+            {
+                return parsed;
+            }
 
-            if (string.IsNullOrEmpty(normalized))
+            // Betfair button text can carry surrounding labels, which
+            // MarketOddsParser rejects as a whole token. Fall back to the
+            // first plain decimal token -- but never for fractional text,
+            // which the branch above has already had its chance to parse.
+            if (text.Contains('/'))
             {
                 return null;
             }
 
-            var priceMatch = Regex.Match(normalized, @"(?<![\d.])(\d+(?:\.\d+)?)(?![\d.])");
-            if (priceMatch.Success
-                && decimal.TryParse(priceMatch.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out var decimalOdds))
-            {
-                return decimalOdds;
-            }
-
-            if (normalized.Contains('/'))
-            {
-                var slashParts = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                if (slashParts.Length == 2
-                    && int.TryParse(slashParts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var numerator)
-                    && int.TryParse(slashParts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var denominator)
-                    && denominator != 0)
-                {
-                    var fractional = (decimal)numerator / denominator;
-                    return fractional + 1m;
-                }
-            }
-
-            return null;
+            var normalized = text.Replace('\u00a0', ' ').Replace(",", string.Empty).Trim();
+            var priceMatch = Regex.Match(normalized, @"(?<![\d.])(\d+(?:\.\d+)?)(?![\d/])");
+            return priceMatch.Success
+                && decimal.TryParse(priceMatch.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out var decimalOdds)
+                ? decimalOdds
+                : null;
         }
 
         private static byte? TryParseByte(string text)

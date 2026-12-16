@@ -4,8 +4,10 @@ using System;
 using System.Collections.Generic;
 using System.Data.SqlTypes;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using static HorseRacingML.ML.HyperparameterTrainer.TrainingDataset;
 using static HorseRacingML.ML.HyperparameterTrainer.TrainingDataset.PreparedDataset;
 
@@ -577,7 +579,7 @@ namespace HorseRacingML.ML
             "BetfairTotalMatched",
             "BetfairMarketId", "BetfairMarketName", "BetfairBspReconciled",
             "HorseName", "JockeyName", "TrainerName", "Title", "RaceMonth", "RaceDayOfWeek", "Season",
-            "ActualOff", "ScheduledOff", "RaceDate", "CourseName", "DistanceText", "Status",
+            "ActualOff", "ScheduledOff", "RaceDate", "CourseName", "CourseCountry", "DistanceText", "Status",
             "WeightText", "FavTag", "SaddleclothNumber", "Purse",
             "Comment", "EarlyPosition", "HeldUp", "Keen", "SlowStart",
             "CurrentSectionalCount", "CurrentSectionalLast1FSeconds", "CurrentSectionalLast2FSeconds",
@@ -736,6 +738,9 @@ namespace HorseRacingML.ML
             featureDims["IsFirstStart"] = 1;
             featureDims["HasSpeedHistory"] = 1;
             featureDims["HasRatingHistory"] = 1;
+            featureDims["KnownSpeedHistoryStarts"] = 1;
+            featureDims["KnownRatingHistoryStarts"] = 1;
+            featureDims["KnownWeightHistoryStarts"] = 1;
             featureDims["HasJockey"] = 1;
             featureDims["ClassStarts"] = 1;
             featureDims["GoingStarts"] = 1;
@@ -809,6 +814,12 @@ namespace HorseRacingML.ML
                 featureDims["MarketRankMinusWinRateRank"] = 1;
                 featureDims["MarketRankMinusAvgNormRank"] = 1;
                 featureDims["MarketRankMinusClassRank"] = 1;
+                featureDims["MarketPriceSourceCode"] = 1;
+                featureDims["MarketPriceSourceAnchor"] = 1;
+                featureDims["MarketPriceSourceOpening"] = 1;
+                featureDims["MarketAnchorCoverage"] = 1;
+                featureDims["MarketLiveCoverage"] = 1;
+                featureDims["MarketOpeningCoverage"] = 1;
                 if (enablePaceFeatures)
                 {
                     featureDims["MarketRankMinusFrontRunRank"] = 1;
@@ -931,6 +942,14 @@ namespace HorseRacingML.ML
             {
                 AddFixedDimensions(featureDims, FeatureBlockCatalog.BeatenLengths);
             }
+            if (featureBlocks.HasFlag(FeatureBlocks.Racecard))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.Racecard);
+            }
+            if (featureBlocks.HasFlag(FeatureBlocks.OverseasForm))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.OverseasForm);
+            }
         }
 
         private static void AddFixedDimensions(
@@ -997,7 +1016,8 @@ namespace HorseRacingML.ML
         {
             if (FeatureBlockCatalog.IsRetired(key))
             {
-                return false;
+                return featureBlocks.HasFlag(FeatureBlocks.MarketMovementDetail) &&
+                       FeatureBlockCatalog.MarketMovementDetail.Contains(key, StringComparer.OrdinalIgnoreCase);
             }
 
             if (IsTrainerOrAgeFeature(key))
@@ -1065,6 +1085,16 @@ namespace HorseRacingML.ML
                 return featureBlocks.HasFlag(FeatureBlocks.BeatenLengths);
             }
 
+            if (key.StartsWith("Racecard", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.Racecard);
+            }
+
+            if (key.StartsWith("Overseas", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.OverseasForm);
+            }
+
             return IsLiveAvailableFeature(key);
         }
 
@@ -1112,6 +1142,11 @@ namespace HorseRacingML.ML
 
         internal static bool IsFeatureInBlock(string key, FeatureBlocks block)
         {
+            if (block == FeatureBlocks.MarketMovementDetail)
+            {
+                return FeatureBlockCatalog.MarketMovementDetail.Contains(key, StringComparer.OrdinalIgnoreCase);
+            }
+
             if (FeatureBlockCatalog.IsRetired(key))
             {
                 return false;
@@ -1134,6 +1169,9 @@ namespace HorseRacingML.ML
                 FeatureBlocks.Sectionals => key.StartsWith("Sectional", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.Breeding => key.StartsWith("Pedigree", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.BeatenLengths => key.StartsWith("BeatenLengths", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.Racecard => key.StartsWith("Racecard", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.OverseasForm => key.StartsWith("Overseas", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.MarketMovementDetail => false,
                 _ => false
             };
         }
@@ -1229,6 +1267,13 @@ namespace HorseRacingML.ML
                 return false;
             }
 
+            // Overseas form is loaded from the imported OverseasRunnerResult
+            // history for both historical and live UK/Irish races.
+            if (key.StartsWith("Overseas", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
             // Trainer, age, weight and official rating are populated for live
             // rows from the horse's most recent result (see
             // BuildUpcomingRaceRows). Post-race speed and beaten-distance
@@ -1246,6 +1291,23 @@ namespace HorseRacingML.ML
                 key.Equals("OfficialRatingRankRelative", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
+            }
+
+            // Current-race post-race families are denied by prefix so a new
+            // variant (e.g. WinningTimeSeconds) cannot slip through the
+            // default below. Prior-run families are deliberately unaffected:
+            // AvgSpeedLast*, SpeedSlope, BeatenLengths* (rolling history from
+            // earlier races), LastFinishPos.
+            // NOTE: the `_ => true` default is load-bearing for
+            // IsFeatureEnabled's block fallback (most base features rely on
+            // it), so unknown *new* families must be added to the deny list
+            // above or below when they are introduced.
+            if (key.StartsWith("WinningTime", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("RaceSpeed", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("DistanceBeaten", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("FinishPos", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
             }
 
             return key switch
@@ -1299,12 +1361,24 @@ namespace HorseRacingML.ML
             {
                 if (!featureDimensions.TryGetValue(key, out var dim))
                 {
-                    continue;
+                    // Previously this silently skipped the key without
+                    // advancing the offset, shifting every later feature
+                    // left and feeding the model a misaligned vector.
+                    throw new InvalidOperationException(
+                        $"Feature '{key}' has no dimension in the encoding schema; " +
+                        "the feature list and dimension map are inconsistent and cannot be encoded safely.");
                 }
 
                 row.TryGetValue(key, out var value);
                 EncodeFeatureInto(key, value, dim, stringMaps, features, offset);
                 offset += dim;
+            }
+
+            if (offset != featureCount)
+            {
+                throw new InvalidOperationException(
+                    $"Encoded {offset} feature values but the schema declares {featureCount}; " +
+                    "the dimension map and feature count are inconsistent.");
             }
 
             return features;
@@ -1486,6 +1560,345 @@ namespace HorseRacingML.ML
         }
 
         /// <summary>
+        /// Compact temporary spool used when the feature schema has to be
+        /// discovered in the same chronological pass that emits the races.
+        /// Instead of retaining the large per-runner dictionaries in memory
+        /// (the old memory spike) or running the whole feature-engineering pass
+        /// twice (the old CPU cost), each trimmed row is serialised to a
+        /// temporary file and replayed once the schema is known. Strings and
+        /// keys are interned so repeated values are stored once.
+        /// </summary>
+        private sealed class PreparedRaceSpool : IDisposable
+        {
+            private const byte TypeSingle = 0;
+            private const byte TypeDouble = 1;
+            private const byte TypeInt32 = 2;
+            private const byte TypeInt64 = 3;
+            private const byte TypeInt16 = 4;
+            private const byte TypeByte = 5;
+            private const byte TypeSByte = 6;
+            private const byte TypeUInt32 = 7;
+            private const byte TypeUInt16 = 8;
+            private const byte TypeUInt64 = 9;
+            private const byte TypeDecimal = 10;
+            private const byte TypeBoolean = 11;
+            private const byte TypeString = 12;
+            private const byte TypeDateTime = 13;
+            private const byte TypeTimeSpan = 14;
+            private const byte TypeChar = 15;
+            private const byte TypeBytes = 16;
+            private const byte TypeDoubleFallback = 17;
+            private const byte TypeStringFallback = 18;
+
+            private readonly FileStream _stream;
+            private readonly BinaryWriter _writer;
+            private readonly Dictionary<string, int> _keyIds = new(StringComparer.OrdinalIgnoreCase);
+            private readonly List<string> _keys = new();
+            private readonly Dictionary<string, int> _stringIds = new(StringComparer.Ordinal);
+            private readonly List<string> _strings = new();
+            private BinaryReader? _reader;
+            private List<string>? _readerKeys;
+            private List<string>? _readerStrings;
+            private bool _reading;
+
+            public PreparedRaceSpool()
+            {
+                string directory = Path.Combine(Path.GetTempPath(), "HorseRacingML");
+                Directory.CreateDirectory(directory);
+                string path = Path.Combine(directory, $"dataset-spool-{Guid.NewGuid():N}.tmp");
+                _stream = new FileStream(
+                    path,
+                    FileMode.CreateNew,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    bufferSize: 1 << 20,
+                    FileOptions.DeleteOnClose);
+                _writer = new BinaryWriter(_stream, Encoding.UTF8, leaveOpen: true);
+            }
+
+            public void WriteRace(PreparedRace race)
+            {
+                if (_reading)
+                    throw new InvalidOperationException("The spool has already been switched to reading.");
+                _writer.Write(race.RaceId);
+                _writer.Write(race.Rows.Count);
+                foreach (var row in race.Rows)
+                {
+                    int entryCount = 0;
+                    foreach (var pair in row)
+                    {
+                        if (pair.Value is not null)
+                        {
+                            entryCount++;
+                        }
+                    }
+
+                    _writer.Write(entryCount);
+                    foreach (var pair in row)
+                    {
+                        if (pair.Value is null)
+                        {
+                            continue;
+                        }
+
+                        int keyToken = GetKeyToken(pair.Key);
+                        _writer.Write(keyToken);
+                        if (keyToken < 0)
+                        {
+                            _writer.Write(pair.Key);
+                        }
+                        WriteValue(pair.Value);
+                    }
+                }
+            }
+
+            public IEnumerable<PreparedRace> ReadRaces()
+            {
+                if (!_reading)
+                {
+                    _reading = true;
+                    _writer.Write(int.MinValue);
+                    _writer.Flush();
+                    _stream.Position = 0;
+                    _reader = new BinaryReader(_stream, Encoding.UTF8, leaveOpen: true);
+                    _readerKeys = new List<string>(_keys);
+                    _readerStrings = new List<string>(_strings);
+                }
+
+                var reader = _reader!;
+                var keys = _readerKeys!;
+                var strings = _readerStrings!;
+                while (true)
+                {
+                    int raceId = reader.ReadInt32();
+                    if (raceId == int.MinValue)
+                    {
+                        yield break;
+                    }
+
+                    int rowCount = reader.ReadInt32();
+                    var rows = new List<Dictionary<string, object?>>(rowCount);
+                    for (int i = 0; i < rowCount; i++)
+                    {
+                        var row = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                        int entryCount = reader.ReadInt32();
+                        for (int e = 0; e < entryCount; e++)
+                        {
+                            int keyToken = reader.ReadInt32();
+                            int keyId;
+                            if (keyToken < 0)
+                            {
+                                string key = reader.ReadString();
+                                keyId = ~keyToken;
+                                while (keys.Count <= keyId)
+                                {
+                                    keys.Add(string.Empty);
+                                }
+                                keys[keyId] = key;
+                            }
+                            else
+                            {
+                                keyId = keyToken;
+                            }
+
+                            row[keys[keyId]] = ReadValue(reader, strings);
+                        }
+
+                        rows.Add(row);
+                    }
+
+                    yield return new PreparedRace(raceId, rows);
+                }
+            }
+
+            private int GetKeyToken(string key)
+            {
+                if (_keyIds.TryGetValue(key, out int existing))
+                {
+                    return existing;
+                }
+
+                int id = _keys.Count;
+                _keyIds[key] = id;
+                _keys.Add(key);
+                return ~id;
+            }
+
+            private int GetStringToken(string value)
+            {
+                if (_stringIds.TryGetValue(value, out int existing))
+                {
+                    return existing;
+                }
+
+                int id = _strings.Count;
+                _stringIds[value] = id;
+                _strings.Add(value);
+                return ~id;
+            }
+
+            private void WriteStringToken(string value)
+            {
+                int token = GetStringToken(value);
+                _writer.Write(token);
+                if (token < 0)
+                {
+                    _writer.Write(value);
+                }
+            }
+
+            private void WriteValue(object value)
+            {
+                switch (value)
+                {
+                    case float f:
+                        _writer.Write(TypeSingle);
+                        _writer.Write(f);
+                        return;
+                    case double d:
+                        _writer.Write(TypeDouble);
+                        _writer.Write(d);
+                        return;
+                    case int i:
+                        _writer.Write(TypeInt32);
+                        _writer.Write(i);
+                        return;
+                    case long l:
+                        _writer.Write(TypeInt64);
+                        _writer.Write(l);
+                        return;
+                    case short s:
+                        _writer.Write(TypeInt16);
+                        _writer.Write(s);
+                        return;
+                    case byte b:
+                        _writer.Write(TypeByte);
+                        _writer.Write(b);
+                        return;
+                    case sbyte sb:
+                        _writer.Write(TypeSByte);
+                        _writer.Write(sb);
+                        return;
+                    case uint ui:
+                        _writer.Write(TypeUInt32);
+                        _writer.Write(ui);
+                        return;
+                    case ushort us:
+                        _writer.Write(TypeUInt16);
+                        _writer.Write(us);
+                        return;
+                    case ulong ul:
+                        _writer.Write(TypeUInt64);
+                        _writer.Write(ul);
+                        return;
+                    case decimal dec:
+                        _writer.Write(TypeDecimal);
+                        _writer.Write(dec);
+                        return;
+                    case bool bo:
+                        _writer.Write(TypeBoolean);
+                        _writer.Write(bo);
+                        return;
+                    case string str:
+                        _writer.Write(TypeString);
+                        WriteStringToken(str);
+                        return;
+                    case DateTime dt:
+                        _writer.Write(TypeDateTime);
+                        _writer.Write(dt.Ticks);
+                        _writer.Write((byte)dt.Kind);
+                        return;
+                    case TimeSpan ts:
+                        _writer.Write(TypeTimeSpan);
+                        _writer.Write(ts.Ticks);
+                        return;
+                    case char ch:
+                        _writer.Write(TypeChar);
+                        _writer.Write((ushort)ch);
+                        return;
+                    case byte[] bytes:
+                        _writer.Write(TypeBytes);
+                        _writer.Write(bytes.Length);
+                        _writer.Write(bytes);
+                        return;
+                    default:
+                        if (value is IConvertible)
+                        {
+                            _writer.Write(TypeDoubleFallback);
+                            _writer.Write(Convert.ToDouble(value, CultureInfo.InvariantCulture));
+                        }
+                        else
+                        {
+                            _writer.Write(TypeStringFallback);
+                            _writer.Write(value.ToString() ?? string.Empty);
+                        }
+                        return;
+                }
+            }
+
+            private static object ReadValue(BinaryReader reader, List<string> strings)
+            {
+                byte code = reader.ReadByte();
+                switch (code)
+                {
+                    case TypeSingle: return reader.ReadSingle();
+                    case TypeDouble: return reader.ReadDouble();
+                    case TypeInt32: return reader.ReadInt32();
+                    case TypeInt64: return reader.ReadInt64();
+                    case TypeInt16: return reader.ReadInt16();
+                    case TypeByte: return reader.ReadByte();
+                    case TypeSByte: return reader.ReadSByte();
+                    case TypeUInt32: return reader.ReadUInt32();
+                    case TypeUInt16: return reader.ReadUInt16();
+                    case TypeUInt64: return reader.ReadUInt64();
+                    case TypeDecimal: return reader.ReadDecimal();
+                    case TypeBoolean: return reader.ReadBoolean();
+                    case TypeString:
+                    {
+                        int token = reader.ReadInt32();
+                        if (token < 0)
+                        {
+                            string value = reader.ReadString();
+                            int id = ~token;
+                            while (strings.Count <= id)
+                            {
+                                strings.Add(string.Empty);
+                            }
+                            strings[id] = value;
+                            return value;
+                        }
+
+                        return strings[token];
+                    }
+                    case TypeDateTime:
+                    {
+                        long ticks = reader.ReadInt64();
+                        var kind = (DateTimeKind)reader.ReadByte();
+                        return new DateTime(ticks, kind);
+                    }
+                    case TypeTimeSpan: return new TimeSpan(reader.ReadInt64());
+                    case TypeChar: return (char)reader.ReadUInt16();
+                    case TypeBytes:
+                    {
+                        int length = reader.ReadInt32();
+                        return reader.ReadBytes(length);
+                    }
+                    case TypeDoubleFallback: return reader.ReadDouble();
+                    case TypeStringFallback: return reader.ReadString();
+                    default:
+                        throw new InvalidOperationException($"Unknown staged value type code {code}.");
+                }
+            }
+
+            public void Dispose()
+            {
+                try { _reader?.Dispose(); } catch { }
+                try { _writer.Dispose(); } catch { }
+                try { _stream.Dispose(); } catch { }
+            }
+        }
+
+        /// <summary>
         /// Encodes races while they stream out of the chronological database
         /// pass. Each encoded race is compact (float vectors plus a little
         /// metadata), so the large per-runner dictionaries can be collected as
@@ -1497,7 +1910,8 @@ namespace HorseRacingML.ML
             ISet<int>? stateRaceWhitelist,
             bool includeIdentifiers,
             DateTime? minimumRaceDate,
-            bool requireMarketPrice = false)
+            bool requireMarketPrice = false,
+            CancellationToken cancellationToken = default)
         {
             if (metadata is null)
                 throw new ArgumentNullException(nameof(metadata));
@@ -1510,6 +1924,7 @@ namespace HorseRacingML.ML
                 minimumRaceDate,
                 race =>
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     result.Add(EncodeRace(
                         race,
                         metadata.FeatureKeys,

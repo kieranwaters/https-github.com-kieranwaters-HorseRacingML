@@ -32,6 +32,8 @@ namespace HorseRacingML.ML
 
         public double DevModelLogLoss { get; init; }
         public double DevModelBrier { get; init; }
+        public double DevRaceLogLoss { get; init; }
+        public double DevTop3Accuracy { get; init; }
         public double DevMarketLogLoss { get; init; }
         public double DevMarketBrier { get; init; }
         public double? DevFairMarketLogLoss { get; init; }
@@ -43,6 +45,8 @@ namespace HorseRacingML.ML
 
         public double TestModelLogLoss { get; init; }
         public double TestModelBrier { get; init; }
+        public double TestRaceLogLoss { get; init; }
+        public double TestTop3Accuracy { get; init; }
         public double TestMarketLogLoss { get; init; }
         public double TestMarketBrier { get; init; }
         public double? TestFairMarketLogLoss { get; init; }
@@ -61,6 +65,11 @@ namespace HorseRacingML.ML
         public string? ModelArtifactFileName { get; init; }
         public string? ModelHash { get; init; }
         public string? FeatureSchemaHash { get; init; }
+        public bool TrainedOnAllData { get; init; }
+        public int? FullDataRaceCount { get; init; }
+        public int? FullDataRowCount { get; init; }
+        public DateTime? FullDataEndDate { get; init; }
+        public double? FullDataMarketOffsetScale { get; init; }
 
         public string FormatSummary()
         {
@@ -100,7 +109,8 @@ namespace HorseRacingML.ML
             MLParameter reference,
             Action<string>? log = null,
             bool persistWeights = false,
-            bool activateModel = false)
+            bool activateModel = false,
+            bool trainOnAllData = false)
         {
             if (configuration is null) throw new ArgumentNullException(nameof(configuration));
             if (repository is null) throw new ArgumentNullException(nameof(repository));
@@ -262,13 +272,43 @@ namespace HorseRacingML.ML
                 0,
                 1,
                 testView,
-                persistWeights: persistWeights,
+                persistWeights: persistWeights && !trainOnAllData,
                 temperatureOverride: (float)devResult.ValidationTemperature,
                 earlyStopOnValidation: false,
                 blendModelWeight: 1d,
                 blendMarketWeight: 0d,
-                activateModel: activateModel);
+                activateModel: activateModel && !trainOnAllData);
             var (testMarketLogLoss, testMarketBrier) = ComputeMarketMetrics(testResult.ValidationExamples, commissionRate);
+
+            // Optional deployment retrain: keep the chronological dev/test
+            // run above as the honest validation report, but persist weights
+            // fitted on every eligible race, including the most recent ones.
+            var persistedResult = testResult;
+            if (trainOnAllData)
+            {
+                var allView = HyperparameterTrainer.SplitDataset(
+                    full,
+                    allIncluded,
+                    new HashSet<int>());
+                log($"[benchmark] full-data retrain on {allIncluded.Count} races " +
+                    $"({allView.TrainingRaces.Sum(r => r.Runners.Count)} runners) through {testEndDate:yyyy-MM-dd}");
+                var allModel = Clone(finalModel, finalModel.Seed ?? devResult.Seed);
+                allModel.Epochs = chosenEpochs;
+                allModel.FeatureBlocks = FeatureBlockNames.Format(trainer.EnabledFeatureBlocks);
+                allModel.BlendModelWeight = 1d;
+                allModel.BlendMarketWeight = 0d;
+                persistedResult = trainer.Train(
+                    allModel,
+                    0,
+                    1,
+                    allView,
+                    persistWeights: persistWeights,
+                    temperatureOverride: (float)devResult.ValidationTemperature,
+                    earlyStopOnValidation: false,
+                    blendModelWeight: 1d,
+                    blendMarketWeight: 0d,
+                    activateModel: activateModel);
+            }
 
             MarketBlendMetrics? testFair = null;
             MarketBlendMetrics? testBlend = null;
@@ -312,6 +352,8 @@ namespace HorseRacingML.ML
                 Temperature = devResult.ValidationTemperature,
                 DevModelLogLoss = devResult.ValidationLoss,
                 DevModelBrier = devResult.ValidationBrier,
+                DevRaceLogLoss = devResult.ValidationRaceLogLoss,
+                DevTop3Accuracy = devResult.ValidationTop3Accuracy,
                 DevMarketLogLoss = devMarketLogLoss,
                 DevMarketBrier = devMarketBrier,
                 DevFairMarketLogLoss = devFair?.Metrics.LogLoss,
@@ -322,6 +364,8 @@ namespace HorseRacingML.ML
                 DevBlendMarketWeight = devBlend?.MarketWeight,
                 TestModelLogLoss = testResult.ValidationLoss,
                 TestModelBrier = testResult.ValidationBrier,
+                TestRaceLogLoss = testResult.ValidationRaceLogLoss,
+                TestTop3Accuracy = testResult.ValidationTop3Accuracy,
                 TestMarketLogLoss = testMarketLogLoss,
                 TestMarketBrier = testMarketBrier,
                 TestFairMarketLogLoss = testFair?.LogLoss,
@@ -344,9 +388,14 @@ namespace HorseRacingML.ML
                 TestLogLossDelta = reference.TestLoss.HasValue
                     ? testResult.ValidationLoss - reference.TestLoss.Value
                     : null,
-                ModelArtifactFileName = testResult.ModelArtifactFileName,
-                ModelHash = testResult.ModelHash,
-                FeatureSchemaHash = testResult.FeatureSchemaHash
+                ModelArtifactFileName = persistedResult.ModelArtifactFileName,
+                ModelHash = persistedResult.ModelHash,
+                FeatureSchemaHash = persistedResult.FeatureSchemaHash,
+                TrainedOnAllData = trainOnAllData,
+                FullDataRaceCount = trainOnAllData ? allIncluded.Count : null,
+                FullDataRowCount = trainOnAllData ? full.Races.Sum(r => r.Runners.Count) : null,
+                FullDataEndDate = trainOnAllData ? testEndDate : null,
+                FullDataMarketOffsetScale = trainOnAllData ? persistedResult.MarketOffsetScale : null
             };
 
             log(report.FormatSummary());

@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using HorseRacingML.Configuration;
 using HorseRacingML.Data;
 using Microsoft.ML;
 using HorseRacingML.Jobs;
 using HorseRacingML.Models;
+using System.Reflection;
 using System.Threading;
 using System.Text.Json;
 using HorseRacingML.ML;
@@ -28,7 +30,6 @@ namespace HorseRacingML.Controllers
 
         private readonly decimal? _maxKellyFraction;
         private readonly decimal _commissionRate;
-        private readonly double _validationFraction;
         private readonly bool _requireMarketEdge;
         private readonly bool _useMarketBlend;
         private readonly int _maxParallelTrials;
@@ -43,6 +44,7 @@ namespace HorseRacingML.Controllers
         private readonly int _seed;
         private readonly int _seedCount;
         private readonly int _ensembleSize;
+        private readonly string _ensembleCombination;
         private readonly int _marketBlindEnsembleMembers;
         private readonly bool _lightGbmEnsembleMember;
         private readonly int _lightGbmIterations;
@@ -66,54 +68,79 @@ namespace HorseRacingML.Controllers
             _jobStore = jobStore;
             _logger = logger;
             _simulatorStore = simulatorStore;
-            _maxKellyFraction = configuration.GetValue<decimal?>("Betting:MaxKellyFraction");
-            _commissionRate = Math.Clamp(configuration.GetValue<decimal?>("Betting:CommissionRate") ?? 0.05m, 0m, 1m);
-            _validationFraction = Math.Clamp(configuration.GetValue<double?>("Training:ValidationFraction") ?? 0.10, 0.01, 0.50);
-            _requireMarketEdge = configuration.GetValue<bool?>("Training:RequireMarketEdge") ?? true;
+            // Single source of defaults: TrainingOptions/BettingOptions mirror
+            // appsettings.json, so a missing key can no longer silently fall
+            // back to a divergent hard-coded value.
+            var training = TrainingOptions.Bind(configuration);
+            var betting = BettingOptions.Bind(configuration);
+            var trainingErrors = training.Validate().ToList();
+            if (trainingErrors.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "Invalid Training configuration: " + string.Join("; ", trainingErrors));
+            }
+
+            _maxKellyFraction = betting.MaxKellyFraction;
+            _commissionRate = Math.Clamp(betting.CommissionRate, 0m, 1m);
+            _requireMarketEdge = training.RequireMarketEdge;
             // The post-model market blend has not been better than the pure
             // model in the recent ablation runs, so selection is model-only by
             // default. Set Training:UseMarketBlend=true to restore the old path.
-            _useMarketBlend = configuration.GetValue<bool?>("Training:UseMarketBlend") ?? false;
-            _maxParallelTrials = Math.Max(1, configuration.GetValue<int?>("Training:MaxParallelTrials") ?? 1);
+            _useMarketBlend = training.UseMarketBlend;
+            _maxParallelTrials = Math.Max(1, training.MaxParallelTrials);
             // Selects which races are returned to the trainer; it is deliberately
             // not passed as minimumRaceDate, because the feature state still needs
             // the full history to build each runner's rolling statistics.
-            _minimumMarketRaceDate = configuration.GetValue<DateTime?>("Training:MinimumMarketRaceDate")
-                ?? configuration.GetValue<DateTime?>("Training:MinimumRaceDate")
-                ?? new DateTime(2017, 1, 1);
-            _devFraction = Math.Clamp(configuration.GetValue<double?>("Training:DevFraction") ?? 0.10, 0.01, 0.40);
-            _testFraction = Math.Clamp(configuration.GetValue<double?>("Training:TestFraction") ?? 0.10, 0.01, 0.40);
-            _objective = configuration.GetValue<string>("Training:Objective") ?? "RaceSoftmax";
-            _marketOffsetMode = HyperparameterTrainer.NormalizeOffsetMode(
-                configuration.GetValue<string>("Training:MarketOffsetMode") ?? "LogProb");
-            _marketBlind = configuration.GetValue<bool?>("Training:MarketBlind") ?? false;
-            _minimumBlendImprovement = Math.Max(
-                0d,
-                configuration.GetValue<double?>("Training:MinimumBlendLogLossImprovement") ?? 0.0002d);
-            _raceBatchSize = Math.Max(1, configuration.GetValue<int?>("Training:RaceBatchSize") ?? 64);
-            _seed = configuration.GetValue<int?>("Training:Seed") ?? 42;
-            _seedCount = Math.Max(1, configuration.GetValue<int?>("Training:SeedCount") ?? 1);
-            _ensembleSize = Math.Clamp(
-                configuration.GetValue<int?>("Training:EnsembleSize") ?? 3,
-                1,
-                10);
-            _marketBlindEnsembleMembers = Math.Clamp(
-                configuration.GetValue<int?>("Training:MarketBlindEnsembleMembers") ?? 1,
-                0,
-                5);
-            _lightGbmEnsembleMember = configuration.GetValue<bool?>(
-                "Training:LightGbmEnsembleMember") ?? true;
-            _lightGbmIterations = Math.Clamp(
-                configuration.GetValue<int?>("Training:LightGbmIterations") ?? 200,
-                10,
-                2000);
-            _winRateAlpha = configuration.GetValue<double?>("WinRateAlpha") ?? 1.0;
-            _winRateBeta = configuration.GetValue<double?>("WinRateBeta") ?? 9.0;
+            _minimumMarketRaceDate = training.MinimumMarketRaceDate ?? training.MinimumRaceDate;
+            _devFraction = Math.Clamp(training.DevFraction, 0.01, 0.40);
+            _testFraction = Math.Clamp(training.TestFraction, 0.01, 0.40);
+            _objective = training.Objective;
+            _marketOffsetMode = HyperparameterTrainer.NormalizeOffsetMode(training.MarketOffsetMode);
+            _marketBlind = training.MarketBlind;
+            _minimumBlendImprovement = Math.Max(0d, training.MinimumBlendLogLossImprovement);
+            _raceBatchSize = Math.Max(1, training.RaceBatchSize);
+            _seed = training.Seed;
+            _seedCount = Math.Max(1, training.SeedCount);
+            _ensembleSize = Math.Clamp(training.EnsembleSize, 1, 10);
+            _ensembleCombination = string.Equals(
+                training.EnsembleCombination?.Trim(),
+                TrainedModel.GeometricEnsembleCombination,
+                StringComparison.OrdinalIgnoreCase)
+                ? TrainedModel.GeometricEnsembleCombination
+                : TrainedModel.ArithmeticEnsembleCombination;
+            _marketBlindEnsembleMembers = Math.Clamp(training.MarketBlindEnsembleMembers, 0, 5);
+            _lightGbmEnsembleMember = training.LightGbmEnsembleMember;
+            _lightGbmIterations = Math.Clamp(training.LightGbmIterations, 10, 2000);
+            _winRateAlpha = training.WinRateAlpha;
+            _winRateBeta = training.WinRateBeta;
             // Unpriced runners still carry form/pace/draw information and are
-            // part of the real softmax field. Keep them by default; the market
-            // features are marked missing and the market offset is zero.
-            _keepUnpricedRunners = configuration.GetValue<bool?>("Training:KeepUnpricedRunners") ?? true;
-            _requirePreOffPrice = configuration.GetValue<bool?>("Training:RequirePreOffPrice") ?? true;
+            // part of the real softmax field. The shipped default keeps them
+            // (Training:KeepUnpricedRunners); the market features are marked
+            // missing and the market offset is zero for those runners.
+            _keepUnpricedRunners = training.KeepUnpricedRunners;
+            _requirePreOffPrice = training.RequirePreOffPrice;
+        }
+
+        /// <summary>
+        /// Optional progress callback wired by background job handlers to the
+        /// job's <c>Report</c>, so training milestones reach the Jobs page
+        /// instead of only the server console. Null for normal web requests.
+        /// </summary>
+        public Action<string, int?>? ProgressSink { get; set; }
+
+        /// <summary>
+        /// Outcome of the most recent <see cref="RunTrainAI"/> /
+        /// <see cref="RunCustomTraining"/> call on this instance. Job handlers
+        /// check this so a run that produced no model (empty splits, no model
+        /// passing the dev gates, invalid model state) is reported as a failed
+        /// job instead of unconditional success.
+        /// </summary>
+        public bool LastTrainingRunSucceeded { get; private set; }
+
+        private void LogProgress(string message)
+        {
+            _logger.LogInformation("{Message}", message);
+            ProgressSink?.Invoke(message, null);
         }
 
         private List<int> GetTrainingRaceIds(DateTime startInclusive, DateTime endInclusive)
@@ -121,6 +148,51 @@ namespace HorseRacingML.Controllers
             return _requirePreOffPrice
                 ? _repository.GetRaceIdsWithOpeningPrice(startInclusive, endInclusive)
                 : _repository.GetRaceIdsBetweenDates(startInclusive, endInclusive);
+        }
+
+        private float[] CombineEnsemblePredictions(
+            IReadOnlyList<IReadOnlyList<float>> memberPredictions,
+            IReadOnlyList<int> raceIds)
+        {
+            var combined = string.Equals(
+                _ensembleCombination,
+                TrainedModel.ArithmeticEnsembleCombination,
+                StringComparison.OrdinalIgnoreCase)
+                ? RaceMetrics.AverageProbabilities(memberPredictions, raceIds)
+                : RaceMetrics.AverageLogProbabilities(memberPredictions, raceIds);
+            // Matches TrainedModelRuntime: members are combined unsoftened,
+            // then the top-level artifact's exponent is applied once.
+            return RaceMetrics.ApplyProbabilityExponent(
+                combined,
+                raceIds,
+                TrainedModel.DefaultProbabilityExponent);
+        }
+
+        private static RaceEvaluationMetrics ComputeFinalPricedRaceMetrics(
+            HyperparameterTrainer.TrainingResult result)
+        {
+            double exponent = HyperparameterTrainer.ResolveFinalProbabilityExponent(result);
+            var predictions = Math.Abs(exponent - 1d) < 1e-12
+                ? result.ValidationPredictions
+                : RaceMetrics.ApplyProbabilityExponent(
+                    result.ValidationPredictions,
+                    result.ValidationRaceIds,
+                    exponent);
+            return ComputePricedRaceMetrics(
+                predictions,
+                result.ValidationLabels,
+                result.ValidationRaceIds,
+                result.ValidationExamples);
+        }
+
+        private static float[] ApplyFinalEnsembleExponent(
+            float[] combinedPredictions,
+            IReadOnlyList<int> raceIds)
+        {
+            return RaceMetrics.ApplyProbabilityExponent(
+                combinedPredictions,
+                raceIds,
+                TrainedModel.DefaultProbabilityExponent);
         }
 
         [HttpGet]
@@ -176,6 +248,7 @@ namespace HorseRacingML.Controllers
         [NonAction]
         public async Task<IActionResult> RunCustomTraining(MLParameterBatch batch, CancellationToken cancellationToken = default)
         {
+            LastTrainingRunSucceeded = false;
             if (!ModelState.IsValid)
             {
                 return View(batch);
@@ -187,10 +260,10 @@ namespace HorseRacingML.Controllers
                 _logger.LogInformation(
                     "Custom training started for {ParameterSetCount} parameter set(s).",
                     parameters.Count);
-                Console.WriteLine($"[Hyperparameter] Starting custom run for {parameters.Count} parameter set(s).");
+                LogProgress($"[Hyperparameter] Starting custom run for {parameters.Count} parameter set(s).");
                 if (_maxParallelTrials > 1)
                 {
-                    Console.WriteLine(
+                    LogProgress(
                         $"[Hyperparameter] MaxParallelTrials={_maxParallelTrials}. If TensorFlow.NET reports graph/session errors, set Training:MaxParallelTrials back to 1.");
                 }
 
@@ -203,7 +276,7 @@ namespace HorseRacingML.Controllers
                 if (singleSplit &&
                     (validationStart <= _minimumMarketRaceDate.Date || validationStart >= DateTime.Today))
                 {
-                    Console.WriteLine(
+                    LogProgress(
                         $"[Hyperparameter] Validation start {validationStart:yyyy-MM-dd} must be after {_minimumMarketRaceDate:yyyy-MM-dd} and before today; nothing to train.");
                     return;
                 }
@@ -214,7 +287,7 @@ namespace HorseRacingML.Controllers
                     var pricedRaceIds = GetTrainingRaceIds(_minimumMarketRaceDate, DateTime.Today);
                     if (pricedRaceIds.Count == 0)
                     {
-                        Console.WriteLine(
+                        LogProgress(
                             $"[Hyperparameter] No eligible races were found on or after {_minimumMarketRaceDate:yyyy-MM-dd}; nothing to train on.");
                         return;
                     }
@@ -227,12 +300,12 @@ namespace HorseRacingML.Controllers
                         marketBlind: _marketBlind);
                     if (dataset.Races.Count == 0 || dataset.RowCount == 0)
                     {
-                        Console.WriteLine("[Hyperparameter] No usable races remained after filtering; nothing to train on.");
+                        LogProgress("[Hyperparameter] No usable races remained after filtering; nothing to train on.");
                         return;
                     }
 
                     long encodedBytes = (long)dataset.RowCount * dataset.FeatureCount * sizeof(float);
-                    Console.WriteLine(
+                    LogProgress(
                         $"[Hyperparameter] Dataset prepared with {dataset.Races.Count} eligible races (from {_minimumMarketRaceDate:yyyy-MM-dd}), {dataset.RowCount} runner rows, {dataset.FeatureCount} features (~{encodedBytes / (1024d * 1024d * 1024d):F1} GiB encoded).");
                 }
 
@@ -245,13 +318,13 @@ namespace HorseRacingML.Controllers
                     {
                         if (model.Folds <= 0)
                         {
-                            Console.WriteLine($"[Hyperparameter] Skipped model {i + 1} due to invalid fold count {model.Folds}.");
+                            LogProgress($"[Hyperparameter] Skipped model {i + 1} due to invalid fold count {model.Folds}.");
                             continue;
                         }
 
                         if (model.Folds < 2)
                         {
-                            Console.WriteLine($"[Hyperparameter] Forcing at least 2 folds for model {i + 1}; a single fold would train and validate on the same races.");
+                            LogProgress($"[Hyperparameter] Forcing at least 2 folds for model {i + 1}; a single fold would train and validate on the same races.");
                             model.Folds = 2;
                         }
                     }
@@ -272,7 +345,7 @@ namespace HorseRacingML.Controllers
                     var validationRaceList = GetTrainingRaceIds(validationStart, DateTime.Today);
                     if (trainingRaceList.Count == 0 || validationRaceList.Count == 0)
                     {
-                        Console.WriteLine(
+                        LogProgress(
                             $"[Hyperparameter] Date split {_minimumMarketRaceDate:yyyy-MM-dd}..{validationStart.AddDays(-1):yyyy-MM-dd} train / {validationStart:yyyy-MM-dd}..{DateTime.Today:yyyy-MM-dd} validation has an empty side; nothing to train.");
                         return;
                     }
@@ -292,14 +365,14 @@ namespace HorseRacingML.Controllers
                         validationRaceIds);
                     if (splitDataset.TrainingRaces.Count == 0 || splitDataset.ValidationRaces.Count == 0)
                     {
-                        Console.WriteLine("[Hyperparameter] Date split was empty after encoding; nothing to train.");
+                        LogProgress("[Hyperparameter] Date split was empty after encoding; nothing to train.");
                         return;
                     }
 
                     var trainingStart = _repository.GetRaceDate(trainingRaceList[0]);
                     var trainingEnd = _repository.GetRaceDate(trainingRaceList[^1]);
                     var validationEnd = _repository.GetRaceDate(validationRaceList[^1]);
-                    Console.WriteLine(
+                    LogProgress(
                         $"[Hyperparameter] Single date split: {splitDataset.TrainingRaces.Count} training races before {validationStart:yyyy-MM-dd}, {splitDataset.ValidationRaces.Count} validation races from {validationStart:yyyy-MM-dd}.");
 
                     foreach (var run in runs)
@@ -379,8 +452,9 @@ namespace HorseRacingML.Controllers
                     }
                 }
 
+                LastTrainingRunSucceeded = true;
                 _logger.LogInformation("Custom training finished.");
-                Console.WriteLine("[Hyperparameter] Custom run finished.");
+                LogProgress("[Hyperparameter] Custom run finished.");
             });
 
             return RedirectToAction("Index", "Home");
@@ -414,6 +488,14 @@ namespace HorseRacingML.Controllers
                 }
 
                 var first = Results.FirstOrDefault();
+                var foldEpochs = Results
+                    .Where(result => result.BestEpoch.HasValue)
+                    .Select(result => result.BestEpoch!.Value)
+                    .OrderBy(epoch => epoch)
+                    .ToList();
+                int? medianBestEpoch = foldEpochs.Count == 0
+                    ? null
+                    : foldEpochs[foldEpochs.Count / 2];
                 Rows.Add(new MLParameter
                 {
                     RunDate = Model.RunDate,
@@ -435,11 +517,13 @@ namespace HorseRacingML.Controllers
                     DevAccuracy = Results.Average(result => result.ValidationAccuracy),
                     DevLoss = Results.Average(result => result.ValidationLoss),
                     DevBrier = Results.Average(result => result.ValidationBrier),
+                    DevRaceLogLoss = Results.Average(result => result.ValidationRaceLogLoss),
+                    DevTop3Accuracy = Results.Average(result => result.ValidationTop3Accuracy),
                     DevTemperature = Results.Average(result => result.ValidationTemperature),
                     Objective = first?.Objective ?? Model.Objective,
                     NormalizationMode = first?.NormalizationMode,
                     MarketOffsetScale = Results.Average(result => result.MarketOffsetScale),
-                    BestEpoch = first?.BestEpoch,
+                    BestEpoch = medianBestEpoch,
                     Seed = Model.Seed,
                     RaceBatchSize = Model.RaceBatchSize,
                     WinRateAlpha = Model.WinRateAlpha,
@@ -460,7 +544,7 @@ namespace HorseRacingML.Controllers
         {
             cancellationToken.ThrowIfCancellationRequested();
             var model = run.Model;
-            Console.WriteLine(singleSplit
+            LogProgress(singleSplit
                 ? $"[Hyperparameter]  Model {run.ModelIndex} single date split - training in progress..."
                 : $"[Hyperparameter]  Model {run.ModelIndex} walk-forward fold {foldIndex + 1}/{foldCount} - training in progress...");
             var result = _trainer.Train(
@@ -470,7 +554,7 @@ namespace HorseRacingML.Controllers
                 foldDataset,
                 persistWeights: false,
                 cancellationToken: cancellationToken);
-            Console.WriteLine(singleSplit
+            LogProgress(singleSplit
                 ? $"[Hyperparameter]  Model {run.ModelIndex} single date split complete. Train acc: {result.TrainAccuracy:F4}, val acc: {result.ValidationAccuracy:F4}."
                 : $"[Hyperparameter]  Model {run.ModelIndex} fold {foldIndex + 1}/{foldCount} complete. Train acc: {result.TrainAccuracy:F4}, val acc: {result.ValidationAccuracy:F4}.");
 
@@ -496,6 +580,8 @@ namespace HorseRacingML.Controllers
                 DevAccuracy = result.ValidationAccuracy,
                 DevLoss = result.ValidationLoss,
                 DevBrier = result.ValidationBrier,
+                DevRaceLogLoss = result.ValidationRaceLogLoss,
+                DevTop3Accuracy = result.ValidationTop3Accuracy,
                 DevTemperature = result.ValidationTemperature,
                 Objective = result.Objective,
                 NormalizationMode = result.NormalizationMode,
@@ -520,7 +606,7 @@ namespace HorseRacingML.Controllers
             // Persist as soon as this model/fold finishes so partial results
             // survive a long sweep or a later model failing.
             var rowId = _repository.InsertMLParameter(row);
-            Console.WriteLine(singleSplit
+            LogProgress(singleSplit
                 ? $"[Hyperparameter] Completed model {run.ModelIndex} single date split; saved MLParameters row {rowId}."
                 : $"[Hyperparameter] Completed model {run.ModelIndex} fold {foldIndex + 1}/{foldCount}; saved MLParameters row {rowId}.");
         }
@@ -566,6 +652,7 @@ namespace HorseRacingML.Controllers
         [NonAction]
         public async Task<IActionResult> RunTrainAI(MLParameterBatch batch, CancellationToken cancellationToken = default)
         {
+            LastTrainingRunSucceeded = false;
             if (!ModelState.IsValid)
             {
                 return View(batch);
@@ -577,12 +664,12 @@ namespace HorseRacingML.Controllers
                 _logger.LogInformation(
                     "Train AI started for {ParameterSetCount} parameter set(s).",
                     parameters.Count);
-                Console.WriteLine($"[TrainAI] Starting training run for {parameters.Count} parameter set(s).");
+                LogProgress($"[TrainAI] Starting training run for {parameters.Count} parameter set(s).");
 
                 var allRaceIds = GetTrainingRaceIds(_minimumMarketRaceDate, DateTime.Today);
                 if (allRaceIds.Count < 5)
                 {
-                    Console.WriteLine(
+                    LogProgress(
                         $"[TrainAI] Not enough eligible races on or after {_minimumMarketRaceDate:yyyy-MM-dd} to create train/dev/test splits.");
                     return;
                 }
@@ -595,7 +682,7 @@ namespace HorseRacingML.Controllers
                 }
                 if (testCount + devCount >= allRaceIds.Count)
                 {
-                    Console.WriteLine("[TrainAI] Unable to create non-empty train/dev/test splits.");
+                    LogProgress("[TrainAI] Unable to create non-empty train/dev/test splits.");
                     return;
                 }
 
@@ -608,7 +695,7 @@ namespace HorseRacingML.Controllers
                 trainDevRaceIds.UnionWith(devRaceIds);
                 var allIncluded = new HashSet<int>(allRaceIds);
 
-                Console.WriteLine(
+                LogProgress(
                     $"[TrainAI] Chronological split: {trainingRaceIds.Count} train races, {devRaceIds.Count} dev races, {testRaceIds.Count} test races.");
 
                 // Build encoded features once. The feature schema is derived from
@@ -626,12 +713,12 @@ namespace HorseRacingML.Controllers
                 int trainRows = devView.TrainingRaces.Sum(r => r.Runners.Count);
                 int devRows = devView.ValidationRaces.Sum(r => r.Runners.Count);
                 int testRows = testView.ValidationRaces.Sum(r => r.Runners.Count);
-                Console.WriteLine(
+                LogProgress(
                     $"[TrainAI] Market window starts {_minimumMarketRaceDate:yyyy-MM-dd}; rows: train={trainRows}, dev={devRows}, test={testRows} ({(_keepUnpricedRunners ? "all runners included, unpriced marked missing" : "unpriced runners excluded")}).");
 
                 if (trainRows == 0 || devRows == 0 || testRows == 0)
                 {
-                    Console.WriteLine("[TrainAI] A train/dev/test split was empty after filtering; existing weights were left unchanged.");
+                    LogProgress("[TrainAI] A train/dev/test split was empty after filtering; existing weights were left unchanged.");
                     return;
                 }
 
@@ -675,7 +762,7 @@ namespace HorseRacingML.Controllers
                             : "PerRaceSoftmax";
                         model.FeatureBlocks ??= FeatureBlockNames.Format(_trainer.EnabledFeatureBlocks);
 
-                        Console.WriteLine(
+                        LogProgress(
                             $"[TrainAI] Starting model {modelIndex}/{totalRuns} (seed {model.Seed}, {model.Objective}, offset: {model.MarketOffsetMode}, blind: {model.MarketBlind}, layers: {model.Layers}, units: {model.Units}, dropout: {model.Dropout}, lr: {model.LearningRate}).");
 
                         var result = _trainer.Train(
@@ -689,7 +776,7 @@ namespace HorseRacingML.Controllers
                         var devMarket = ComputeMarketMetrics(result.ValidationExamples);
                         double devMarketLogLoss = devMarket.RunnerLogLoss;
                         double devMarketBrier = devMarket.Brier;
-                        var devModelMetrics = ComputePricedRaceMetrics(result);
+                        var devModelMetrics = ComputeFinalPricedRaceMetrics(result);
                         bool isRaceSoftmax = string.Equals(result.Objective, "RaceSoftmax", StringComparison.OrdinalIgnoreCase);
 
                         // The fair baseline uses the same no-vig probabilities the
@@ -810,18 +897,18 @@ namespace HorseRacingML.Controllers
                         var blendText = devBlend is not null && devFairMarket is not null
                             ? $"blend race LL {devBlend.Metrics.RaceLogLoss:F4} (a={devBlend.ModelWeight:F2}, b={devBlend.MarketWeight:F2}) vs fair market {devFairMarket.Metrics.RaceLogLoss:F4}"
                             : "blend not fitted";
-                        Console.WriteLine(
+                        LogProgress(
                             $"[TrainAI] Model {modelIndex}: dev race LL {devModelMetrics.RaceLogLoss:F4} vs fair market {devFairMarketRaw?.RaceLogLoss:F4}, SP market {devMarket.RaceLogLoss:F4}; dev top1 {devModelMetrics.Top1Accuracy:P2} vs fair {devFairMarketRaw?.Top1Accuracy:P2} and SP {devMarket.Top1Accuracy:P2}; dev top3 {devModelMetrics.Top3Accuracy:P2} vs SP {devMarket.Top3Accuracy:P2}; dev Brier {result.ValidationBrier:F4}; temperature {result.ValidationTemperature:F2}, best epoch {result.BestEpoch}. {blendText}. Priced subset: acc {devPriced.Accuracy:P2}, log loss {devPriced.LogLoss:F4}, Brier {devPriced.Brier:F4} over {devPriced.RaceCount} races.");
 
                         if (result.ValidationExamples.Count == 0)
                         {
-                            Console.WriteLine("[TrainAI] No dev examples were produced; refusing to select this model.");
+                            LogProgress("[TrainAI] No dev examples were produced; refusing to select this model.");
                             continue;
                         }
 
                         if (!passedMarketGate)
                         {
-                            Console.WriteLine(isRaceSoftmax
+                            LogProgress(isRaceSoftmax
                                 ? "[TrainAI] Dev race log loss did not beat the raw no-vig market baseline; model is recorded as MarketRejected and is not eligible for activation."
                                 : "[TrainAI] Dev Brier did not beat the dev closing market baseline; model is recorded as MarketRejected and is not eligible for activation.");
                             continue;
@@ -850,7 +937,7 @@ namespace HorseRacingML.Controllers
                             bestSelectionScore = selectionScore;
                             bestDevMarketLogLoss = devMarketLogLoss;
                             bestDevMarketBrier = devMarketBrier;
-                            Console.WriteLine(isRaceSoftmax
+                            LogProgress(isRaceSoftmax
                                 ? $"[TrainAI] Model {modelIndex} is the best dev model so far (race LL {bestSelectionScore:F4} vs fair {devFairMarketRaw?.RaceLogLoss:F4})."
                                 : $"[TrainAI] Model {modelIndex} is the best dev model so far (Brier {bestSelectionScore:F4} vs market {bestDevMarketBrier:F4}).");
                         }
@@ -859,7 +946,7 @@ namespace HorseRacingML.Controllers
 
                 if (bestModel is null || bestResult is null)
                 {
-                    Console.WriteLine("[TrainAI] No model passed the dev gates; existing weights were left unchanged.");
+                    LogProgress("[TrainAI] No model passed the dev gates; existing weights were left unchanged.");
                 }
                 else
                 {
@@ -873,7 +960,7 @@ namespace HorseRacingML.Controllers
 
                     HyperparameterTrainer.TrainingResult TrainSingleFinal()
                     {
-                        return _trainer.Train(
+                        var trained = _trainer.Train(
                             bestModel,
                             0,
                             1,
@@ -885,6 +972,9 @@ namespace HorseRacingML.Controllers
                             blendMarketWeight: bestBlend?.MarketWeight ?? 0d,
                             activateModel: true,
                             cancellationToken: cancellationToken);
+                        // Apply the artifact's live probability exponent so the
+                        // test report and simulator snapshot match deployed odds.
+                        return HyperparameterTrainer.ApplyFinalProbabilityExponent(trained);
                     }
 
                     HyperparameterTrainer.TrainingResult testResult;
@@ -905,10 +995,57 @@ namespace HorseRacingML.Controllers
                     }
                     else
                     {
-                        var selected = candidates
+                        // Greedy forward selection on dev: start from the
+                        // best singleton and add a candidate only when the
+                        // geometric-mean ensemble's priced dev race log loss
+                        // strictly improves. Standalone rank alone is not
+                        // evidence that a member helps the deployed ensemble.
+                        var seedCandidate = candidates
                             .OrderBy(candidate => candidate.SelectionScore)
-                            .Take(_ensembleSize)
-                            .ToList();
+                            .First();
+                        var selected = new List<ModelCandidate> { seedCandidate };
+                        var currentEnsembleMetrics = ComputeFinalPricedRaceMetrics(seedCandidate.Result);
+                        while (selected.Count < _ensembleSize)
+                        {
+                            ModelCandidate? bestAddition = null;
+                            RaceEvaluationMetrics? bestAdditionMetrics = null;
+                            foreach (var poolCandidate in candidates)
+                            {
+                                if (selected.Contains(poolCandidate))
+                                {
+                                    continue;
+                                }
+
+                                var trialPredictions = selected
+                                    .Select(member => member.Result.ValidationPredictions)
+                                    .Append(poolCandidate.Result.ValidationPredictions)
+                                    .ToList();
+                                var trialMetrics = ComputePricedRaceMetrics(
+                                    CombineEnsemblePredictions(
+                                        trialPredictions,
+                                        seedCandidate.Result.ValidationRaceIds),
+                                    seedCandidate.Result.ValidationLabels,
+                                    seedCandidate.Result.ValidationRaceIds,
+                                    seedCandidate.Result.ValidationExamples);
+                                if (trialMetrics.RaceLogLoss < currentEnsembleMetrics.RaceLogLoss - 1e-6 &&
+                                    (bestAdditionMetrics is null ||
+                                     trialMetrics.RaceLogLoss < bestAdditionMetrics.RaceLogLoss))
+                                {
+                                    bestAddition = poolCandidate;
+                                    bestAdditionMetrics = trialMetrics;
+                                }
+                            }
+
+                            if (bestAddition is null || bestAdditionMetrics is null)
+                            {
+                                break;
+                            }
+
+                            LogProgress(
+                                $"[TrainAI] Greedy ensemble: adding seed {bestAddition.Model.Seed} improves dev race LL {currentEnsembleMetrics.RaceLogLoss:F4} -> {bestAdditionMetrics.RaceLogLoss:F4}.");
+                            selected.Add(bestAddition);
+                            currentEnsembleMetrics = bestAdditionMetrics;
+                        }
                         var memberResults = new List<HyperparameterTrainer.TrainingResult>();
                         var memberModels = new List<TrainedModel>();
                         var devMemberPredictions = selected
@@ -988,7 +1125,7 @@ namespace HorseRacingML.Controllers
                                 .ToList();
                             var candidateMetrics = RaceMetrics.Compute(
                                 blindDevReference.ValidationRaceIds,
-                                RaceMetrics.AverageLogProbabilities(
+                                CombineEnsemblePredictions(
                                     candidatePredictions,
                                     blindDevReference.ValidationRaceIds),
                                 blindDevReference.ValidationLabels);
@@ -997,25 +1134,25 @@ namespace HorseRacingML.Controllers
                             {
                                 baselineMetrics = RaceMetrics.Compute(
                                     blindDevReference.ValidationRaceIds,
-                                    RaceMetrics.AverageLogProbabilities(
+                                    CombineEnsemblePredictions(
                                         devMemberPredictions,
                                         blindDevReference.ValidationRaceIds),
                                     blindDevReference.ValidationLabels);
                             }
 
                             bool improvesEnsemble = baselineMetrics is null ||
-                                (candidateMetrics.RaceLogLoss <= baselineMetrics.RaceLogLoss + 0.005 &&
+                                (candidateMetrics.RaceLogLoss < baselineMetrics.RaceLogLoss - 1e-6 &&
                                  candidateMetrics.RunnerLogLoss <= baselineMetrics.RunnerLogLoss + 0.001);
                             if (!improvesEnsemble)
                             {
-                                Console.WriteLine(
+                                LogProgress(
                                     $"[TrainAI] Skipping market-blind member {blindIndex + 1}: dev race LL {blindDev.ValidationRaceLogLoss:F4}; " +
                                     $"ensemble race LL {candidateMetrics.RaceLogLoss:F4} vs {baselineMetrics!.RaceLogLoss:F4}, " +
                                     $"runner LL {candidateMetrics.RunnerLogLoss:F4} vs {baselineMetrics.RunnerLogLoss:F4}.");
                                 continue;
                             }
 
-                            Console.WriteLine(
+                            LogProgress(
                                 $"[TrainAI] Keeping market-blind member {blindIndex + 1}: standalone dev race LL {blindDev.ValidationRaceLogLoss:F4}, " +
                                 $"ensemble race LL {candidateMetrics.RaceLogLoss:F4} (baseline {baselineMetrics?.RaceLogLoss:F4}), " +
                                 $"runner LL {candidateMetrics.RunnerLogLoss:F4} (baseline {baselineMetrics?.RunnerLogLoss:F4}).");
@@ -1037,7 +1174,7 @@ namespace HorseRacingML.Controllers
                                 continue;
                             }
 
-                            Console.WriteLine(
+                            LogProgress(
                                 $"[TrainAI] Added market-blind member {blindIndex + 1}: dev race LL {blindDev.ValidationRaceLogLoss:F4}, test race LL {RaceMetrics.Compute(blindTest.ValidationRaceIds, blindTest.ValidationPredictions, blindTest.ValidationLabels).RaceLogLoss:F4}.");
                             memberResults.Add(blindTest);
                             memberModels.Add(blindTest.Model);
@@ -1066,10 +1203,34 @@ namespace HorseRacingML.Controllers
                                     devLightGbmPredictions,
                                     referenceResult.ValidationLabels);
 
-                                if (devLightGbmMetrics.RaceLogLoss >
+                                // Incremental gate: LightGBM is added only if
+                                // it improves the actual ensemble on dev, not
+                                // merely because its standalone loss is close.
+                                var baselineEnsembleMetrics = RaceMetrics.Compute(
+                                    referenceResult.ValidationRaceIds,
+                                    CombineEnsemblePredictions(
+                                        devMemberPredictions,
+                                        referenceResult.ValidationRaceIds),
+                                    referenceResult.ValidationLabels);
+                                var candidateEnsembleMetrics = RaceMetrics.Compute(
+                                    referenceResult.ValidationRaceIds,
+                                    CombineEnsemblePredictions(
+                                        devMemberPredictions.Append(devLightGbmPredictions).ToList(),
+                                        referenceResult.ValidationRaceIds),
+                                    referenceResult.ValidationLabels);
+                                bool improvesEnsemble =
+                                    candidateEnsembleMetrics.RaceLogLoss < baselineEnsembleMetrics.RaceLogLoss - 1e-6 &&
+                                    candidateEnsembleMetrics.RunnerLogLoss <= baselineEnsembleMetrics.RunnerLogLoss + 0.001;
+
+                                if (!improvesEnsemble)
+                                {
+                                    LogProgress(
+                                        $"[TrainAI] Skipping LightGBM member: ensemble dev race LL {candidateEnsembleMetrics.RaceLogLoss:F4} does not improve on {baselineEnsembleMetrics.RaceLogLoss:F4}.");
+                                }
+                                else if (devLightGbmMetrics.RaceLogLoss >
                                     bestResult.ValidationRaceLogLoss + 0.10)
                                 {
-                                    Console.WriteLine(
+                                    LogProgress(
                                         $"[TrainAI] Skipping LightGBM member: dev race LL {devLightGbmMetrics.RaceLogLoss:F4} is too far behind {bestResult.ValidationRaceLogLoss:F4}.");
                                 }
                                 else
@@ -1159,20 +1320,19 @@ namespace HorseRacingML.Controllers
                                     devMemberPredictions.Add(devLightGbmPredictions);
                                     memberResults.Add(lightGbmResult);
                                     memberModels.Add(lightGbmMember);
-                                    Console.WriteLine(
+                                    LogProgress(
                                         $"[TrainAI] Added LightGBM member: dev race LL {devLightGbmMetrics.RaceLogLoss:F4}, file {lightGbmFileName}.");
                                 }
                             }
                             catch (Exception ex)
                             {
-                                Console.WriteLine(
-                                    $"[TrainAI] LightGBM member failed and will be skipped: {ex.Message}");
+                                _logger.LogWarning(ex, "[TrainAI] LightGBM member failed and will be skipped.");
                             }
                         }
 
                         if (memberModels.Count < 2)
                         {
-                            Console.WriteLine("[TrainAI] Not enough members for a seed ensemble; persisting a single model instead.");
+                            LogProgress("[TrainAI] Not enough members for a seed ensemble; persisting a single model instead.");
                             testResult = TrainSingleFinal();
                         }
                         else
@@ -1181,7 +1341,7 @@ namespace HorseRacingML.Controllers
                             var memberPredictions = memberResults
                                 .Select(result => result.ValidationPredictions)
                                 .ToList();
-                            var ensemblePredictions = RaceMetrics.AverageLogProbabilities(
+                            var ensemblePredictions = CombineEnsemblePredictions(
                                 memberPredictions,
                                 first.ValidationRaceIds);
                             var ensembleMetrics = RaceMetrics.Compute(
@@ -1194,13 +1354,24 @@ namespace HorseRacingML.Controllers
                             // just retrained.
                             var devReference = selected[0].Result;
                             ensembleDevMetrics = ComputePricedRaceMetrics(
-                                RaceMetrics.AverageLogProbabilities(
+                                CombineEnsemblePredictions(
                                     devMemberPredictions,
                                     devReference.ValidationRaceIds),
                                 devReference.ValidationLabels,
                                 devReference.ValidationRaceIds,
                                 devReference.ValidationExamples);
 
+                            var bestSingletonDevMetrics = ComputeFinalPricedRaceMetrics(bestResult);
+                            if (ensembleDevMetrics.RaceLogLoss >=
+                                bestSingletonDevMetrics.RaceLogLoss - 1e-9)
+                            {
+                                LogProgress(
+                                    $"[TrainAI] Ensemble dev race LL {ensembleDevMetrics.RaceLogLoss:F4} does not beat the best singleton {bestSingletonDevMetrics.RaceLogLoss:F4}; persisting the single model instead.");
+                                ensembleDevMetrics = null;
+                                testResult = TrainSingleFinal();
+                            }
+                            else
+                            {
                             // The top-level object is a container only. It must
                             // not be one of the members: a member list that
                             // contains the top-level object would create a
@@ -1216,10 +1387,14 @@ namespace HorseRacingML.Controllers
                                 MarketBlind = false,
                                 BlendModelWeight = 1f,
                                 BlendMarketWeight = 0f,
+                                AuxiliaryWinLossWeight = memberModels[0].AuxiliaryWinLossWeight,
+                                AuxiliaryFinishLossWeight = memberModels[0].AuxiliaryFinishLossWeight,
+                                AuxiliaryPlaceLossWeight = memberModels[0].AuxiliaryPlaceLossWeight,
                                 NormalizationMode = memberModels[0].NormalizationMode,
                                 Metadata = memberModels[0].Metadata,
                                 Normalization = memberModels[0].Normalization,
                                 Members = memberModels,
+                                EnsembleCombination = _ensembleCombination,
                                 TrainedUtc = DateTime.UtcNow
                             };
                             ensemble.FeatureSchemaHash = ModelArtifactStore.ComputeFeatureSchemaHash(ensemble.Metadata);
@@ -1245,6 +1420,7 @@ namespace HorseRacingML.Controllers
                                 Objective = first.Objective,
                                 AuxiliaryWinLossWeight = first.AuxiliaryWinLossWeight,
                                 AuxiliaryFinishLossWeight = first.AuxiliaryFinishLossWeight,
+                                AuxiliaryPlaceLossWeight = first.AuxiliaryPlaceLossWeight,
                                 BestEpoch = first.BestEpoch,
                                 MarketOffsetScale = first.MarketOffsetScale,
                                 MarketOffsetMode = first.MarketOffsetMode,
@@ -1263,8 +1439,52 @@ namespace HorseRacingML.Controllers
                                 FeatureSchemaHash = ensemble.FeatureSchemaHash
                             };
 
-                            Console.WriteLine(
-                                $"[TrainAI] Persisted a {ensembleMemberCount}-member seed ensemble (artifact {ensembleArtifact.FileName}).");
+                            var testMemberPredictions = memberResults
+                                .Select(result => result.ValidationPredictions)
+                                .ToList();
+                            var geometricDevMetrics = ComputePricedRaceMetrics(
+                                ApplyFinalEnsembleExponent(
+                                    RaceMetrics.AverageLogProbabilities(
+                                        devMemberPredictions,
+                                        devReference.ValidationRaceIds),
+                                    devReference.ValidationRaceIds),
+                                devReference.ValidationLabels,
+                                devReference.ValidationRaceIds,
+                                devReference.ValidationExamples);
+                            var arithmeticDevMetrics = ComputePricedRaceMetrics(
+                                ApplyFinalEnsembleExponent(
+                                    RaceMetrics.AverageProbabilities(
+                                        devMemberPredictions,
+                                        devReference.ValidationRaceIds),
+                                    devReference.ValidationRaceIds),
+                                devReference.ValidationLabels,
+                                devReference.ValidationRaceIds,
+                                devReference.ValidationExamples);
+                            var geometricTestMetrics = ComputePricedRaceMetrics(
+                                ApplyFinalEnsembleExponent(
+                                    RaceMetrics.AverageLogProbabilities(
+                                        testMemberPredictions,
+                                        first.ValidationRaceIds),
+                                    first.ValidationRaceIds),
+                                first.ValidationLabels,
+                                first.ValidationRaceIds,
+                                first.ValidationExamples);
+                            var arithmeticTestMetrics = ComputePricedRaceMetrics(
+                                ApplyFinalEnsembleExponent(
+                                    RaceMetrics.AverageProbabilities(
+                                        testMemberPredictions,
+                                        first.ValidationRaceIds),
+                                    first.ValidationRaceIds),
+                                first.ValidationLabels,
+                                first.ValidationRaceIds,
+                                first.ValidationExamples);
+                            LogProgress(
+                                $"[TrainAI] Ensemble combination comparison (priced): dev geometric race LL {geometricDevMetrics.RaceLogLoss:F6} top1 {geometricDevMetrics.Top1Accuracy:P2} top3 {geometricDevMetrics.Top3Accuracy:P2} vs arithmetic race LL {arithmeticDevMetrics.RaceLogLoss:F6} top1 {arithmeticDevMetrics.Top1Accuracy:P2} top3 {arithmeticDevMetrics.Top3Accuracy:P2}; " +
+                                $"test geometric race LL {geometricTestMetrics.RaceLogLoss:F6} top1 {geometricTestMetrics.Top1Accuracy:P2} top3 {geometricTestMetrics.Top3Accuracy:P2} vs arithmetic race LL {arithmeticTestMetrics.RaceLogLoss:F6} top1 {arithmeticTestMetrics.Top1Accuracy:P2} top3 {arithmeticTestMetrics.Top3Accuracy:P2}.");
+
+                            LogProgress(
+                                $"[TrainAI] Persisted a {ensembleMemberCount}-member seed ensemble ({_ensembleCombination} combination, artifact {ensembleArtifact.FileName}).");
+                            }
                         }
                     }
 
@@ -1300,7 +1520,7 @@ namespace HorseRacingML.Controllers
                     }
 
                     var bestDevMarket = ComputeMarketMetrics(bestResult.ValidationExamples);
-                    var bestDevModelMetrics = ComputePricedRaceMetrics(bestResult);
+                    var bestDevModelMetrics = ComputeFinalPricedRaceMetrics(bestResult);
 
                     var finalRow = CloneParameter(bestModel, bestModel.Seed ?? _seed);
                     finalRow.RunDate = DateTime.UtcNow;
@@ -1413,13 +1633,12 @@ namespace HorseRacingML.Controllers
                             testRaceIds.Count,
                             "Train AI test window");
                         _simulatorStore.Set(snapshot);
-                        Console.WriteLine(
+                        LogProgress(
                             $"[TrainAI] Betting simulator snapshot prepared: {snapshot.Summary.ValidationRaceCount} races, {snapshot.Summary.RunnerCount} runners. Filters can now be applied without retraining.");
                     }
                     catch (Exception ex)
                     {
-                        Console.WriteLine(
-                            $"[TrainAI] Could not prepare the betting simulator snapshot: {ex.Message}");
+                        _logger.LogWarning(ex, "[TrainAI] Could not prepare the betting simulator snapshot.");
                     }
 
                     var testPriced = HyperparameterTrainer.ComputePricedSubsetMetrics(testResult);
@@ -1427,12 +1646,13 @@ namespace HorseRacingML.Controllers
                         ? $" Test blend LL {testBlend.LogLoss:F4} vs fair market {testFairMarket.LogLoss:F4}."
                         : string.Empty;
                     var reportedDevMetrics = ensembleDevMetrics ?? bestDevModelMetrics;
-                    Console.WriteLine(
+                    LogProgress(
                         $"[TrainAI] Persisted the best model ({bestModel.Layers} layers, {bestModel.Units} units, {testResult.Objective}, offset {testResult.MarketOffsetMode}, blind {testResult.MarketBlind}, members {ensembleMemberCount}) trained on {trainDevRaceIds.Count} races. Dev race LL: {reportedDevMetrics.RaceLogLoss:F4} (fair {bestFairMarket?.Metrics.RaceLogLoss:F4}, SP {bestDevMarket.RaceLogLoss:F4}); Test race LL: {testModelMetrics.RaceLogLoss:F4} (fair {testFairMarket?.RaceLogLoss:F4}, SP {testMarket.RaceLogLoss:F4}); Test top1 {testModelMetrics.Top1Accuracy:P2} vs SP {testMarket.Top1Accuracy:P2}; Test top3 {testModelMetrics.Top3Accuracy:P2} vs SP {testMarket.Top3Accuracy:P2}; Test Brier: {testModelMetrics.Brier:F4} (SP {testMarketBrier:F4}).{blendReport} Test priced subset: acc {testPriced.Accuracy:P2}, loss {testPriced.LogLoss:F4}, Brier {testPriced.Brier:F4} over {testPriced.RaceCount} races.");
+                    LastTrainingRunSucceeded = true;
                 }
 
                 _logger.LogInformation("Train AI finished.");
-                Console.WriteLine("[TrainAI] Training run finished.");
+                LogProgress("[TrainAI] Training run finished.");
             });
 
             return RedirectToAction("Index", "Home");
@@ -1452,7 +1672,7 @@ namespace HorseRacingML.Controllers
 
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> TestAI(AITestResultViewModel request)
+        public async Task<IActionResult> TestAI(AITestResultViewModel request, CancellationToken cancellationToken = default)
         {
             int months = request.SelectedValidationMonths;
             if (months <= 0)
@@ -1511,7 +1731,8 @@ namespace HorseRacingML.Controllers
                 includeIdentifiers: true,
                 requireMarketPrice: !_keepUnpricedRunners,
                 metadataRaceIds: trainingSet,
-                marketBlind: savedParameter.MarketBlind);
+                marketBlind: savedParameter.MarketBlind,
+                cancellationToken: cancellationToken);
             if (dataset.TrainingRaces.Count == 0 || dataset.ValidationRaces.Count == 0)
             {
                 viewModel.Message = "The priced training or validation dataset was empty after preparation.";
@@ -1555,6 +1776,9 @@ namespace HorseRacingML.Controllers
                 savedParameter.Objective,
                 "RaceSoftmax",
                 StringComparison.OrdinalIgnoreCase);
+            // The request-abort token reaches the trainer itself (checked
+            // between batches), so disconnecting the browser stops the
+            // retrain instead of leaving it running to completion.
             var result = await Task.Run(() =>
             {
                 HyperparameterTrainer.TrainingResult TrainMember(int seed)
@@ -1570,12 +1794,14 @@ namespace HorseRacingML.Controllers
                         temperatureOverride: temperatureOverride,
                         earlyStopOnValidation: false,
                         blendModelWeight: savedParameter.BlendModelWeight ?? 1d,
-                        blendMarketWeight: savedParameter.BlendMarketWeight ?? 0d);
+                        blendMarketWeight: savedParameter.BlendMarketWeight ?? 0d,
+                        cancellationToken: cancellationToken);
                 }
 
                 if (savedEnsembleSize <= 1 || !savedIsRaceSoftmax)
                 {
-                    return TrainMember(savedParameter.Seed ?? _seed);
+                    return HyperparameterTrainer.ApplyFinalProbabilityExponent(
+                        TrainMember(savedParameter.Seed ?? _seed));
                 }
 
                 var memberResults = new List<HyperparameterTrainer.TrainingResult>();
@@ -1590,13 +1816,16 @@ namespace HorseRacingML.Controllers
 
                 if (memberResults.Count <= 1)
                 {
-                    return memberResults.FirstOrDefault() ?? TrainMember(savedParameter.Seed ?? _seed);
+                    return HyperparameterTrainer.ApplyFinalProbabilityExponent(
+                        memberResults.FirstOrDefault() ?? TrainMember(savedParameter.Seed ?? _seed));
                 }
 
                 var first = memberResults[0];
-                var predictions = RaceMetrics.AverageLogProbabilities(
+                var predictions = CombineEnsemblePredictions(
                     memberResults.Select(member => member.ValidationPredictions).ToList(),
                     first.ValidationRaceIds);
+                // CombineEnsemblePredictions applies the top-level ensemble
+                // exponent once after combining the raw member predictions.
                 var metrics = RaceMetrics.Compute(
                     first.ValidationRaceIds,
                     predictions,
@@ -1617,6 +1846,7 @@ namespace HorseRacingML.Controllers
                     Objective = first.Objective,
                     AuxiliaryWinLossWeight = first.AuxiliaryWinLossWeight,
                     AuxiliaryFinishLossWeight = first.AuxiliaryFinishLossWeight,
+                    AuxiliaryPlaceLossWeight = first.AuxiliaryPlaceLossWeight,
                     BestEpoch = first.BestEpoch,
                     MarketOffsetScale = first.MarketOffsetScale,
                     MarketOffsetMode = first.MarketOffsetMode,
@@ -2129,33 +2359,96 @@ namespace HorseRacingML.Controllers
             public double SelectionScore { get; init; }
         }
 
+        // Result-only fields excluded when cloning a template row for a new
+        // seed/run. Everything else (including fields added to MLParameter
+        // in future) is copied, so a new template field cannot be silently
+        // dropped the way the old hand-maintained copy risked. A unit test
+        // pins that copied + excluded fields cover every MLParameter property.
+        private static readonly HashSet<string> CloneExcludedFields = new(StringComparer.Ordinal)
+        {
+            nameof(MLParameter.Id),
+            nameof(MLParameter.TrainAccuracy),
+            nameof(MLParameter.ValidationAccuracy),
+            nameof(MLParameter.ValidationLoss),
+            nameof(MLParameter.TrainLoss),
+            nameof(MLParameter.TrainBrier),
+            nameof(MLParameter.ValidationBrier),
+            nameof(MLParameter.BestEpoch),
+            nameof(MLParameter.MarketOffsetScale),
+            nameof(MLParameter.TrainingStartDate),
+            nameof(MLParameter.TrainingEndDate),
+            nameof(MLParameter.DevStartDate),
+            nameof(MLParameter.DevEndDate),
+            nameof(MLParameter.TestStartDate),
+            nameof(MLParameter.TestEndDate),
+            nameof(MLParameter.TrainingRaceCount),
+            nameof(MLParameter.DevRaceCount),
+            nameof(MLParameter.TestRaceCount),
+            nameof(MLParameter.TrainingRowCount),
+            nameof(MLParameter.DevRowCount),
+            nameof(MLParameter.TestRowCount),
+            nameof(MLParameter.DevAccuracy),
+            nameof(MLParameter.DevLoss),
+            nameof(MLParameter.DevBrier),
+            nameof(MLParameter.DevRaceLogLoss),
+            nameof(MLParameter.DevTop3Accuracy),
+            nameof(MLParameter.DevMarketRaceLogLoss),
+            nameof(MLParameter.DevMarketTop1Accuracy),
+            nameof(MLParameter.DevMarketTop3Accuracy),
+            nameof(MLParameter.DevTemperature),
+            nameof(MLParameter.DevMarketLogLoss),
+            nameof(MLParameter.DevMarketBrier),
+            nameof(MLParameter.DevFairMarketLogLoss),
+            nameof(MLParameter.DevFairMarketBrier),
+            nameof(MLParameter.DevBlendLogLoss),
+            nameof(MLParameter.DevBlendBrier),
+            nameof(MLParameter.DevBlendRaceLogLoss),
+            nameof(MLParameter.TestAccuracy),
+            nameof(MLParameter.TestLoss),
+            nameof(MLParameter.TestBrier),
+            nameof(MLParameter.TestRaceLogLoss),
+            nameof(MLParameter.TestTop3Accuracy),
+            nameof(MLParameter.TestMarketRaceLogLoss),
+            nameof(MLParameter.TestMarketTop1Accuracy),
+            nameof(MLParameter.TestMarketTop3Accuracy),
+            nameof(MLParameter.TestTemperature),
+            nameof(MLParameter.TestMarketLogLoss),
+            nameof(MLParameter.TestMarketBrier),
+            nameof(MLParameter.TestFairMarketLogLoss),
+            nameof(MLParameter.TestFairMarketBrier),
+            nameof(MLParameter.TestBlendLogLoss),
+            nameof(MLParameter.TestBlendBrier),
+            nameof(MLParameter.TestBlendRaceLogLoss),
+            nameof(MLParameter.SelectedOn),
+            nameof(MLParameter.ModelArtifact),
+            nameof(MLParameter.ModelHash),
+            nameof(MLParameter.FeatureSchemaHash),
+            nameof(MLParameter.EnsembleSize),
+            nameof(MLParameter.IsActive),
+            nameof(MLParameter.ExperimentKey),
+            nameof(MLParameter.DroppedFeatures),
+            nameof(MLParameter.FeatureKeyCount),
+            nameof(MLParameter.FeatureCount),
+        };
+
         private static MLParameter CloneParameter(MLParameter source, int seed)
         {
-            return new MLParameter
+            var clone = new MLParameter();
+            foreach (var property in typeof(MLParameter).GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
-                RunDate = source.RunDate,
-                EarliestTrainingDate = source.EarliestTrainingDate,
-                Units = source.Units,
-                Dropout = source.Dropout,
-                Layers = source.Layers,
-                LearningRate = source.LearningRate,
-                Epochs = source.Epochs,
-                BatchSize = source.BatchSize,
-                Folds = source.Folds,
-                Fold = source.Fold,
-                Objective = source.Objective,
-                MarketOffsetMode = source.MarketOffsetMode,
-                MarketBlind = source.MarketBlind,
-                BlendModelWeight = source.BlendModelWeight,
-                BlendMarketWeight = source.BlendMarketWeight,
-                NormalizationMode = source.NormalizationMode,
-                FeatureBlocks = source.FeatureBlocks,
-                RaceBatchSize = source.RaceBatchSize,
-                WinRateAlpha = source.WinRateAlpha,
-                WinRateBeta = source.WinRateBeta,
-                Seed = seed
-            };
+                if (!property.CanWrite || CloneExcludedFields.Contains(property.Name))
+                {
+                    continue;
+                }
+
+                property.SetValue(clone, property.GetValue(source));
+            }
+
+            clone.Seed = seed;
+            return clone;
         }
+
+        internal static IReadOnlySet<string> CloneExcludedFieldNames => CloneExcludedFields;
 
         private static RaceEvaluationMetrics ComputePricedRaceMetrics(
             HyperparameterTrainer.TrainingResult result)

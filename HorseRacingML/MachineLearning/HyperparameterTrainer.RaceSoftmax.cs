@@ -24,9 +24,30 @@ namespace HorseRacingML.ML
             public float[] SampleWeights = Array.Empty<float>();
             public float[] FinishTargets = Array.Empty<float>();
             public float[] FinishMask = Array.Empty<float>();
+            public float[] PlaceTargets = Array.Empty<float>();
             public int[] FlatIndices = Array.Empty<int>();
             public int RaceCount;
             public int MaxRunners;
+        }
+
+        /// <summary>
+        /// Features for one split normalised and clamped once instead of being
+        /// recomputed for every epoch, batch and validation pass. Rows stay in
+        /// chronological race order and each race occupies a contiguous slice.
+        /// </summary>
+        private sealed class NormalizedRaceSet
+        {
+            public int RaceCount;
+            public int FeatureCount;
+            public int[] RunnerCounts = Array.Empty<int>();
+            public int[] RunnerStarts = Array.Empty<int>();
+            public float[] Features = Array.Empty<float>();
+            public float[] Labels = Array.Empty<float>();
+            public float[] MarketOffsets = Array.Empty<float>();
+            public float[] FinishTargets = Array.Empty<float>();
+            public float[] FinishMask = Array.Empty<float>();
+            public float[] PlaceTargets = Array.Empty<float>();
+            public float[] RaceWeights = Array.Empty<float>();
         }
 
         /// <summary>
@@ -45,7 +66,8 @@ namespace HorseRacingML.ML
             double blendModelWeight,
             double blendMarketWeight,
             bool activateModel = false,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            IReadOnlyCollection<int>? checkpointEpochs = null)
         {
             var gpus = tf.config.list_physical_devices("GPU");
             if (gpus.Length > 0)
@@ -89,18 +111,61 @@ namespace HorseRacingML.ML
             var valLabels = valExamples.Select(r => r.Label).ToArray();
             var trainRaceIds = trainExamples.Select(r => r.RaceId).ToArray();
             var valRaceIds = valExamples.Select(r => r.RaceId).ToArray();
-            var trainFlatStarts = BuildFlatStarts(trainRaces);
-            var valFlatStarts = BuildFlatStarts(valRaces);
+            int raceBatchSize = Math.Max(1, param.RaceBatchSize ?? _raceBatchSize);
+            int evalRaceBatchSize = Math.Max(64, raceBatchSize);
+            DateTime recencyReferenceDate = trainRaces.Count > 0
+                ? trainRaces.Max(race => race.RaceDate)
+                : default;
+            bool hasValidation = valRaces.Count > 0 && valLabels.Length > 0;
 
             ComputeNormalization(
-                trainExamples,
+                trainRaces,
                 featureCount,
                 featureIndices,
                 out var means,
                 out var stdDevs);
 
+            var trainNormalized = BuildNormalizedRaceSet(
+                trainRaces,
+                featureCount,
+                featureIndices,
+                means,
+                stdDevs,
+                useLogProbOffset,
+                recencyReferenceDate,
+                _recencyHalfLifeDays,
+                marketFeatureMask);
+            List<RaceBatchData> valEvalBatches;
+            if (hasValidation)
+            {
+                var valNormalized = BuildNormalizedRaceSet(
+                    valRaces,
+                    featureCount,
+                    featureIndices,
+                    means,
+                    stdDevs,
+                    useLogProbOffset,
+                    default,
+                    0d,
+                    marketFeatureMask);
+                valEvalBatches = BuildEvalBatches(valNormalized, evalRaceBatchSize);
+            }
+            else
+            {
+                valEvalBatches = new List<RaceBatchData>();
+            }
+
             var graph = tf.Graph().as_default();
-            try { tf.set_random_seed(seed); } catch { }
+            // Reset scoped to this method: runs on failure paths too, which
+            // previously skipped the reset and leaked graph memory. Declared
+            // before the session so it is disposed after it.
+            using var graphReset = new DefaultGraphReset();
+            try { tf.set_random_seed(seed); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(
+                    $"[train] set_random_seed({seed}) failed; this run will not be reproducible: {ex.Message}");
+            }
             var x = tf.placeholder(tf.float32, shape: new TensorShape(-1, featureCount), name: "x");
             var y = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "y");
             var market = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "market");
@@ -108,6 +173,7 @@ namespace HorseRacingML.ML
             var sampleWeight = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "sampleWeight");
             var finishTarget = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "finishTarget");
             var finishMask = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "finishMask");
+            var placeTarget = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "placeTarget");
             var batchShape = tf.placeholder(tf.int32, shape: new TensorShape(2), name: "batchShape");
 
             Tensor hidden = x;
@@ -147,12 +213,16 @@ namespace HorseRacingML.ML
             // the trunk and the race-softmax output layer.
             float auxWinWeight = _auxiliaryWinLossWeight;
             float auxFinishWeight = _auxiliaryFinishLossWeight;
+            float auxPlaceWeight = _auxiliaryPlaceLossWeight;
             ResourceVariable? wAuxWin = null;
             ResourceVariable? bAuxWin = null;
             ResourceVariable? wAuxFinish = null;
             ResourceVariable? bAuxFinish = null;
+            ResourceVariable? wAuxPlace = null;
+            ResourceVariable? bAuxPlace = null;
             Tensor auxWinLoss = tf.constant(0f);
             Tensor auxFinishLoss = tf.constant(0f);
+            Tensor auxPlaceLoss = tf.constant(0f);
 
             if (auxWinWeight > 0f)
             {
@@ -209,9 +279,45 @@ namespace HorseRacingML.ML
             var labels = tf.reshape(y, batchShape);
             var sampleWeight2D = tf.reshape(sampleWeight, batchShape);
             var mask2D = tf.reshape(mask, batchShape);
+
+            // Auxiliary top-3 place head: a separate scalar logit per runner,
+            // normalised with a per-race softmax and trained against the
+            // multi-hot placed target (finishing position 1..3). It acts only
+            // as a trunk regulariser and is not persisted for inference.
+            if (auxPlaceWeight > 0f)
+            {
+                float auxStdDev = (float)Math.Sqrt(1.0 / Math.Max(1, inputDim));
+                wAuxPlace = tf.Variable(
+                    tf.random.normal((inputDim, 1), stddev: auxStdDev),
+                    name: "wAuxPlace");
+                bAuxPlace = tf.Variable(tf.zeros(1), name: "bAuxPlace");
+                var auxPlaceLogits = tf.reshape(
+                    tf.matmul(hidden, wAuxPlace) + bAuxPlace,
+                    new object[] { -1 });
+                var auxPlaceLogits2D = tf.reshape(auxPlaceLogits, batchShape);
+                var placeMaskedLogits = auxPlaceLogits2D + (1f - mask2D) * (-1e9f);
+                var placeMaxLogits = tf.reduce_max(placeMaskedLogits, axis: new[] { 1 });
+                var placeShiftedLogits = placeMaskedLogits - tf.expand_dims(placeMaxLogits, 1);
+                var placeLogSumExp = tf.log(tf.reduce_sum(tf.exp(placeShiftedLogits), axis: new[] { 1 }));
+                var placeLogProbabilities =
+                    placeShiftedLogits - tf.expand_dims(placeLogSumExp, 1);
+                var placeLogProbFlat = tf.reshape(placeLogProbabilities, new object[] { -1 });
+                var weightedPlaceTargets = placeTarget * sampleWeight * mask;
+                auxPlaceLoss = -tf.reduce_sum(weightedPlaceTargets * placeLogProbFlat) /
+                               tf.maximum(tf.reduce_sum(weightedPlaceTargets), tf.constant(1f));
+            }
+
             var maskedLogits = logits + (1f - mask2D) * (-1e9f);
-            var softmax = tf.nn.softmax(maskedLogits);
-            var logProbabilities = tf.log(softmax + 1e-9f);
+            // Stable log-softmax (this TensorFlow.NET binding has no
+            // nn.log_softmax op): subtract the per-race max, then the
+            // log-sum-exp. Keeps the winner gradient informative for
+            // extreme longshots whose probabilities would underflow in a
+            // plain softmax + epsilon formulation.
+            var maxLogits = tf.reduce_max(maskedLogits, axis: new[] { 1 });
+            var shiftedLogits = maskedLogits - tf.expand_dims(maxLogits, 1);
+            var logSumExp = tf.log(tf.reduce_sum(tf.exp(shiftedLogits), axis: new[] { 1 }));
+            var logProbabilities = shiftedLogits - tf.expand_dims(logSumExp, 1);
+            var softmax = tf.exp(logProbabilities);
 
             var inferenceLogits = tf.reshape(inferenceFlatLogits, batchShape);
             var inferenceMaskedLogits = inferenceLogits + (1f - mask2D) * (-1e9f);
@@ -220,6 +326,24 @@ namespace HorseRacingML.ML
             var weightedLabels = labels * sampleWeight2D;
             var dataLoss = -tf.reduce_sum(weightedLabels * logProbabilities) /
                            tf.maximum(tf.reduce_sum(weightedLabels), tf.constant(1f));
+
+            // Runner-level BCE on the deployed softmax probabilities (the
+            // same vector that inference serves), averaged within each race
+            // first so large fields do not dominate the auxiliary gradient.
+            // This is separate from the independent sigmoid aux head above:
+            // that head can improve its own loss while leaving the deployed
+            // distribution unchanged.
+            var deployedRunnerLoss2D = -(labels * logProbabilities +
+                                         (1f - labels) *
+                                         tf.log(tf.maximum(1f - softmax, tf.constant(1e-7f))));
+            var runnerCountByRace = tf.reduce_sum(mask2D, axis: new[] { 1 });
+            var safeRunnerCount = tf.maximum(runnerCountByRace, tf.constant(1f));
+            var raceRunnerLoss = tf.reduce_sum(deployedRunnerLoss2D * mask2D, axis: new[] { 1 }) /
+                                 safeRunnerCount;
+            var raceWeightsForRunnerLoss =
+                tf.reduce_sum(sampleWeight2D * mask2D, axis: new[] { 1 }) / safeRunnerCount;
+            var deployedRunnerLoss = tf.reduce_sum(raceRunnerLoss * raceWeightsForRunnerLoss) /
+                                     tf.maximum(tf.reduce_sum(raceWeightsForRunnerLoss), tf.constant(1f));
             var probabilities = tf.reshape(softmax, new object[] { -1 });
             var inferenceProbabilities = tf.reshape(inferenceSoftmax, new object[] { -1 });
 
@@ -245,8 +369,38 @@ namespace HorseRacingML.ML
                 var validRaces = tf.cast(
                     tf.logical_and(winnerCount > 0f, loserCount > 0f),
                     tf.float32);
-                pairwiseLoss = tf.reduce_sum(softplus * validRaces) /
-                               tf.maximum(tf.reduce_sum(validRaces), tf.constant(1f));
+                // Apply the same per-race recency weight as the main loss
+                // (sampleWeight is constant within a race) so the pairwise
+                // term does not silently undo the recency weighting.
+                var pairwiseRaceWeights = validRaces * raceWeightsForRunnerLoss;
+                pairwiseLoss = tf.reduce_sum(softplus * pairwiseRaceWeights) /
+                               tf.maximum(tf.reduce_sum(pairwiseRaceWeights), tf.constant(1f));
+            }
+
+            // Smooth-max winner-versus-strongest-opponent ranking regulariser.
+            // Unlike the mean-loser pairwise term, the log-sum-exp over losers
+            // concentrates on the runner most likely to displace the winner.
+            Tensor smoothMaxLoss = tf.constant(0f);
+            if (_smoothMaxLossWeight > 0f)
+            {
+                var winnerMask2D = labels;
+                var loserMask2D = mask2D * (1f - labels);
+                var winnerCount = tf.reduce_sum(winnerMask2D, axis: new[] { 1 });
+                var loserCount = tf.reduce_sum(loserMask2D, axis: new[] { 1 });
+                var winnerLogitSum = tf.reduce_sum(logits * winnerMask2D, axis: new[] { 1 });
+                var winnerLogit = winnerLogitSum / tf.maximum(winnerCount, tf.constant(1f));
+                var loserMaskedLogits = logits + (1f - loserMask2D) * (-1e9f);
+                var loserSoftmax = tf.nn.softmax(loserMaskedLogits * tf.constant(_smoothMaxScale));
+                var smoothMaxLogit = tf.reduce_sum(loserSoftmax * logits, axis: new[] { 1 });
+                var margin = winnerLogit - smoothMaxLogit;
+                var softplus = tf.maximum(-margin, tf.constant(0f)) +
+                               tf.log(1f + tf.exp(-tf.abs(margin)));
+                var validRaces = tf.cast(
+                    tf.logical_and(winnerCount > 0f, loserCount > 0f),
+                    tf.float32);
+                var smoothMaxRaceWeights = validRaces * raceWeightsForRunnerLoss;
+                smoothMaxLoss = tf.reduce_sum(softplus * smoothMaxRaceWeights) /
+                                tf.maximum(tf.reduce_sum(smoothMaxRaceWeights), tf.constant(1f));
             }
 
             Tensor l2Penalty = tf.constant(0f);
@@ -255,7 +409,9 @@ namespace HorseRacingML.ML
                 l2Penalty += tf.reduce_sum(tf.square(weight));
             }
             l2Penalty += tf.reduce_sum(tf.square(wOut));
-            l2Penalty += tf.square(marketOffsetScale);
+            // The neutral value for the market prior is 1 (use the market
+            // unchanged), not 0 (discard it), so decay toward 1.
+            l2Penalty += tf.square(marketOffsetScale - tf.constant(1f));
             if (wAuxWin is not null)
             {
                 l2Penalty += tf.reduce_sum(tf.square(wAuxWin));
@@ -264,18 +420,31 @@ namespace HorseRacingML.ML
             {
                 l2Penalty += tf.reduce_sum(tf.square(wAuxFinish));
             }
+            if (wAuxPlace is not null)
+            {
+                l2Penalty += tf.reduce_sum(tf.square(wAuxPlace));
+            }
             var totalLoss = dataLoss + (l2Penalty * _l2WeightDecay);
             if (auxWinWeight > 0f)
             {
-                totalLoss = totalLoss + (auxWinWeight * auxWinLoss);
+                totalLoss = totalLoss + (auxWinWeight * auxWinLoss) +
+                            (auxWinWeight * deployedRunnerLoss);
             }
             if (auxFinishWeight > 0f)
             {
                 totalLoss = totalLoss + (auxFinishWeight * auxFinishLoss);
             }
+            if (auxPlaceWeight > 0f)
+            {
+                totalLoss = totalLoss + (auxPlaceWeight * auxPlaceLoss);
+            }
             if (_pairwiseLossWeight > 0f)
             {
                 totalLoss = totalLoss + (_pairwiseLossWeight * pairwiseLoss);
+            }
+            if (_smoothMaxLossWeight > 0f)
+            {
+                totalLoss = totalLoss + (_smoothMaxLossWeight * smoothMaxLoss);
             }
             var optimizer = tf.train.AdamOptimizer((float)param.LearningRate).minimize(totalLoss);
 
@@ -284,13 +453,7 @@ namespace HorseRacingML.ML
             sess.run(tf.global_variables_initializer());
 
             var rnd = new Random(seed);
-            DateTime recencyReferenceDate = trainRaces.Count > 0
-                ? trainRaces.Max(race => race.RaceDate)
-                : default;
-            int raceBatchSize = Math.Max(1, param.RaceBatchSize ?? _raceBatchSize);
-            int evalRaceBatchSize = Math.Max(64, raceBatchSize);
             int epochCount = Math.Max(1, param.Epochs);
-            bool hasValidation = valRaces.Count > 0 && valLabels.Length > 0;
 
             var trainPreds = new float[trainLabels.Length];
             var valPreds = new float[valLabels.Length];
@@ -300,6 +463,81 @@ namespace HorseRacingML.ML
             double validationTemperature = 1.0;
             long batchTicks = 0;
             long runTicks = 0;
+            var checkpoints = new List<EpochCheckpoint>();
+            var checkpointTargets = checkpointEpochs is null
+                ? null
+                : new HashSet<int>(checkpointEpochs);
+
+            TrainedModel CaptureSnapshotModel(float temperature)
+            {
+                var snapshotHiddenLayers = new List<LayerWeights>();
+                foreach (var (weightVar, biasVar) in hiddenWeightVars.Zip(
+                    hiddenBiasVars,
+                    (weightVar, biasVar) => (weightVar, biasVar)))
+                {
+                    snapshotHiddenLayers.Add(new LayerWeights
+                    {
+                        Weights = ToJagged2DArray(sess.run(weightVar)),
+                        Bias = sess.run(biasVar).ToArray<float>()
+                    });
+                }
+
+                var snapshotOutputLayer = new LayerWeights
+                {
+                    Weights = ToJagged2DArray(sess.run(wOut)),
+                    Bias = sess.run(bOut).ToArray<float>()
+                };
+
+                float snapshotOffsetScale = 1f;
+                try
+                {
+                    var scaleArray = sess.run(marketOffsetScale).ToArray<float>();
+                    if (scaleArray.Length > 0 && float.IsFinite(scaleArray[0]))
+                    {
+                        snapshotOffsetScale = scaleArray[0];
+                    }
+                }
+                catch
+                {
+                    snapshotOffsetScale = 1f;
+                }
+
+                var snapshotModel = new TrainedModel
+                {
+                    HiddenLayers = snapshotHiddenLayers,
+                    OutputLayer = snapshotOutputLayer,
+                    Temperature = temperature,
+                    Objective = "RaceSoftmax",
+                    AuxiliaryWinLossWeight = auxWinWeight,
+                    AuxiliaryFinishLossWeight = auxFinishWeight,
+                    AuxiliaryPlaceLossWeight = auxPlaceWeight,
+                    PairwiseLossWeight = _pairwiseLossWeight,
+                    MarketOffsetScale = useMarketOffset ? snapshotOffsetScale : 0f,
+                    MarketOffsetMode = marketOffsetMode,
+                    MarketBlind = marketBlind,
+                    BlendModelWeight = (float)blendModelWeight,
+                    BlendMarketWeight = (float)blendMarketWeight,
+                    NormalizationMode = "PerRaceSoftmax",
+                    Seed = seed,
+                    Metadata = new FeatureMetadata
+                    {
+                        Keys = new List<string>(dataset.FeatureKeys),
+                        FeatureDimensions = new Dictionary<string, int>(dataset.FeatureDimensions),
+                        StringMaps = dataset.StringMaps.ToDictionary(
+                            kvp => kvp.Key,
+                            kvp => new Dictionary<string, int>(kvp.Value))
+                    },
+                    Normalization = new NormalizationParameters
+                    {
+                        Mean = (float[])means.Clone(),
+                        StdDev = (float[])stdDevs.Clone()
+                    }
+                };
+                snapshotModel.FeatureSchemaHash =
+                    ModelArtifactStore.ComputeFeatureSchemaHash(snapshotModel.Metadata);
+                snapshotModel.TrainedUtc = DateTime.UtcNow;
+                return snapshotModel;
+            }
 
             try
             {
@@ -329,21 +567,12 @@ namespace HorseRacingML.ML
                         var buildStarted = Stopwatch.StartNew();
                         try
                         {
-                            return BuildRaceBatch(
-                                trainRaces,
+                            return BuildRaceBatchFromNormalized(
+                                trainNormalized,
                                 order,
                                 start,
                                 raceCount,
-                                featureCount,
-                                featureIndices,
-                                means,
-                                stdDevs,
-                                trainFlatStarts,
-                                includeFlatIndices: false,
-                                useLogProbOffset,
-                                referenceDate: recencyReferenceDate,
-                                recencyHalfLifeDays: _recencyHalfLifeDays,
-                                marketFeatureMask: marketFeatureMask);
+                                includeFlatIndices: false);
                         }
                         finally
                         {
@@ -379,6 +608,7 @@ namespace HorseRacingML.ML
                             new FeedItem(sampleWeight, np.array(batch.SampleWeights, dtype: tf.float32)),
                             new FeedItem(finishTarget, np.array(batch.FinishTargets, dtype: tf.float32)),
                             new FeedItem(finishMask, np.array(batch.FinishMask, dtype: tf.float32)),
+                            new FeedItem(placeTarget, np.array(batch.PlaceTargets, dtype: tf.float32)),
                             new FeedItem(batchShape, np.array(new[] { batch.RaceCount, batch.MaxRunners }, dtype: tf.int32)));
                         runStarted.Stop();
                         Interlocked.Add(ref runTicks, runStarted.ElapsedTicks);
@@ -391,53 +621,63 @@ namespace HorseRacingML.ML
                     }
 
                     bool shouldLog = ((epoch + 1) % _evaluationFrequency == 0) || epoch == epochCount - 1;
+                    bool isCheckpointEpoch = checkpointTargets is not null &&
+                                             checkpointTargets.Contains(epoch + 1);
+                    bool shouldEvaluate = shouldLog || isCheckpointEpoch;
                     if (hasValidation)
                     {
-                        EvaluateRacePredictions(
-                            sess,
-                            inferenceProbabilities,
-                            x,
-                            market,
-                            mask,
-                            batchShape,
-                            valRaces,
-                            valFlatStarts,
-                            valPreds,
-                            featureCount,
-                            featureIndices,
-                            means,
-                            stdDevs,
-                            evalRaceBatchSize,
-                            useLogProbOffset,
-                            marketFeatureMask);
-
-                        NormalizePerRace(valPreds, valRaceIds);
-                        var epochMetrics = RaceMetrics.Compute(valRaceIds, valPreds, valLabels);
-                        double epochValidationLoss = epochMetrics.RaceLogLoss;
-                        double epochAccuracy = epochMetrics.Top1Accuracy;
-
-                        if (shouldLog)
+                        if (shouldEvaluate)
                         {
-                            Console.WriteLine(
-                                $"Epoch {epoch + 1}/{epochCount} [race-softmax] - val race LL: {epochValidationLoss:F4} - runner LL: {epochMetrics.RunnerLogLoss:F4} - top1: {epochAccuracy:F4} - top3: {epochMetrics.Top3Accuracy:F4}");
-                        }
+                            EvaluateRacePredictions(
+                                sess,
+                                inferenceProbabilities,
+                                x,
+                                market,
+                                mask,
+                                batchShape,
+                                valEvalBatches,
+                                valPreds);
 
-                        if (earlyStopOnValidation &&
-                            double.IsFinite(epochValidationLoss) &&
-                            (bestVariableValues is null || epochValidationLoss < bestValidationLoss - 1e-6))
-                        {
-                            bestValidationLoss = epochValidationLoss;
-                            bestEpoch = epoch;
-                            bestVariableValues = sess.run(trainableVariables);
-                        }
-                        else if (earlyStopOnValidation &&
-                                 _earlyStoppingPatience > 0 &&
-                                 bestEpoch >= 0 &&
-                                 epoch - bestEpoch >= _earlyStoppingPatience)
-                        {
-                            Console.WriteLine(
-                                $"Early stopping at epoch {epoch + 1}/{epochCount}; best validation loss {bestValidationLoss:F4} at epoch {bestEpoch + 1}.");
-                            break;
+                            NormalizePerRace(valPreds, valRaceIds);
+                            var epochMetrics = RaceMetrics.Compute(valRaceIds, valPreds, valLabels);
+                            double epochValidationLoss = epochMetrics.RaceLogLoss;
+                            double epochAccuracy = epochMetrics.Top1Accuracy;
+
+                            if (shouldLog)
+                            {
+                                Console.WriteLine(
+                                    $"Epoch {epoch + 1}/{epochCount} [race-softmax] - val race LL: {epochValidationLoss:F4} - runner LL: {epochMetrics.RunnerLogLoss:F4} - top1: {epochAccuracy:F4} - top3: {epochMetrics.Top3Accuracy:F4}");
+                            }
+
+                            if (isCheckpointEpoch)
+                            {
+                                var snapshot = CaptureSnapshotModel(temperatureOverride ?? 1f);
+                                checkpoints.Add(new EpochCheckpoint
+                                {
+                                    Epoch = epoch + 1,
+                                    Model = snapshot,
+                                    MarketOffsetScale = snapshot.MarketOffsetScale
+                                });
+                                Console.WriteLine($"[checkpoint] captured epoch {epoch + 1}");
+                            }
+
+                            if (earlyStopOnValidation &&
+                                double.IsFinite(epochValidationLoss) &&
+                                (bestVariableValues is null || epochValidationLoss < bestValidationLoss - 1e-6))
+                            {
+                                bestValidationLoss = epochValidationLoss;
+                                bestEpoch = epoch;
+                                bestVariableValues = sess.run(trainableVariables);
+                            }
+                            else if (earlyStopOnValidation &&
+                                     _earlyStoppingPatience > 0 &&
+                                     bestEpoch >= 0 &&
+                                     epoch - bestEpoch >= _earlyStoppingPatience)
+                            {
+                                Console.WriteLine(
+                                    $"Early stopping at epoch {epoch + 1}/{epochCount}; best validation loss {bestValidationLoss:F4} at epoch {bestEpoch + 1}.");
+                                break;
+                            }
                         }
                     }
                     else if (shouldLog)
@@ -459,6 +699,7 @@ namespace HorseRacingML.ML
                     sess.run(restoreOps);
                 }
 
+                var trainEvalBatches = BuildEvalBatches(trainNormalized, evalRaceBatchSize);
                 EvaluateRacePredictions(
                     sess,
                     inferenceProbabilities,
@@ -466,16 +707,8 @@ namespace HorseRacingML.ML
                     market,
                     mask,
                     batchShape,
-                    trainRaces,
-                    trainFlatStarts,
-                    trainPreds,
-                    featureCount,
-                    featureIndices,
-                    means,
-                    stdDevs,
-                    evalRaceBatchSize,
-                    useLogProbOffset,
-                    marketFeatureMask);
+                    trainEvalBatches,
+                    trainPreds);
 
                 NormalizePerRace(trainPreds, trainRaceIds);
 
@@ -488,16 +721,8 @@ namespace HorseRacingML.ML
                         market,
                         mask,
                         batchShape,
-                        valRaces,
-                        valFlatStarts,
-                        valPreds,
-                        featureCount,
-                        featureIndices,
-                        means,
-                        stdDevs,
-                        evalRaceBatchSize,
-                        useLogProbOffset,
-                        marketFeatureMask);
+                        valEvalBatches,
+                        valPreds);
 
                     NormalizePerRace(valPreds, valRaceIds);
                     validationTemperature = temperatureOverride.HasValue
@@ -576,6 +801,7 @@ namespace HorseRacingML.ML
                 Objective = "RaceSoftmax",
                 AuxiliaryWinLossWeight = auxWinWeight,
                 AuxiliaryFinishLossWeight = auxFinishWeight,
+                AuxiliaryPlaceLossWeight = auxPlaceWeight,
                 PairwiseLossWeight = _pairwiseLossWeight,
                 MarketOffsetScale = useMarketOffset ? offsetScaleValue : 0f,
                 MarketOffsetMode = marketOffsetMode,
@@ -583,6 +809,7 @@ namespace HorseRacingML.ML
                 BlendModelWeight = (float)blendModelWeight,
                 BlendMarketWeight = (float)blendMarketWeight,
                 NormalizationMode = "PerRaceSoftmax",
+                Seed = seed,
                 Metadata = new FeatureMetadata
                 {
                     Keys = new List<string>(dataset.FeatureKeys),
@@ -618,13 +845,12 @@ namespace HorseRacingML.ML
                 valMetrics.RaceLogLoss,
                 valMetrics.Top3Accuracy);
 
-            // A hyperparameter sweep trains many graphs in one process. Reset the
-            // default graph after the session has been disposed so native graph
-            // memory from the previous candidate can be reclaimed instead of
-            // accumulating until the process is killed.
+            // A hyperparameter sweep trains many graphs in one process. Reset
+            // the default graph so the next candidate starts clean. The
+            // session is disposed by its `using` declaration and the graph
+            // reset also runs via DefaultGraphReset when this method returns,
+            // including on failure paths that never reach here.
             try { Tensorflow.ops.reset_default_graph(); } catch { }
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
 
             return new TrainingResult
             {
@@ -642,6 +868,7 @@ namespace HorseRacingML.ML
                 Objective = "RaceSoftmax",
                 AuxiliaryWinLossWeight = auxWinWeight,
                 AuxiliaryFinishLossWeight = auxFinishWeight,
+                AuxiliaryPlaceLossWeight = auxPlaceWeight,
                 BestEpoch = hasValidation ? bestEpoch : null,
                 MarketOffsetScale = useMarketOffset ? offsetScaleValue : 0f,
                 MarketOffsetMode = marketOffsetMode,
@@ -658,24 +885,13 @@ namespace HorseRacingML.ML
                 ModelArtifactFileName = artifact?.FileName,
                 ModelHash = artifact?.Sha256,
                 FeatureSchemaHash = model.FeatureSchemaHash,
+                EpochCheckpoints = checkpoints.AsReadOnly(),
                 Model = model
             };
         }
 
-        private static int[] BuildFlatStarts(IReadOnlyList<RaceExample> races)
-        {
-            var starts = new int[races.Count];
-            int offset = 0;
-            for (int i = 0; i < races.Count; i++)
-            {
-                starts[i] = offset;
-                offset += races[i].Runners.Count;
-            }
-            return starts;
-        }
-
         private static void ComputeNormalization(
-            IReadOnlyList<RunnerExample> examples,
+            IReadOnlyList<RaceExample> races,
             int featureCount,
             int[]? featureIndices,
             out float[] means,
@@ -683,7 +899,30 @@ namespace HorseRacingML.ML
         {
             means = new float[featureCount];
             stdDevs = new float[featureCount];
-            if (examples.Count == 0)
+
+            // Race-weighted normalization: every race contributes total
+            // weight one (1/fieldSize per runner), matching the race-level
+            // objective instead of letting large fields dominate the stats.
+            // Walk the races directly instead of materialising a tuple per
+            // runner, which was another full-dataset allocation per model.
+            bool hasExamples = false;
+            double totalWeight = 0d;
+            foreach (var race in races)
+            {
+                if (race.Runners.Count == 0)
+                {
+                    continue;
+                }
+
+                hasExamples = true;
+                double weight = 1.0 / race.Runners.Count;
+                for (int k = 0; k < race.Runners.Count; k++)
+                {
+                    totalWeight += weight;
+                }
+            }
+
+            if (!hasExamples)
             {
                 for (int j = 0; j < featureCount; j++)
                 {
@@ -696,23 +935,41 @@ namespace HorseRacingML.ML
             {
                 int sourceIndex = featureIndices is null ? j : featureIndices[j];
                 double sum = 0;
-                for (int i = 0; i < examples.Count; i++)
+                foreach (var race in races)
                 {
-                    sum += examples[i].Features[sourceIndex];
+                    if (race.Runners.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    double weight = 1.0 / race.Runners.Count;
+                    for (int k = 0; k < race.Runners.Count; k++)
+                    {
+                        sum += weight * race.Runners[k].Features[sourceIndex];
+                    }
                 }
-                means[j] = (float)(sum / examples.Count);
+                means[j] = (float)(sum / totalWeight);
             }
 
             for (int j = 0; j < featureCount; j++)
             {
                 int sourceIndex = featureIndices is null ? j : featureIndices[j];
                 double variance = 0;
-                for (int i = 0; i < examples.Count; i++)
+                foreach (var race in races)
                 {
-                    double diff = examples[i].Features[sourceIndex] - means[j];
-                    variance += diff * diff;
+                    if (race.Runners.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    double weight = 1.0 / race.Runners.Count;
+                    for (int k = 0; k < race.Runners.Count; k++)
+                    {
+                        double diff = race.Runners[k].Features[sourceIndex] - means[j];
+                        variance += weight * diff * diff;
+                    }
                 }
-                stdDevs[j] = (float)Math.Sqrt(variance / examples.Count);
+                stdDevs[j] = (float)Math.Sqrt(variance / totalWeight);
                 if (stdDevs[j] == 0f || !float.IsFinite(stdDevs[j]))
                 {
                     stdDevs[j] = 1f;
@@ -720,50 +977,53 @@ namespace HorseRacingML.ML
             }
         }
 
-        private static RaceBatchData BuildRaceBatch(
+        private static NormalizedRaceSet BuildNormalizedRaceSet(
             IReadOnlyList<RaceExample> races,
-            int[] raceOrder,
-            int orderStart,
-            int raceCount,
             int featureCount,
             int[]? featureIndices,
             float[] means,
             float[] stdDevs,
-            int[] flatStarts,
-            bool includeFlatIndices,
             bool useLogProbOffset,
             DateTime referenceDate = default,
             double recencyHalfLifeDays = 0d,
             bool[]? marketFeatureMask = null)
         {
-            int maxRunners = 1;
-            for (int r = 0; r < raceCount; r++)
+            int raceCount = races.Count;
+            var data = new NormalizedRaceSet
             {
-                maxRunners = Math.Max(maxRunners, races[raceOrder[orderStart + r]].Runners.Count);
-            }
-
-            int slots = raceCount * maxRunners;
-            var batch = new RaceBatchData
-            {
-                Features = new float[slots, featureCount],
-                Labels = new float[slots],
-                MarketOffsets = new float[slots],
-                Mask = new float[slots],
-                SampleWeights = new float[slots],
-                FinishTargets = new float[slots],
-                FinishMask = new float[slots],
-                FlatIndices = includeFlatIndices
-                    ? Enumerable.Repeat(-1, slots).ToArray()
-                    : Array.Empty<int>(),
                 RaceCount = raceCount,
-                MaxRunners = maxRunners
+                FeatureCount = featureCount,
+                RunnerCounts = new int[raceCount],
+                RunnerStarts = new int[raceCount],
+                RaceWeights = new float[raceCount]
             };
 
-            for (int r = 0; r < raceCount; r++)
+            int totalRunners = 0;
+            for (int i = 0; i < raceCount; i++)
             {
-                int raceIndex = raceOrder[orderStart + r];
-                var race = races[raceIndex];
-                int flatStart = flatStarts[raceIndex];
+                data.RunnerStarts[i] = totalRunners;
+                int count = races[i].Runners.Count;
+                data.RunnerCounts[i] = count;
+                totalRunners += count;
+            }
+
+            long totalValues = (long)totalRunners * featureCount;
+            if (totalValues > int.MaxValue)
+            {
+                throw new InvalidOperationException(
+                    $"Encoded split is too large to cache in one normalised matrix ({totalRunners} runners x {featureCount} features).");
+            }
+
+            data.Features = new float[(int)totalValues];
+            data.Labels = new float[totalRunners];
+            data.MarketOffsets = new float[totalRunners];
+            data.FinishTargets = new float[totalRunners];
+            data.FinishMask = new float[totalRunners];
+            data.PlaceTargets = new float[totalRunners];
+
+            for (int i = 0; i < raceCount; i++)
+            {
+                var race = races[i];
                 float raceWeight = 1f;
                 if (recencyHalfLifeDays > 0d &&
                     referenceDate != default &&
@@ -772,10 +1032,14 @@ namespace HorseRacingML.ML
                     double ageDays = Math.Max(0d, (referenceDate - race.RaceDate).TotalDays);
                     raceWeight = (float)Math.Pow(0.5d, ageDays / recencyHalfLifeDays);
                 }
+                data.RaceWeights[i] = raceWeight;
+
+                int flatStart = data.RunnerStarts[i];
                 for (int k = 0; k < race.Runners.Count; k++)
                 {
-                    int slot = r * maxRunners + k;
+                    int runnerIndex = flatStart + k;
                     var runner = race.Runners[k];
+                    int featureOffset = runnerIndex * featureCount;
                     for (int j = 0; j < featureCount; j++)
                     {
                         int sourceIndex = featureIndices is null ? j : featureIndices[j];
@@ -788,20 +1052,87 @@ namespace HorseRacingML.ML
                             normalized = 0f;
                         }
 
-                        batch.Features[slot, j] = Math.Clamp(normalized, -5f, 5f);
+                        data.Features[featureOffset + j] = Math.Clamp(normalized, -5f, 5f);
                     }
 
-                    batch.Labels[slot] = runner.Label;
-                    batch.MarketOffsets[slot] = useLogProbOffset
+                    data.Labels[runnerIndex] = runner.Label;
+                    data.MarketOffsets[runnerIndex] = useLogProbOffset
                         ? runner.MarketLogProbability
                         : runner.MarketLogit;
-                    batch.Mask[slot] = 1f;
-                    batch.SampleWeights[slot] = raceWeight;
                     if (runner.HasFinishTarget)
                     {
-                        batch.FinishTargets[slot] = runner.FinishTarget;
+                        data.FinishTargets[runnerIndex] = runner.FinishTarget;
+                        data.FinishMask[runnerIndex] = 1f;
+                    }
+                    if (runner.HasFinishTarget &&
+                        runner.FinishPosition is >= 1 and <= 3)
+                    {
+                        data.PlaceTargets[runnerIndex] = 1f;
+                    }
+                }
+            }
+
+            return data;
+        }
+
+        private static RaceBatchData BuildRaceBatchFromNormalized(
+            NormalizedRaceSet data,
+            int[] raceOrder,
+            int orderStart,
+            int raceCount,
+            bool includeFlatIndices)
+        {
+            int maxRunners = 1;
+            for (int r = 0; r < raceCount; r++)
+            {
+                maxRunners = Math.Max(maxRunners, data.RunnerCounts[raceOrder[orderStart + r]]);
+            }
+
+            int slots = raceCount * maxRunners;
+            int featureCount = data.FeatureCount;
+            var batch = new RaceBatchData
+            {
+                Features = new float[slots, featureCount],
+                Labels = new float[slots],
+                MarketOffsets = new float[slots],
+                Mask = new float[slots],
+                SampleWeights = new float[slots],
+                FinishTargets = new float[slots],
+                FinishMask = new float[slots],
+                PlaceTargets = new float[slots],
+                FlatIndices = includeFlatIndices
+                    ? Enumerable.Repeat(-1, slots).ToArray()
+                    : Array.Empty<int>(),
+                RaceCount = raceCount,
+                MaxRunners = maxRunners
+            };
+
+            for (int r = 0; r < raceCount; r++)
+            {
+                int raceIndex = raceOrder[orderStart + r];
+                int runnerCount = data.RunnerCounts[raceIndex];
+                int flatStart = data.RunnerStarts[raceIndex];
+                float raceWeight = data.RaceWeights[raceIndex];
+                for (int k = 0; k < runnerCount; k++)
+                {
+                    int slot = r * maxRunners + k;
+                    int sourceRow = flatStart + k;
+                    int sourceOffset = sourceRow * featureCount;
+                    for (int j = 0; j < featureCount; j++)
+                    {
+                        batch.Features[slot, j] = data.Features[sourceOffset + j];
+                    }
+
+                    batch.Labels[slot] = data.Labels[sourceRow];
+                    batch.MarketOffsets[slot] = data.MarketOffsets[sourceRow];
+                    batch.Mask[slot] = 1f;
+                    batch.SampleWeights[slot] = raceWeight;
+                    if (data.FinishMask[sourceRow] != 0f)
+                    {
+                        batch.FinishTargets[slot] = data.FinishTargets[sourceRow];
                         batch.FinishMask[slot] = 1f;
                     }
+                    batch.PlaceTargets[slot] = data.PlaceTargets[sourceRow];
                     if (includeFlatIndices)
                     {
                         batch.FlatIndices[slot] = flatStart + k;
@@ -812,6 +1143,29 @@ namespace HorseRacingML.ML
             return batch;
         }
 
+        private static List<RaceBatchData> BuildEvalBatches(NormalizedRaceSet data, int raceBatchSize)
+        {
+            var batches = new List<RaceBatchData>();
+            if (data.RaceCount == 0)
+            {
+                return batches;
+            }
+
+            var order = Enumerable.Range(0, data.RaceCount).ToArray();
+            for (int start = 0; start < order.Length; start += raceBatchSize)
+            {
+                int raceCount = Math.Min(raceBatchSize, order.Length - start);
+                batches.Add(BuildRaceBatchFromNormalized(
+                    data,
+                    order,
+                    start,
+                    raceCount,
+                    includeFlatIndices: true));
+            }
+
+            return batches;
+        }
+
         private static void EvaluateRacePredictions(
             Session session,
             Tensor probabilities,
@@ -819,40 +1173,16 @@ namespace HorseRacingML.ML
             Tensor market,
             Tensor mask,
             Tensor batchShape,
-            IReadOnlyList<RaceExample> races,
-            int[] flatStarts,
-            float[] destination,
-            int featureCount,
-            int[]? featureIndices,
-            float[] means,
-            float[] stdDevs,
-            int raceBatchSize,
-            bool useLogProbOffset,
-            bool[]? marketFeatureMask = null)
+            IReadOnlyList<RaceBatchData> batches,
+            float[] destination)
         {
-            if (races.Count == 0)
+            if (batches.Count == 0)
             {
                 return;
             }
 
-            var order = Enumerable.Range(0, races.Count).ToArray();
-            for (int start = 0; start < order.Length; start += raceBatchSize)
+            foreach (var batch in batches)
             {
-                int raceCount = Math.Min(raceBatchSize, order.Length - start);
-                var batch = BuildRaceBatch(
-                    races,
-                    order,
-                    start,
-                    raceCount,
-                    featureCount,
-                    featureIndices,
-                    means,
-                    stdDevs,
-                    flatStarts,
-                    includeFlatIndices: true,
-                    useLogProbOffset,
-                    marketFeatureMask: marketFeatureMask);
-
                 var results = session.run(
                     new[] { probabilities },
                     new FeedItem(x, np.array(batch.Features, dtype: tf.float32)),
@@ -930,6 +1260,44 @@ namespace HorseRacingML.ML
                 return 1.0;
             }
 
+            // Precompute race boundaries, winner positions and clamped log
+            // probabilities once. The grid search evaluates ~100 temperatures,
+            // and previously rescanned the full arrays and called Math.Pow for
+            // every runner on each evaluation.
+            var logProbabilities = new double[predictions.Length];
+            for (int i = 0; i < predictions.Length; i++)
+            {
+                double p = Math.Clamp((double)predictions[i], 1e-12, 1.0);
+                logProbabilities[i] = Math.Log(p);
+            }
+
+            var raceStarts = new List<int>();
+            var raceEnds = new List<int>();
+            var raceWinners = new List<int[]>();
+            int scan = 0;
+            while (scan < predictions.Length)
+            {
+                int end = scan + 1;
+                while (end < predictions.Length && raceIds[end] == raceIds[scan])
+                {
+                    end++;
+                }
+
+                var winners = new List<int>();
+                for (int i = scan; i < end; i++)
+                {
+                    if (labels[i] >= 0.5f)
+                    {
+                        winners.Add(i);
+                    }
+                }
+
+                raceStarts.Add(scan);
+                raceEnds.Add(end);
+                raceWinners.Add(winners.ToArray());
+                scan = end;
+            }
+
             double bestTemperature = 1.0;
             double bestLoss = double.MaxValue;
 
@@ -940,52 +1308,38 @@ namespace HorseRacingML.ML
                     return double.MaxValue;
                 }
 
+                double inverseTemperature = 1.0 / temperature;
                 double loss = 0;
                 int races = 0;
-                int index = 0;
-                while (index < predictions.Length)
+                for (int r = 0; r < raceStarts.Count; r++)
                 {
-                    int end = index + 1;
-                    while (end < predictions.Length && raceIds[end] == raceIds[index])
-                    {
-                        end++;
-                    }
+                    int index = raceStarts[r];
+                    int end = raceEnds[r];
 
                     double sum = 0;
                     for (int i = index; i < end; i++)
                     {
-                        double p = Math.Clamp((double)predictions[i], 1e-12, 1.0);
-                        sum += Math.Pow(p, 1.0 / temperature);
+                        sum += Math.Exp(logProbabilities[i] * inverseTemperature);
                     }
 
                     if (sum <= double.Epsilon || !double.IsFinite(sum))
                     {
-                        index = end;
                         continue;
                     }
 
+                    var winners = raceWinners[r];
                     double winnerMass = 0;
-                    bool hasWinner = false;
-                    for (int i = index; i < end; i++)
+                    for (int w = 0; w < winners.Length; w++)
                     {
-                        if (labels[i] < 0.5f)
-                        {
-                            continue;
-                        }
-
-                        hasWinner = true;
-                        double p = Math.Clamp((double)predictions[i], 1e-12, 1.0);
-                        winnerMass += Math.Pow(p, 1.0 / temperature);
+                        winnerMass += Math.Exp(logProbabilities[winners[w]] * inverseTemperature);
                     }
 
-                    if (hasWinner && winnerMass > double.Epsilon)
+                    if (winners.Length > 0 && winnerMass > double.Epsilon)
                     {
                         double q = Math.Clamp(winnerMass / sum, 1e-12, 1d);
                         loss -= Math.Log(q);
                         races++;
                     }
-
-                    index = end;
                 }
 
                 return races == 0 ? double.MaxValue : loss / races;

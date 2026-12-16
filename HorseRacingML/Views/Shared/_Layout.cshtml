@@ -82,8 +82,30 @@
                         <li class="nav-item">
                             <a class="nav-link btn btn-warning text-white ms-2" asp-area="" asp-controller="Home" asp-action="CalculateFavouritesAccuracy">Calculate Favourites Accuracy</a>
                         </li>
-                        <li class="nav-item">
-                            <a class="nav-link btn btn-dark text-white ms-2" asp-area="" asp-controller="Home" asp-action="DayReport">Day Report</a>
+                        <li class="nav-item dropdown ms-2">
+                            <form method="post" asp-area="" asp-controller="Home" asp-action="DayReport" class="d-inline">
+                                <div class="btn-group">
+                                    <button type="submit" name="mode" value="AllRaces" class="btn btn-dark text-white">Day Report</button>
+                                    <button type="button" class="btn btn-dark text-white dropdown-toggle dropdown-toggle-split" data-bs-toggle="dropdown" aria-expanded="false">
+                                        <span class="visually-hidden">Day Report options</span>
+                                    </button>
+                                    <ul class="dropdown-menu dropdown-menu-end">
+                                        <li>
+                                            <button type="submit" name="mode" value="AllRaces" class="dropdown-item">
+                                                <strong>All races</strong><br />
+                                                <small class="text-muted">Calculate AI odds for every runner in every race</small>
+                                            </button>
+                                        </li>
+                                        <li><hr class="dropdown-divider" /></li>
+                                        <li>
+                                            <button type="submit" name="mode" value="FilteredRaces" class="dropdown-item">
+                                                <strong>Filtered races only</strong><br />
+                                                <small class="text-muted">Parse races, apply the saved filter, then calculate AI odds only for qualifying races</small>
+                                            </button>
+                                        </li>
+                                    </ul>
+                                </div>
+                            </form>
                         </li>
                     </ul>
                 </div>

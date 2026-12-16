@@ -11,6 +11,7 @@ using System.Net.Sockets;
 using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 
@@ -26,11 +27,16 @@ namespace HorseRacingML.Data
             new Regex("\\s*\\([^\\)]*\\)|\\s*\\[[^\\]]*\\]", RegexOptions.Compiled);
         private const int GoingMaxLength = 30;
         private static readonly object SchemaLock = new();
-        private static bool _raceScreenTableEnsured;
-        private static bool _runnerFlowTableEnsured;
-        private static bool _upcomingRaceTableEnsured;
-        private static bool _goingSnapshotTableEnsured;
-        private static bool _placedBetTableEnsured;
+        // Per-database (not process-global) record of which lazy DDL tables
+        // have been ensured, so a second database used in the same process
+        // still gets its tables created instead of being skipped forever.
+        private static readonly ConcurrentDictionary<string, byte> EnsuredTables = new();
+
+        private static bool AlreadyEnsured(IDbConnection conn, string table)
+            => EnsuredTables.ContainsKey(conn.Database + "|" + table);
+
+        private static void MarkEnsured(IDbConnection conn, string table)
+            => EnsuredTables[conn.Database + "|" + table] = 1;
         private IDbConnection OpenConnection()
         {
             const int maxAttempts = 3;
@@ -42,17 +48,35 @@ namespace HorseRacingML.Data
                     conn.Open();
                     return conn;
                 }
-                catch (SqlException ex) when (ex.Message.Contains("Timeout expired") && attempt < maxAttempts - 1)
+                catch (SqlException ex)
                 {
+                    // Always dispose a half-open connection; the previous
+                    // message-match filter leaked it on non-timeout failures.
                     conn.Dispose();
-                    Thread.Sleep(500);
+                    if (attempt < maxAttempts - 1 && IsTransientSqlException(ex))
+                    {
+                        Thread.Sleep(500);
+                        continue;
+                    }
+
+                    throw;
                 }
             }
 
-            // Last attempt - let any exception bubble up to the caller
-            var finalConn = new SqlConnection(_connectionString);
-            finalConn.Open();
-            return finalConn;
+            // Unreachable: the final attempt either returns or throws above.
+            throw new InvalidOperationException("Failed to open a database connection.");
+        }
+
+        private static bool IsTransientSqlException(SqlException ex)
+        {
+            // -2 = command timeout; the rest are Azure SQL / resource transient codes.
+            return ex.Number is -2
+                or 40613
+                or 40197
+                or 40501
+                or 10928
+                or 10929
+                || ex.Message.Contains("Timeout expired", StringComparison.OrdinalIgnoreCase);
         }
         public int UpsertUpcomingRace(UpcomingRace race)
         {
@@ -168,7 +192,13 @@ END;";
             using var conn = OpenConnection();
             EnsureUpcomingRaceTableExists(conn);
             EnsureGoingSnapshotTableExists(conn);
-            var upcomingRaceId = conn.QuerySingle<int>(sql, race);
+            // The race upsert and its GoingSnapshot append must land together:
+            // a failure between them previously left an orphan race update
+            // with no snapshot (or vice versa).
+            using var tx = conn.BeginTransaction();
+            try
+            {
+            var upcomingRaceId = conn.QuerySingle<int>(sql, race, tx);
 
             // UpcomingRaces.Going is an upsert, so without this append-only log
             // an earlier going reading is lost every time the market is rescraped.
@@ -195,22 +225,30 @@ END;";
                         RaceDate = race.RaceDate,
                         Going = race.Going,
                         Surface = race.Surface
-                    });
+                    },
+                    transaction: tx);
             }
 
+            tx.Commit();
             return upcomingRaceId;
+            }
+            catch
+            {
+                try { tx.Rollback(); } catch { /* preserve original exception */ }
+                throw;
+            }
         }
 
         private static void EnsureGoingSnapshotTableExists(IDbConnection conn)
         {
-            if (_goingSnapshotTableEnsured)
+            if (AlreadyEnsured(conn, "GoingSnapshot"))
             {
                 return;
             }
 
             lock (SchemaLock)
             {
-                if (_goingSnapshotTableEnsured)
+                if (AlreadyEnsured(conn, "GoingSnapshot"))
                 {
                     return;
                 }
@@ -238,20 +276,20 @@ BEGIN
 END;";
 
                 conn.Execute(sql);
-                _goingSnapshotTableEnsured = true;
+                MarkEnsured(conn, "GoingSnapshot");
             }
         }
 
         private static void EnsureUpcomingRaceTableExists(IDbConnection conn)
         {
-            if (_upcomingRaceTableEnsured)
+            if (AlreadyEnsured(conn, "UpcomingRace"))
             {
                 return;
             }
 
             lock (SchemaLock)
             {
-                if (_upcomingRaceTableEnsured)
+                if (AlreadyEnsured(conn, "UpcomingRace"))
                 {
                     return;
                 }
@@ -295,7 +333,7 @@ BEGIN
 END;";
 
                 conn.Execute(sql);
-                _upcomingRaceTableEnsured = true;
+                MarkEnsured(conn, "UpcomingRace");
             }
         }
         public int InsertRace(Race race)
@@ -543,8 +581,7 @@ WHERE RaceId = @RaceId;";
             var existing = new HashSet<(int RaceId, int HorseId)>();
             if (raceIds.Length > 0)
             {
-                using var lookupConn = new SqlConnection(_connectionString);
-                lookupConn.Open();
+                using var lookupConn = OpenConnection();
                 foreach (var row in lookupConn.Query<(int RaceId, int HorseId)>(
                     "SELECT RaceId, HorseId FROM RunnerResult WHERE RaceId IN @RaceIds",
                     new { RaceIds = raceIds }))
@@ -621,26 +658,40 @@ WHERE RaceId = @RaceId;";
                 );
             }
 
-            using var conn = new SqlConnection(_connectionString);
-            conn.Open();
-            using var bulk = new SqlBulkCopy(conn)
+            using var conn = (SqlConnection)OpenConnection();
+            // Bulk insert and run-style classification must land together;
+            // previously a classification failure left unclassified rows.
+            using var tx = conn.BeginTransaction();
+            try
             {
-                DestinationTableName = "RunnerResult"
-            };
+                using (var bulk = new SqlBulkCopy(conn, SqlBulkCopyOptions.Default, tx)
+                {
+                    DestinationTableName = "RunnerResult"
+                })
+                {
+                    foreach (DataColumn col in table.Columns)
+                    {
+                        bulk.ColumnMappings.Add(col.ColumnName, col.ColumnName);
+                    }
 
-            foreach (DataColumn col in table.Columns)
-            {
-                bulk.ColumnMappings.Add(col.ColumnName, col.ColumnName);
+                    bulk.WriteToServer(table);
+                }
+
+                // Classify the comments once, at ingest. Existing rows are handled
+                // by BackfillRunStyles; this keeps new results in sync without the
+                // training pass ever reading the wide Comment column.
+                RunStyleStore.Upsert(
+                    conn,
+                    list.Select(r => new RunStyleInput(r.RaceId, r.HorseId, r.Comment)),
+                    tx);
+
+                tx.Commit();
             }
-
-            bulk.WriteToServer(table);
-
-            // Classify the comments once, at ingest. Existing rows are handled
-            // by BackfillRunStyles; this keeps new results in sync without the
-            // training pass ever reading the wide Comment column.
-            RunStyleStore.Upsert(
-                conn,
-                list.Select(r => new RunStyleInput(r.RaceId, r.HorseId, r.Comment)));
+            catch
+            {
+                try { tx.Rollback(); } catch { /* preserve original exception */ }
+                throw;
+            }
         }
         /// <summary>
         /// Updates the price-data and market-movement columns on existing
@@ -1199,11 +1250,11 @@ VALUES
         }
         private static void EnsureRaceScreenTableExists(IDbConnection conn)
         {
-            if (_raceScreenTableEnsured) return;
+            if (AlreadyEnsured(conn, "RaceScreen")) return;
 
             lock (SchemaLock)
             {
-                if (_raceScreenTableEnsured) return;
+                if (AlreadyEnsured(conn, "RaceScreen")) return;
 
                 const string sql = @"
 IF OBJECT_ID(N'dbo.RaceScreen', 'U') IS NULL
@@ -1225,17 +1276,17 @@ BEGIN
 END";
 
                 conn.Execute(sql);
-                _raceScreenTableEnsured = true;
+                MarkEnsured(conn, "RaceScreen");
             }
         }
 
         private static void EnsureRunnerFlowTableExists(IDbConnection conn)
         {
-            if (_runnerFlowTableEnsured) return;
+            if (AlreadyEnsured(conn, "RunnerFlow")) return;
 
             lock (SchemaLock)
             {
-                if (_runnerFlowTableEnsured) return;
+                if (AlreadyEnsured(conn, "RunnerFlow")) return;
 
                 const string sql = @"
 IF OBJECT_ID(N'dbo.RunnerFlow', 'U') IS NULL
@@ -1270,17 +1321,17 @@ BEGIN
 END";
 
                 conn.Execute(sql);
-                _runnerFlowTableEnsured = true;
+                MarkEnsured(conn, "RunnerFlow");
             }
         }
 
         private static void EnsurePlacedBetTableExists(IDbConnection conn)
         {
-            if (_placedBetTableEnsured) return;
+            if (AlreadyEnsured(conn, "PlacedBet")) return;
 
             lock (SchemaLock)
             {
-                if (_placedBetTableEnsured) return;
+                if (AlreadyEnsured(conn, "PlacedBet")) return;
 
                 const string sql = @"
 IF OBJECT_ID(N'dbo.PlacedBet', 'U') IS NULL
@@ -1304,7 +1355,7 @@ BEGIN
 END";
 
                 conn.Execute(sql);
-                _placedBetTableEnsured = true;
+                MarkEnsured(conn, "PlacedBet");
             }
         }
 
@@ -1376,9 +1427,13 @@ END";
             using var conn = OpenConnection();
             return conn.QuerySingle<short>(sql, course);
         }
-        public int InsertMLParameter(MLParameter param)
-        {
-            const string sql = @"
+        // Single source for the MLParameters projection. The INSERT list,
+        // GetActiveMLParameter and GetBestMLParameter previously hand-copied
+        // ~84 columns each and drifted (GetBest lost FeatureBlocks).
+        private const string MLParameterColumns =
+            "Id, RunDate, EarliestTrainingDate, Units, Dropout, Layers, LearningRate, TrainAccuracy, ValidationAccuracy, ValidationLoss, Epochs, BatchSize, Folds, TrainLoss, TrainBrier, Fold, ValidationBrier, Objective, Seed, BestEpoch, MarketOffsetScale, MarketOffsetMode, MarketBlind, BlendModelWeight, BlendMarketWeight, NormalizationMode, FeatureBlocks, RaceBatchSize, TrainingStartDate, TrainingEndDate, DevStartDate, DevEndDate, TestStartDate, TestEndDate, TrainingRaceCount, DevRaceCount, TestRaceCount, TrainingRowCount, DevRowCount, TestRowCount, DevAccuracy, DevLoss, DevBrier, DevRaceLogLoss, DevTop3Accuracy, DevMarketRaceLogLoss, DevMarketTop1Accuracy, DevMarketTop3Accuracy, DevTemperature, DevMarketLogLoss, DevMarketBrier, DevFairMarketLogLoss, DevFairMarketBrier, DevBlendLogLoss, DevBlendBrier, DevBlendRaceLogLoss, TestAccuracy, TestLoss, TestBrier, TestRaceLogLoss, TestTop3Accuracy, TestMarketRaceLogLoss, TestMarketTop1Accuracy, TestMarketTop3Accuracy, TestTemperature, TestMarketLogLoss, TestMarketBrier, TestFairMarketLogLoss, TestFairMarketBrier, TestBlendLogLoss, TestBlendBrier, TestBlendRaceLogLoss, WinRateAlpha, WinRateBeta, SelectedOn, ModelArtifact, ModelHash, FeatureSchemaHash, EnsembleSize, ExperimentKey, DroppedFeatures, FeatureKeyCount, FeatureCount, IsActive";
+
+        private const string InsertMLParameterSql = @"
 INSERT INTO MLParameters(
     RunDate, EarliestTrainingDate, Units, Dropout, Layers, LearningRate,
     TrainAccuracy, ValidationAccuracy, ValidationLoss, Epochs, BatchSize, Folds,
@@ -1416,9 +1471,15 @@ VALUES(
     @WinRateAlpha, @WinRateBeta, @SelectedOn, @ModelArtifact, @ModelHash, @FeatureSchemaHash, @EnsembleSize,
     @ExperimentKey, @DroppedFeatures, @FeatureKeyCount, @FeatureCount, ISNULL(@IsActive, 0));
 SELECT CAST(SCOPE_IDENTITY() as int);";
+
+        public int InsertMLParameter(MLParameter param)
+        {
             using var conn = OpenConnection();
-            return conn.QuerySingle<int>(sql, param);
+            return conn.QuerySingle<int>(InsertMLParameterSql, param);
         }
+
+        private static int InsertMLParameter(IDbConnection conn, IDbTransaction? tx, MLParameter param)
+            => conn.QuerySingle<int>(InsertMLParameterSql, param, tx);
 
         /// <summary>
         /// Replaces every MLParameters row belonging to one multi-seed
@@ -1437,28 +1498,42 @@ SELECT CAST(SCOPE_IDENTITY() as int);";
             var rows = parameters?.Where(row => row is not null).ToList()
                 ?? new List<MLParameter>();
 
-            using (var conn = OpenConnection())
+            // One connection, one transaction: the delete and every insert
+            // either all land or none do. Previously the delete committed on
+            // its own connection and each insert opened a new one, so a
+            // mid-loop failure left the old experiment deleted and the new
+            // one only partially inserted.
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            try
             {
                 conn.Execute(
                     "DELETE FROM MLParameters WHERE ExperimentKey = @ExperimentKey",
-                    new { ExperimentKey = experimentKey });
-            }
+                    new { ExperimentKey = experimentKey },
+                    tx);
 
-            int inserted = 0;
-            foreach (var row in rows)
-            {
-                row.ExperimentKey = experimentKey;
-                if (row.RunDate == default)
+                int inserted = 0;
+                foreach (var row in rows)
                 {
-                    row.RunDate = DateTime.UtcNow;
+                    row.ExperimentKey = experimentKey;
+                    if (row.RunDate == default)
+                    {
+                        row.RunDate = DateTime.UtcNow;
+                    }
+
+                    row.IsActive = false;
+                    row.Id = InsertMLParameter(conn, tx, row);
+                    inserted++;
                 }
 
-                row.IsActive = false;
-                row.Id = InsertMLParameter(row);
-                inserted++;
+                tx.Commit();
+                return inserted;
             }
-
-            return inserted;
+            catch
+            {
+                try { tx.Rollback(); } catch { /* preserve original exception */ }
+                throw;
+            }
         }
 
         /// <summary>
@@ -1497,31 +1572,13 @@ WHERE Id = @Id;";
         {
             using var conn = OpenConnection();
             return conn.QueryFirstOrDefault<MLParameter>(
-                "SELECT * FROM MLParameters WHERE Id = @Id",
+                "SELECT " + MLParameterColumns + " FROM MLParameters WHERE Id = @Id",
                 new { Id = id });
         }
 
         public MLParameter? GetActiveMLParameter()
         {
-            const string sql = @"
-SELECT TOP (1)
-    Id, RunDate, EarliestTrainingDate, Units, Dropout, Layers, LearningRate,
-    TrainAccuracy, ValidationAccuracy, ValidationLoss, Epochs, BatchSize, Folds,
-    TrainLoss, TrainBrier, Fold, ValidationBrier,
-    Objective, Seed, BestEpoch, MarketOffsetScale, MarketOffsetMode, MarketBlind,
-    BlendModelWeight, BlendMarketWeight, NormalizationMode, FeatureBlocks, RaceBatchSize,
-    TrainingStartDate, TrainingEndDate, DevStartDate, DevEndDate, TestStartDate, TestEndDate,
-    TrainingRaceCount, DevRaceCount, TestRaceCount, TrainingRowCount, DevRowCount, TestRowCount,
-    DevAccuracy, DevLoss, DevBrier, DevRaceLogLoss, DevTop3Accuracy,
-    DevMarketRaceLogLoss, DevMarketTop1Accuracy, DevMarketTop3Accuracy,
-    DevTemperature, DevMarketLogLoss, DevMarketBrier,
-    DevFairMarketLogLoss, DevFairMarketBrier, DevBlendLogLoss, DevBlendBrier, DevBlendRaceLogLoss,
-    TestAccuracy, TestLoss, TestBrier, TestRaceLogLoss, TestTop3Accuracy,
-    TestMarketRaceLogLoss, TestMarketTop1Accuracy, TestMarketTop3Accuracy,
-    TestTemperature, TestMarketLogLoss, TestMarketBrier,
-    TestFairMarketLogLoss, TestFairMarketBrier, TestBlendLogLoss, TestBlendBrier, TestBlendRaceLogLoss,
-    WinRateAlpha, WinRateBeta, SelectedOn, ModelArtifact, ModelHash, FeatureSchemaHash, EnsembleSize,
-    ExperimentKey, DroppedFeatures, FeatureKeyCount, FeatureCount, IsActive
+            string sql = "SELECT TOP (1) " + MLParameterColumns + @"
 FROM MLParameters
 WHERE ISNULL(IsActive, 0) = 1
 ORDER BY RunDate DESC, Id DESC;";
@@ -1541,7 +1598,7 @@ ORDER BY RunDate DESC, Id DESC;";
             const string sql = @"SELECT RaceId
 FROM Race
 WHERE RaceDate >= @Start AND RaceDate <= @End
-ORDER BY RaceDate, RaceId";
+ORDER BY RaceDate, ScheduledOff, RaceId";
             return conn.Query<int>(sql, new { Start = startInclusive, End = endInclusive }).ToList();
         }
 
@@ -1556,7 +1613,7 @@ ORDER BY RaceDate, RaceId";
             const string sql = @"SELECT RaceId
 FROM Race
 WHERE RaceDate < @Start OR RaceDate > @End
-ORDER BY RaceDate, RaceId";
+ORDER BY RaceDate, ScheduledOff, RaceId";
             return conn.Query<int>(sql, new { Start = startInclusive, End = endInclusive }).ToList();
         }
 
@@ -1593,7 +1650,7 @@ WHERE r.RaceDate >= @Start
       )
 GROUP BY r.RaceId
 HAVING COUNT(*) >= 2
-ORDER BY MIN(r.RaceDate), r.RaceId";
+ORDER BY MIN(r.RaceDate), MIN(r.ScheduledOff), r.RaceId";
             return conn.Query<int>(sql, new { Start = startInclusive, End = endInclusive }).ToList();
         }
         public IDictionary<int, RaceSummary> GetRaceSummaries(IEnumerable<int> raceIds)
@@ -1644,90 +1701,7 @@ WHERE r.RaceId IN @Ids";
 
         public MLParameter? GetBestMLParameter()
         {
-            const string sql = @"SELECT TOP (1)
-    Id,
-    RunDate,
-    EarliestTrainingDate,
-    Units,
-    Dropout,
-    Layers,
-    LearningRate,
-    TrainAccuracy,
-    ValidationAccuracy,
-    ValidationLoss,
-    Epochs,
-    BatchSize,
-    Folds,
-    TrainLoss,
-    TrainBrier,
-    Fold,
-    ValidationBrier,
-    Objective,
-    Seed,
-    BestEpoch,
-    MarketOffsetScale,
-    MarketOffsetMode,
-    MarketBlind,
-    BlendModelWeight,
-    BlendMarketWeight,
-    NormalizationMode,
-    RaceBatchSize,
-    TrainingStartDate,
-    TrainingEndDate,
-    DevStartDate,
-    DevEndDate,
-    TestStartDate,
-    TestEndDate,
-    TrainingRaceCount,
-    DevRaceCount,
-    TestRaceCount,
-    TrainingRowCount,
-    DevRowCount,
-    TestRowCount,
-    DevAccuracy,
-    DevLoss,
-    DevBrier,
-    DevRaceLogLoss,
-    DevTop3Accuracy,
-    DevMarketRaceLogLoss,
-    DevMarketTop1Accuracy,
-    DevMarketTop3Accuracy,
-    DevTemperature,
-    DevMarketLogLoss,
-    DevMarketBrier,
-    DevFairMarketLogLoss,
-    DevFairMarketBrier,
-    DevBlendLogLoss,
-    DevBlendBrier,
-    DevBlendRaceLogLoss,
-    TestAccuracy,
-    TestLoss,
-    TestBrier,
-    TestRaceLogLoss,
-    TestTop3Accuracy,
-    TestMarketRaceLogLoss,
-    TestMarketTop1Accuracy,
-    TestMarketTop3Accuracy,
-    TestTemperature,
-    TestMarketLogLoss,
-    TestMarketBrier,
-    TestFairMarketLogLoss,
-    TestFairMarketBrier,
-    TestBlendLogLoss,
-    TestBlendBrier,
-    TestBlendRaceLogLoss,
-    WinRateAlpha,
-    WinRateBeta,
-    SelectedOn,
-    ModelArtifact,
-    ModelHash,
-    FeatureSchemaHash,
-    EnsembleSize,
-    ExperimentKey,
-    DroppedFeatures,
-    FeatureKeyCount,
-    FeatureCount,
-    IsActive
+            string sql = "SELECT TOP (1) " + MLParameterColumns + @"
 FROM MLParameters
 WHERE Units > 0
   AND Layers > 0
@@ -2012,11 +1986,22 @@ BEGIN
 END";
             using var conn = OpenConnection();
             var sqlConnection = (SqlConnection)conn;
-            var runnerResultId = sqlConnection.QuerySingle<int>(sql, result);
-            RunStyleStore.Upsert(
-                sqlConnection,
-                new[] { new RunStyleInput(result.RaceId, result.HorseId, result.Comment) });
-            return runnerResultId;
+            using var tx = sqlConnection.BeginTransaction();
+            try
+            {
+                var runnerResultId = sqlConnection.QuerySingle<int>(sql, result, tx);
+                RunStyleStore.Upsert(
+                    sqlConnection,
+                    new[] { new RunStyleInput(result.RaceId, result.HorseId, result.Comment) },
+                    tx);
+                tx.Commit();
+                return runnerResultId;
+            }
+            catch
+            {
+                try { tx.Rollback(); } catch { /* preserve original exception */ }
+                throw;
+            }
         }
     }
 }

@@ -27,6 +27,9 @@ namespace HorseRacingML.ML
         Sectionals = 1 << 11,
         Breeding = 1 << 12,
         BeatenLengths = 1 << 13,
+        Racecard = 1 << 14,
+        MarketMovementDetail = 1 << 15,
+        OverseasForm = 1 << 16,
         Default = Pace
             | TrainerForm
             | MarketMovement
@@ -83,7 +86,9 @@ namespace HorseRacingML.ML
                         | FeatureBlocks.MarketLiquidity
                         | FeatureBlocks.Sectionals
                         | FeatureBlocks.Breeding
-                        | FeatureBlocks.BeatenLengths;
+                        | FeatureBlocks.BeatenLengths
+                        | FeatureBlocks.Racecard
+                        | FeatureBlocks.OverseasForm;
                 }
 
                 blocks |= name.ToLowerInvariant() switch
@@ -101,6 +106,9 @@ namespace HorseRacingML.ML
                     "sectionals" or "sectional" or "sectionaltimes" or "raceiq" or "splits" => FeatureBlocks.Sectionals,
                     "breeding" or "pedigree" or "sire" or "dam" or "damsire" => FeatureBlocks.Breeding,
                     "beatenlengths" or "beaten" or "margin" or "margins" or "btn" => FeatureBlocks.BeatenLengths,
+                    "racecard" or "declarations" or "officialconditions" or "bha" => FeatureBlocks.Racecard,
+                    "overseasform" or "overseas" or "foreignform" or "foreign" or "internationalform" => FeatureBlocks.OverseasForm,
+                    "marketmovementdetail" or "marketmovementdrift" or "marketdrift" or "marketmovementextended" => FeatureBlocks.MarketMovementDetail,
                     "form" or "formcontext" => FeatureBlocks.FormContext,
                     _ => FeatureBlocks.None
                 };
@@ -131,6 +139,9 @@ namespace HorseRacingML.ML
             if (blocks.HasFlag(FeatureBlocks.Sectionals)) names.Add("Sectionals");
             if (blocks.HasFlag(FeatureBlocks.Breeding)) names.Add("Breeding");
             if (blocks.HasFlag(FeatureBlocks.BeatenLengths)) names.Add("BeatenLengths");
+            if (blocks.HasFlag(FeatureBlocks.Racecard)) names.Add("Racecard");
+            if (blocks.HasFlag(FeatureBlocks.OverseasForm)) names.Add("OverseasForm");
+            if (blocks.HasFlag(FeatureBlocks.MarketMovementDetail)) names.Add("MarketMovementDetail");
             return string.Join(",", names);
         }
 
@@ -150,6 +161,9 @@ namespace HorseRacingML.ML
             yield return FeatureBlocks.Sectionals;
             yield return FeatureBlocks.Breeding;
             yield return FeatureBlocks.BeatenLengths;
+            yield return FeatureBlocks.Racecard;
+            yield return FeatureBlocks.OverseasForm;
+            yield return FeatureBlocks.MarketMovementDetail;
         }
     }
 
@@ -322,6 +336,24 @@ namespace HorseRacingML.ML
                 "MarketProbGapToLeader"
             };
 
+        /// <summary>
+        /// Retired market-movement features that an explicit
+        /// MarketMovementDetail feature block can re-enable for evaluation.
+        /// </summary>
+        public static readonly string[] MarketMovementDetail =
+        {
+            "MarketMoveOpeningToLowLog",
+            "MarketMoveOpeningToHighLog",
+            "MarketMoveOpeningMinusLow",
+            "MarketMoveShortenedFlag",
+            "MarketMoveRangeLog",
+            "MarketMoveOpeningInRange",
+            "MarketMoveBackedFlag",
+            "MarketMoveDriftFlag",
+            "MarketMoveLowMissing",
+            "MarketMoveHighMissing"
+        };
+
         public static bool IsRetired(string key) =>
             RetiredFeatureNames.Contains(key) ||
             RetiredDeepFormFeatures.Contains(key);
@@ -467,6 +499,58 @@ namespace HorseRacingML.ML
             "BeatenLengthsFieldKnownCount",
             "BeatenLengthsFieldAvgLast5",
             "BeatenLengthsOwnMinusFieldMean"
+        };
+
+        public static readonly string[] Racecard =
+        {
+            "RacecardHasSnapshot",
+            "RacecardHasRunnerSnapshot",
+            "RacecardNonRunnerCount",
+            "RacecardNonRunnerFraction",
+            "RacecardDeclaredFieldSize",
+            "RacecardGoingStick",
+            "RacecardHasGoingStick",
+            "RacecardDistanceChangeYards",
+            "RacecardDistanceChangedFlag",
+            "RacecardTrackConditionInPlaces",
+            "RacecardJockeyClaimLbs",
+            "RacecardPenaltyLbs",
+            "RacecardWindSurgeryFirstRun",
+            "RacecardWeightDeltaVsResult",
+            "RacecardRatingDeltaVsResult"
+        };
+
+        // Overseas form is opt-in so the default model remains a purely
+        // UK/Ireland-trained baseline. Raw foreign class/rating values are
+        // deliberately absent because they are not comparable across
+        // jurisdictions; only normalised form, surface, distance, going-band
+        // and race-type summaries are exposed.
+        public static readonly string[] OverseasForm =
+        {
+            "OverseasHasHistory",
+            "OverseasStarts",
+            "OverseasCompletedStarts",
+            "OverseasWins",
+            "OverseasWinRate",
+            "OverseasPlacedRate",
+            "OverseasAvgNormPos",
+            "OverseasLastNormPos",
+            "OverseasDaysSinceLastRun",
+            "OverseasWinRateLast3",
+            "OverseasAvgNormPosLast3",
+            "OverseasWinRateLast5",
+            "OverseasAvgNormPosLast5",
+            "OverseasSurfaceStarts",
+            "OverseasSurfaceWinRate",
+            "OverseasDistanceStarts",
+            "OverseasDistanceWinRate",
+            "OverseasSimilarGoingStarts",
+            "OverseasSimilarGoingWinRate",
+            "OverseasRaceTypeStarts",
+            "OverseasRaceTypeWinRate",
+            "OverseasFieldKnownCount",
+            "OverseasAvgNormPosRankRelative",
+            "OverseasAvgNormPosMinusFieldMean"
         };
     }
 }

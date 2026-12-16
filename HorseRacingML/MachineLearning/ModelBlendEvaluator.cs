@@ -60,15 +60,55 @@ namespace HorseRacingML.ML
             public BlendMetrics? BestConstrainedBlendTest { get; init; }
             public BlendMetrics? BestTemperatureDev { get; init; }
             public BlendMetrics? BestTemperatureTest { get; init; }
+            public PairedBootstrapReport? PairedBootstrap { get; init; }
+        }
+
+        public sealed class BootstrapDelta
+        {
+            public string Metric { get; init; } = string.Empty;
+            public double NewValue { get; init; }
+            public double OldValue { get; init; }
+            public double Delta { get; init; }
+            public double ConfidenceLow { get; init; }
+            public double ConfidenceHigh { get; init; }
+            public double ProbabilityNewBetter { get; init; }
+            public int RaceCount { get; init; }
+            public int Samples { get; init; }
+        }
+
+        public sealed class BootstrapPeriod
+        {
+            public string Period { get; init; } = string.Empty;
+            public int RaceCount { get; init; }
+            public List<BootstrapDelta> Metrics { get; init; } = new();
+        }
+
+        public sealed class PairedBootstrapReport
+        {
+            public int Samples { get; init; }
+            public BootstrapPeriod? FullTest { get; set; }
+            public List<BootstrapPeriod> Periods { get; init; } = new();
+            public string Note { get; init; } = string.Empty;
         }
 
         private sealed class RaceObservation
         {
             public int RaceId { get; init; }
+            public DateTime RaceDate { get; init; }
             public double[] LogNew { get; init; } = Array.Empty<double>();
             public double[] LogOld { get; init; } = Array.Empty<double>();
             public double[] LogMarket { get; init; } = Array.Empty<double>();
             public double[] Labels { get; init; } = Array.Empty<double>();
+        }
+
+        private sealed class PairedRaceMetrics
+        {
+            public double NewTop1 { get; init; }
+            public double OldTop1 { get; init; }
+            public double NewRaceLogLoss { get; init; }
+            public double OldRaceLogLoss { get; init; }
+            public double NewRunnerLogLoss { get; init; }
+            public double OldRunnerLogLoss { get; init; }
         }
 
         public static Report Run(
@@ -141,6 +181,14 @@ namespace HorseRacingML.ML
             var newTest = Evaluate(testObservations, 1, 0, 0);
             log($"[blend] old dev: runner LL {oldDev.RunnerLogLoss:F4}, Brier {oldDev.Brier:F4}, race LL {oldDev.RaceLogLoss:F4}, top1 {oldDev.Top1Accuracy:P2}, top3 {oldDev.Top3Accuracy:P2}");
             log($"[blend] new dev: runner LL {newDev.RunnerLogLoss:F4}, Brier {newDev.Brier:F4}, race LL {newDev.RaceLogLoss:F4}, top1 {newDev.Top1Accuracy:P2}, top3 {newDev.Top3Accuracy:P2}");
+            var pairedBootstrap = ComputePairedBootstrap(testObservations, samples: 2000);
+            log(
+                $"[blend] paired test bootstrap: top1 delta {pairedBootstrap.FullTest!.Metrics[0].Delta:+0.00000;-0.00000;0.00000} " +
+                $"[{pairedBootstrap.FullTest.Metrics[0].ConfidenceLow:+0.00000;-0.00000;0.00000}, " +
+                $"{pairedBootstrap.FullTest.Metrics[0].ConfidenceHigh:+0.00000;-0.00000;0.00000}], " +
+                $"race LL delta {pairedBootstrap.FullTest.Metrics[1].Delta:+0.00000;-0.00000;0.00000} " +
+                $"[{pairedBootstrap.FullTest.Metrics[1].ConfidenceLow:+0.00000;-0.00000;0.00000}, " +
+                $"{pairedBootstrap.FullTest.Metrics[1].ConfidenceHigh:+0.00000;-0.00000;0.00000}]");
 
             var devGrid = SearchGrid(devObservations,
                 objective: BlendObjective.Brier,
@@ -225,7 +273,8 @@ namespace HorseRacingML.ML
                 BestConstrainedBlendDev = WithWeights(bestConstrainedDev, bestConstrainedWeights),
                 BestConstrainedBlendTest = WithWeights(bestConstrainedTest, bestConstrainedWeights),
                 BestTemperatureDev = WithWeights(bestTemperatureDev, new Weights(1.0 / bestTemperature, 0, 0), bestTemperature),
-                BestTemperatureTest = WithWeights(bestTemperatureTest, new Weights(1.0 / bestTemperature, 0, 0), bestTemperature)
+                BestTemperatureTest = WithWeights(bestTemperatureTest, new Weights(1.0 / bestTemperature, 0, 0), bestTemperature),
+                PairedBootstrap = pairedBootstrap
             };
 
             log($"[blend] best Brier blend: new {bestBrierWeights.A:F2}, old {bestBrierWeights.B:F2}, market {bestBrierWeights.C:F2}; dev Brier {bestBrierDev.Brier:F4}, test Brier {bestBrierTest.Brier:F4}, test race LL {bestBrierTest.RaceLogLoss:F4}, test top1 {bestBrierTest.Top1Accuracy:P2}");
@@ -331,13 +380,191 @@ namespace HorseRacingML.ML
                     : 0d;
             }
 
+            DateTime raceDate = rows[0].TryGetValue("RaceDate", out var raceDateValue) &&
+                                raceDateValue is DateTime parsedRaceDate
+                ? parsedRaceDate
+                : default;
             return new RaceObservation
             {
                 RaceId = race.RaceId,
+                RaceDate = raceDate,
                 LogNew = logNew,
                 LogOld = logOld,
                 LogMarket = logMarket,
                 Labels = labels
+            };
+        }
+
+        private static PairedBootstrapReport ComputePairedBootstrap(
+            IReadOnlyList<RaceObservation> observations,
+            int samples)
+        {
+            var report = new PairedBootstrapReport
+            {
+                Samples = samples,
+                Note = "Paired race-level bootstrap. Negative log-loss delta means the new model is better; positive top-1 delta means the new model is better."
+            };
+            if (observations.Count == 0)
+            {
+                return report;
+            }
+
+            var metrics = observations.Select(ComputePairedRaceMetrics).ToList();
+            report.FullTest = BuildBootstrapPeriod("full-test", observations, metrics, samples);
+            foreach (var group in observations
+                         .Select((observation, index) => (observation, metric: metrics[index]))
+                         .GroupBy(item => QuarterLabel(item.observation.RaceDate))
+                         .OrderBy(group => group.Key, StringComparer.Ordinal))
+            {
+                var groupObservations = group.Select(item => item.observation).ToList();
+                var groupMetrics = group.Select(item => item.metric).ToList();
+                report.Periods.Add(BuildBootstrapPeriod(group.Key, groupObservations, groupMetrics, samples));
+            }
+
+            return report;
+        }
+
+        private static string QuarterLabel(DateTime date)
+        {
+            int quarter = ((date.Month - 1) / 3) + 1;
+            return $"{date.Year}-Q{quarter}";
+        }
+
+        private static PairedRaceMetrics ComputePairedRaceMetrics(RaceObservation observation)
+        {
+            int count = observation.Labels.Length;
+            int newBest = -1;
+            int oldBest = -1;
+            double newBestLog = double.NegativeInfinity;
+            double oldBestLog = double.NegativeInfinity;
+            double newWinnerMass = 0;
+            double oldWinnerMass = 0;
+            double newRunnerLoss = 0;
+            double oldRunnerLoss = 0;
+            for (int i = 0; i < count; i++)
+            {
+                double label = observation.Labels[i];
+                double newProbability = Math.Clamp(Math.Exp(observation.LogNew[i]), 1e-7, 1 - 1e-7);
+                double oldProbability = Math.Clamp(Math.Exp(observation.LogOld[i]), 1e-7, 1 - 1e-7);
+                if (observation.LogNew[i] > newBestLog)
+                {
+                    newBestLog = observation.LogNew[i];
+                    newBest = i;
+                }
+
+                if (observation.LogOld[i] > oldBestLog)
+                {
+                    oldBestLog = observation.LogOld[i];
+                    oldBest = i;
+                }
+
+                if (label >= 0.5)
+                {
+                    newWinnerMass += newProbability;
+                    oldWinnerMass += oldProbability;
+                }
+
+                newRunnerLoss -= label * Math.Log(newProbability) +
+                                 (1 - label) * Math.Log(1 - newProbability);
+                oldRunnerLoss -= label * Math.Log(oldProbability) +
+                                 (1 - label) * Math.Log(1 - oldProbability);
+            }
+
+            return new PairedRaceMetrics
+            {
+                NewTop1 = newBest >= 0 && observation.Labels[newBest] >= 0.5 ? 1d : 0d,
+                OldTop1 = oldBest >= 0 && observation.Labels[oldBest] >= 0.5 ? 1d : 0d,
+                NewRaceLogLoss = -Math.Log(Math.Clamp(newWinnerMass, 1e-7, 1d)),
+                OldRaceLogLoss = -Math.Log(Math.Clamp(oldWinnerMass, 1e-7, 1d)),
+                NewRunnerLogLoss = count == 0 ? 0d : newRunnerLoss / count,
+                OldRunnerLogLoss = count == 0 ? 0d : oldRunnerLoss / count
+            };
+        }
+
+        private static BootstrapPeriod BuildBootstrapPeriod(
+            string period,
+            IReadOnlyList<RaceObservation> observations,
+            IReadOnlyList<PairedRaceMetrics> metrics,
+            int samples)
+        {
+            int count = observations.Count;
+            if (count == 0)
+            {
+                return new BootstrapPeriod { Period = period };
+            }
+
+            double newTop1 = metrics.Average(metric => metric.NewTop1);
+            double oldTop1 = metrics.Average(metric => metric.OldTop1);
+            double newRaceLogLoss = metrics.Average(metric => metric.NewRaceLogLoss);
+            double oldRaceLogLoss = metrics.Average(metric => metric.OldRaceLogLoss);
+            double newRunnerLogLoss = metrics.Average(metric => metric.NewRunnerLogLoss);
+            double oldRunnerLogLoss = metrics.Average(metric => metric.OldRunnerLogLoss);
+
+            var top1Deltas = new double[samples];
+            var raceLogLossDeltas = new double[samples];
+            var runnerLogLossDeltas = new double[samples];
+            var random = new Random(8675309);
+            for (int sample = 0; sample < samples; sample++)
+            {
+                double top1New = 0;
+                double top1Old = 0;
+                double raceNew = 0;
+                double raceOld = 0;
+                double runnerNew = 0;
+                double runnerOld = 0;
+                for (int draw = 0; draw < count; draw++)
+                {
+                    var metric = metrics[random.Next(count)];
+                    top1New += metric.NewTop1;
+                    top1Old += metric.OldTop1;
+                    raceNew += metric.NewRaceLogLoss;
+                    raceOld += metric.OldRaceLogLoss;
+                    runnerNew += metric.NewRunnerLogLoss;
+                    runnerOld += metric.OldRunnerLogLoss;
+                }
+
+                top1Deltas[sample] = (top1New - top1Old) / count;
+                raceLogLossDeltas[sample] = (raceNew - raceOld) / count;
+                runnerLogLossDeltas[sample] = (runnerNew - runnerOld) / count;
+            }
+
+            return new BootstrapPeriod
+            {
+                Period = period,
+                RaceCount = count,
+                Metrics = new List<BootstrapDelta>
+                {
+                    BuildBootstrapDelta("top1", newTop1, oldTop1, top1Deltas, true, count, samples),
+                    BuildBootstrapDelta("raceLogLoss", newRaceLogLoss, oldRaceLogLoss, raceLogLossDeltas, false, count, samples),
+                    BuildBootstrapDelta("runnerLogLoss", newRunnerLogLoss, oldRunnerLogLoss, runnerLogLossDeltas, false, count, samples)
+                }
+            };
+        }
+
+        private static BootstrapDelta BuildBootstrapDelta(
+            string metric,
+            double newValue,
+            double oldValue,
+            double[] deltas,
+            bool higherIsBetter,
+            int raceCount,
+            int samples)
+        {
+            Array.Sort(deltas);
+            int lowIndex = Math.Clamp((int)Math.Floor((deltas.Length - 1) * 0.025), 0, deltas.Length - 1);
+            int highIndex = Math.Clamp((int)Math.Ceiling((deltas.Length - 1) * 0.975), 0, deltas.Length - 1);
+            int better = deltas.Count(delta => higherIsBetter ? delta > 0 : delta < 0);
+            return new BootstrapDelta
+            {
+                Metric = metric,
+                NewValue = newValue,
+                OldValue = oldValue,
+                Delta = newValue - oldValue,
+                ConfidenceLow = deltas[lowIndex],
+                ConfidenceHigh = deltas[highIndex],
+                ProbabilityNewBetter = samples == 0 ? 0d : (double)better / samples,
+                RaceCount = raceCount,
+                Samples = samples
             };
         }
 

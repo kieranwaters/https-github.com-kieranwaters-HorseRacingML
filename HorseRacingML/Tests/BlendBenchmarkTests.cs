@@ -12,16 +12,20 @@ namespace HorseRacingML.Tests
 {
     public class BlendBenchmarkTests
     {
-        private const string ConnectionString =
-            "Data Source=.\\SQLEXPRESS;Initial Catalog=HorseRacingML;Integrated Security=True;TrustServerCertificate=True;Connect Timeout=30";
+        // Benchmark against the dev database by default; override with
+        // HORSERACING_TEST_CONNECTION in CI/sandboxes instead of a hard-coded
+        // local instance.
+        private static readonly string ConnectionString =
+            Environment.GetEnvironmentVariable("HORSERACING_TEST_CONNECTION")
+            ?? "Data Source=.\\SQLEXPRESS;Initial Catalog=HorseRacingML;Integrated Security=True;TrustServerCertificate=True;Connect Timeout=30";
 
-        [Fact]
+        [Trait("Category", "Integration")]
+        [RequireEnvFact("RUN_BLEND_BENCHMARK", "1")]
         public void CompareOffsetModesAndBlend()
         {
-            if (!string.Equals(Environment.GetEnvironmentVariable("RUN_BLEND_BENCHMARK"), "1", StringComparison.Ordinal))
-            {
-                return;
-            }
+            Assert.Equal(
+                "1",
+                Environment.GetEnvironmentVariable("RUN_BLEND_BENCHMARK"));
 
             var configuration = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>

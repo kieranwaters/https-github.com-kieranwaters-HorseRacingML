@@ -254,11 +254,16 @@ namespace HorseRacingML.ML
             log(
                 $"[blocks-dev] split: train {trainSet.Count}, dev {devSet.Count}; " +
                 $"loading blocks {FeatureBlockNames.Format(requiredBlocks)} once");
+            // Match the production eligibility rule (Training:RequirePreOffPrice)
+            // so the ablation trains/scores on the same runner population as
+            // the deployed model instead of silently including unpriced runners.
+            bool requireMarketPrice =
+                configuration.GetValue<bool?>("Training:RequirePreOffPrice") ?? true;
             var full = datasetTrainer.LoadEncodedTrainingDataset(
                 includeRaceIds: allSet,
                 includeIdentifiers: true,
                 minimumRaceDate: null,
-                requireMarketPrice: false,
+                requireMarketPrice: requireMarketPrice,
                 metadataRaceIds: trainSet,
                 marketBlind: false);
             int trainRows = full.TrainingRaces.Sum(race => race.Runners.Count);

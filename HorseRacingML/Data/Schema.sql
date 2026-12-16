@@ -271,6 +271,60 @@ IF COL_LENGTH(N'dbo.RunnerResult', N'IngestedUtc') IS NULL
 GO
 
 /* ------------------------------------------------------------------------- */
+/* Overseas past-performance history                                         */
+/* ------------------------------------------------------------------------- */
+
+/* Runs outside GB/IRE used only as historical features for a horse running
+   in a UK/Irish race. Repeated imports are keyed by ImportKey so the same
+   source run updates in place instead of duplicating. */
+IF OBJECT_ID(N'dbo.OverseasRunnerResult', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.OverseasRunnerResult
+    (
+        OverseasRunnerResultId BIGINT        IDENTITY(1,1) NOT NULL CONSTRAINT PK_OverseasRunnerResult PRIMARY KEY,
+        HorseId                INT           NOT NULL,
+        Source                 NVARCHAR(32)  NOT NULL CONSTRAINT DF_OverseasRunnerResult_Source DEFAULT N'OverseasCsv',
+        SourceRaceId           NVARCHAR(128) NULL,
+        SourceRunnerId         NVARCHAR(128) NULL,
+        HorseName              NVARCHAR(256) NULL,
+        Country                NVARCHAR(32)  NOT NULL,
+        RaceDate               DATE          NOT NULL,
+        CourseName             NVARCHAR(256) NULL,
+        RaceType               NVARCHAR(64)  NULL,
+        Surface                NVARCHAR(64)  NULL,
+        Going                  NVARCHAR(64)  NULL,
+        DistanceYards          INT           NULL,
+        FinishPos              TINYINT       NULL,
+        RunnerCount            TINYINT       NULL,
+        OutcomeCode            NVARCHAR(32)  NULL,
+        DistanceBeatenLengths  DECIMAL(9,2)  NULL,
+        OfficialRating         SMALLINT      NULL,
+        Age                    TINYINT       NULL,
+        WeightLbs              TINYINT       NULL,
+        ImportKey              CHAR(64)      NOT NULL,
+        IngestedUtc            DATETIME2(0)  NOT NULL CONSTRAINT DF_OverseasRunnerResult_IngestedUtc DEFAULT SYSUTCDATETIME(),
+        UpdatedUtc             DATETIME2(0)  NOT NULL CONSTRAINT DF_OverseasRunnerResult_UpdatedUtc DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT FK_OverseasRunnerResult_Horse FOREIGN KEY (HorseId) REFERENCES dbo.Horse(HorseId)
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_OverseasRunnerResult_ImportKey' AND object_id = OBJECT_ID(N'dbo.OverseasRunnerResult', N'U'))
+BEGIN
+    CREATE UNIQUE INDEX UX_OverseasRunnerResult_ImportKey
+        ON dbo.OverseasRunnerResult(ImportKey);
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_OverseasRunnerResult_HorseId_RaceDate' AND object_id = OBJECT_ID(N'dbo.OverseasRunnerResult', N'U'))
+BEGIN
+    CREATE INDEX IX_OverseasRunnerResult_HorseId_RaceDate
+        ON dbo.OverseasRunnerResult(HorseId, RaceDate DESC)
+        INCLUDE (Country, RaceType, Surface, Going, DistanceYards, FinishPos, RunnerCount, OutcomeCode);
+END;
+GO
+
+/* ------------------------------------------------------------------------- */
 /* Derived run style                                                         */
 /* ------------------------------------------------------------------------- */
 
@@ -830,4 +884,374 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_GoingSnapshot_MarketI
 BEGIN
     CREATE INDEX IX_GoingSnapshot_MarketId_CapturedUtc ON dbo.GoingSnapshot(MarketId, CapturedUtc);
 END;
+GO
+
+-- Natural-key uniqueness and provenance indexes. Migrations 002/003 create
+-- these on databases provisioned before this script carried them, so they
+-- are repeated here (guarded) to make a manual `sqlcmd -i Schema.sql`
+-- install converge with a bootstrapper-provisioned one. The bootstrapper
+-- path simply skips them as already present.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_Course_Name' AND object_id = OBJECT_ID(N'dbo.Course', N'U'))
+    CREATE UNIQUE INDEX UX_Course_Name ON dbo.Course(Name);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_Trainer_Name' AND object_id = OBJECT_ID(N'dbo.Trainer', N'U'))
+    CREATE UNIQUE INDEX UX_Trainer_Name ON dbo.Trainer(Name);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_Jockey_Name' AND object_id = OBJECT_ID(N'dbo.Jockey', N'U'))
+    CREATE UNIQUE INDEX UX_Jockey_Name ON dbo.Jockey(Name);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_Horse_Name' AND object_id = OBJECT_ID(N'dbo.Horse', N'U'))
+    CREATE UNIQUE INDEX UX_Horse_Name ON dbo.Horse(Name);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_RunnerResult_RaceId_HorseId' AND object_id = OBJECT_ID(N'dbo.RunnerResult', N'U'))
+    CREATE UNIQUE INDEX UX_RunnerResult_RaceId_HorseId ON dbo.RunnerResult(RaceId, HorseId);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_PlacedBet_MarketId' AND object_id = OBJECT_ID(N'dbo.PlacedBet', N'U'))
+    CREATE UNIQUE INDEX UX_PlacedBet_MarketId ON dbo.PlacedBet(MarketId);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Race_SourceRaceId' AND object_id = OBJECT_ID(N'dbo.Race', N'U'))
+BEGIN
+    CREATE INDEX IX_Race_SourceRaceId ON dbo.Race(Source, SourceRaceId);
+END;
+GO
+
+-- RaceDate-leading index for date-range scans (GetRaceIdsBetweenDates,
+-- earliest/latest race date). Migration 008 assumed this index existed.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Race_RaceDate_ScheduledOff_RaceId' AND object_id = OBJECT_ID(N'dbo.Race', N'U'))
+BEGIN
+    CREATE INDEX IX_Race_RaceDate_ScheduledOff_RaceId ON dbo.Race(RaceDate, ScheduledOff, RaceId);
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RunnerResult_RaceId_RunnerResultId' AND object_id = OBJECT_ID(N'dbo.RunnerResult', N'U'))
+BEGIN
+    CREATE INDEX IX_RunnerResult_RaceId_RunnerResultId ON dbo.RunnerResult(RaceId, RunnerResultId);
+END;
+GO
+
+/* ------------------------------------------------------------------------- */
+/* Point-in-time racecards, official course conditions and non-runners       */
+/* ------------------------------------------------------------------------- */
+
+/* Canonical mapping from source-specific horse ids to the internal Horse row.
+   The schema is repeated in migration 016; existing Racing TV pedigree ids are
+   seeded by that migration. */
+IF OBJECT_ID(N'dbo.HorseSourceIdentity', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.HorseSourceIdentity
+    (
+        HorseSourceIdentityId INT           IDENTITY(1,1) NOT NULL CONSTRAINT PK_HorseSourceIdentity PRIMARY KEY,
+        HorseId               INT           NULL,
+        Source                NVARCHAR(32)  NOT NULL,
+        SourceHorseId         NVARCHAR(128) NOT NULL,
+        SourceName            NVARCHAR(256) NULL,
+        NormalizedName        NVARCHAR(256) NOT NULL,
+        CountrySuffix         NVARCHAR(16)  NULL,
+        Sex                   NVARCHAR(32)  NULL,
+        FoalingYear           SMALLINT      NULL,
+        FirstSeenUtc          DATETIME2(0)  NOT NULL CONSTRAINT DF_HorseSourceIdentity_FirstSeenUtc DEFAULT SYSUTCDATETIME(),
+        LastSeenUtc           DATETIME2(0)  NOT NULL CONSTRAINT DF_HorseSourceIdentity_LastSeenUtc DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT FK_HorseSourceIdentity_Horse FOREIGN KEY (HorseId) REFERENCES dbo.Horse(HorseId)
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_HorseSourceIdentity_Source_SourceHorseId' AND object_id = OBJECT_ID(N'dbo.HorseSourceIdentity', N'U'))
+    CREATE UNIQUE INDEX UX_HorseSourceIdentity_Source_SourceHorseId ON dbo.HorseSourceIdentity(Source, SourceHorseId);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_HorseSourceIdentity_HorseId' AND object_id = OBJECT_ID(N'dbo.HorseSourceIdentity', N'U'))
+    CREATE INDEX IX_HorseSourceIdentity_HorseId ON dbo.HorseSourceIdentity(HorseId);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_HorseSourceIdentity_NormalizedName' AND object_id = OBJECT_ID(N'dbo.HorseSourceIdentity', N'U'))
+    CREATE INDEX IX_HorseSourceIdentity_NormalizedName ON dbo.HorseSourceIdentity(NormalizedName);
+GO
+
+IF OBJECT_ID(N'dbo.CourseConditionSnapshot', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.CourseConditionSnapshot
+    (
+        ConditionSnapshotId BIGINT        IDENTITY(1,1) NOT NULL CONSTRAINT PK_CourseConditionSnapshot PRIMARY KEY,
+        FixtureYear         SMALLINT      NOT NULL,
+        FixtureId           INT           NOT NULL,
+        CourseId            SMALLINT      NULL,
+        CourseName          NVARCHAR(256) NULL,
+        FixtureDate         DATE          NOT NULL,
+        FixtureType         NVARCHAR(32)  NULL,
+        CapturedUtc         DATETIME2(0)  NOT NULL CONSTRAINT DF_CourseConditionSnapshot_CapturedUtc DEFAULT SYSUTCDATETIME(),
+        LastObservedUtc     DATETIME2(0)  NOT NULL CONSTRAINT DF_CourseConditionSnapshot_LastObservedUtc DEFAULT SYSUTCDATETIME(),
+        OfficialGoing       NVARCHAR(1024) NULL,
+        GroundText          NVARCHAR(128) NULL,
+        GoingStick          FLOAT         NULL,
+        GoingStickUpdatedAt DATETIME2(0)  NULL,
+        GoingStickComment   NVARCHAR(512) NULL,
+        Rails               NVARCHAR(2000) NULL,
+        Stalls              NVARCHAR(1000) NULL,
+        WateringStatus      NVARCHAR(128) NULL,
+        Watering            NVARCHAR(2000) NULL,
+        Weather             NVARCHAR(2000) NULL,
+        InspectionStatus    NVARCHAR(512) NULL,
+        InspectionText      NVARCHAR(1000) NULL,
+        OtherText           NVARCHAR(2000) NULL,
+        Abandoned           BIT           NOT NULL CONSTRAINT DF_CourseConditionSnapshot_Abandoned DEFAULT 0,
+        AbandonmentText     NVARCHAR(1000) NULL,
+        LowSunProvision     NVARCHAR(500) NULL,
+        SourceUpdatedAt     DATETIME2(0)  NULL,
+        Source              NVARCHAR(32)  NOT NULL CONSTRAINT DF_CourseConditionSnapshot_Source DEFAULT 'BHA',
+        ContentHash         CHAR(64)      NOT NULL,
+        CONSTRAINT FK_CourseConditionSnapshot_Course FOREIGN KEY (CourseId) REFERENCES dbo.Course(CourseId)
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_CourseConditionSnapshot_Fixture_Content' AND object_id = OBJECT_ID(N'dbo.CourseConditionSnapshot', N'U'))
+    CREATE UNIQUE INDEX UX_CourseConditionSnapshot_Fixture_Content ON dbo.CourseConditionSnapshot(FixtureYear, FixtureId, ContentHash);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_CourseConditionSnapshot_Date_Course' AND object_id = OBJECT_ID(N'dbo.CourseConditionSnapshot', N'U'))
+    CREATE INDEX IX_CourseConditionSnapshot_Date_Course ON dbo.CourseConditionSnapshot(FixtureDate, CourseId, CapturedUtc);
+GO
+
+IF OBJECT_ID(N'dbo.CourseConditionTrackSnapshot', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.CourseConditionTrackSnapshot
+    (
+        TrackSnapshotId        BIGINT        IDENTITY(1,1) NOT NULL CONSTRAINT PK_CourseConditionTrackSnapshot PRIMARY KEY,
+        ConditionSnapshotId    BIGINT        NOT NULL,
+        SourceTrackId          INT           NULL,
+        RaceType               NVARCHAR(64)  NULL,
+        SubTrack               NVARCHAR(128) NULL,
+        SubCourse              NVARCHAR(128) NULL,
+        GroundText             NVARCHAR(128) NULL,
+        ConditionInPlacesText  NVARCHAR(128) NULL,
+        GoingStick             FLOAT         NULL,
+        GoingStickUpdatedAt    DATETIME2(0)  NULL,
+        GoingStickComment      NVARCHAR(512) NULL,
+        GroundComment          NVARCHAR(128) NULL,
+        SourceUpdatedAt        DATETIME2(0)  NULL,
+        CONSTRAINT FK_CourseConditionTrackSnapshot_Snapshot FOREIGN KEY (ConditionSnapshotId)
+            REFERENCES dbo.CourseConditionSnapshot(ConditionSnapshotId) ON DELETE CASCADE
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_CourseConditionTrackSnapshot_Snapshot' AND object_id = OBJECT_ID(N'dbo.CourseConditionTrackSnapshot', N'U'))
+    CREATE INDEX IX_CourseConditionTrackSnapshot_Snapshot ON dbo.CourseConditionTrackSnapshot(ConditionSnapshotId);
+GO
+
+IF OBJECT_ID(N'dbo.CourseConditionHistory', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.CourseConditionHistory
+    (
+        ConditionHistoryId     BIGINT        IDENTITY(1,1) NOT NULL CONSTRAINT PK_CourseConditionHistory PRIMARY KEY,
+        FixtureYear            SMALLINT      NOT NULL,
+        FixtureId              INT           NOT NULL,
+        CourseId               SMALLINT      NULL,
+        CourseName             NVARCHAR(256) NULL,
+        FixtureDate            DATE          NULL,
+        SourceTimestamp        DATETIME2(0)  NULL,
+        TrackType              NVARCHAR(32)  NULL,
+        GroundText             NVARCHAR(128) NULL,
+        ConditionInPlacesText  NVARCHAR(128) NULL,
+        GoingStick             FLOAT         NULL,
+        GoingStickUpdatedAt    DATETIME2(0)  NULL,
+        GoingStickComment      NVARCHAR(512) NULL,
+        GroundComment          NVARCHAR(MAX) NULL,
+        Rails                  NVARCHAR(2000) NULL,
+        Stalls                 NVARCHAR(1000) NULL,
+        WateringStatus         NVARCHAR(128) NULL,
+        Watering               NVARCHAR(2000) NULL,
+        Weather                NVARCHAR(2000) NULL,
+        Abandoned              BIT           NOT NULL CONSTRAINT DF_CourseConditionHistory_Abandoned DEFAULT 0,
+        AbandonmentText        NVARCHAR(1000) NULL,
+        TracksJson             NVARCHAR(MAX) NULL,
+        ContentHash            CHAR(64)      NOT NULL,
+        FetchedUtc             DATETIME2(0)  NOT NULL CONSTRAINT DF_CourseConditionHistory_FetchedUtc DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT FK_CourseConditionHistory_Course FOREIGN KEY (CourseId) REFERENCES dbo.Course(CourseId)
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_CourseConditionHistory_Fixture_Content' AND object_id = OBJECT_ID(N'dbo.CourseConditionHistory', N'U'))
+    CREATE UNIQUE INDEX UX_CourseConditionHistory_Fixture_Content ON dbo.CourseConditionHistory(FixtureYear, FixtureId, ContentHash);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_CourseConditionHistory_Date' AND object_id = OBJECT_ID(N'dbo.CourseConditionHistory', N'U'))
+    CREATE INDEX IX_CourseConditionHistory_Date ON dbo.CourseConditionHistory(FixtureDate, CourseId, SourceTimestamp);
+GO
+
+IF OBJECT_ID(N'dbo.RacecardSnapshot', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.RacecardSnapshot
+    (
+        RacecardSnapshotId       BIGINT        IDENTITY(1,1) NOT NULL CONSTRAINT PK_RacecardSnapshot PRIMARY KEY,
+        FixtureYear              SMALLINT      NOT NULL,
+        FixtureId                INT           NOT NULL,
+        SourceRaceId             INT           NOT NULL,
+        DivisionSequence         SMALLINT      NOT NULL CONSTRAINT DF_RacecardSnapshot_DivisionSequence DEFAULT 0,
+        RaceId                   INT           NULL,
+        CourseId                 SMALLINT      NULL,
+        CourseName               NVARCHAR(256) NULL,
+        FixtureDate              DATE          NOT NULL,
+        RaceTime                 TIME(0)       NULL,
+        RaceName                 NVARCHAR(512) NULL,
+        RaceType                 NVARCHAR(64)  NULL,
+        Surface                  NVARCHAR(64)  NULL,
+        RaceClass                TINYINT       NULL,
+        AgeLimit                 NVARCHAR(64)  NULL,
+        DistanceYards            INT           NULL,
+        DistanceText             NVARCHAR(64)  NULL,
+        DistanceChangeYards      INT           NULL,
+        DistanceChangeText       NVARCHAR(64)  NULL,
+        GoingText                NVARCHAR(512) NULL,
+        TrackConditionText       NVARCHAR(512) NULL,
+        TrackGoingStick          FLOAT         NULL,
+        TrackGoingStickUpdatedAt DATETIME2(0)  NULL,
+        PrizeAmount              DECIMAL(12,2) NULL,
+        PrizeCurrency            NVARCHAR(8)   NULL,
+        CapturedUtc              DATETIME2(0)  NOT NULL CONSTRAINT DF_RacecardSnapshot_CapturedUtc DEFAULT SYSUTCDATETIME(),
+        LastObservedUtc          DATETIME2(0)  NOT NULL CONSTRAINT DF_RacecardSnapshot_LastObservedUtc DEFAULT SYSUTCDATETIME(),
+        Source                   NVARCHAR(32)  NOT NULL CONSTRAINT DF_RacecardSnapshot_Source DEFAULT 'BHA',
+        ContentHash              CHAR(64)      NOT NULL,
+        CONSTRAINT FK_RacecardSnapshot_Race FOREIGN KEY (RaceId) REFERENCES dbo.Race(RaceId),
+        CONSTRAINT FK_RacecardSnapshot_Course FOREIGN KEY (CourseId) REFERENCES dbo.Course(CourseId)
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_RacecardSnapshot_SourceRace_Content' AND object_id = OBJECT_ID(N'dbo.RacecardSnapshot', N'U'))
+    CREATE UNIQUE INDEX UX_RacecardSnapshot_SourceRace_Content ON dbo.RacecardSnapshot(FixtureYear, FixtureId, SourceRaceId, DivisionSequence, ContentHash);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RacecardSnapshot_Date_Course' AND object_id = OBJECT_ID(N'dbo.RacecardSnapshot', N'U'))
+    CREATE INDEX IX_RacecardSnapshot_Date_Course ON dbo.RacecardSnapshot(FixtureDate, CourseId, CapturedUtc);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RacecardSnapshot_SourceRace' AND object_id = OBJECT_ID(N'dbo.RacecardSnapshot', N'U'))
+    CREATE INDEX IX_RacecardSnapshot_SourceRace ON dbo.RacecardSnapshot(FixtureYear, FixtureId, SourceRaceId, DivisionSequence, CapturedUtc);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RacecardSnapshot_RaceId' AND object_id = OBJECT_ID(N'dbo.RacecardSnapshot', N'U'))
+    CREATE INDEX IX_RacecardSnapshot_RaceId ON dbo.RacecardSnapshot(RaceId, CapturedUtc);
+GO
+
+IF OBJECT_ID(N'dbo.RacecardRunnerSnapshot', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.RacecardRunnerSnapshot
+    (
+        RunnerSnapshotId      BIGINT        IDENTITY(1,1) NOT NULL CONSTRAINT PK_RacecardRunnerSnapshot PRIMARY KEY,
+        RacecardSnapshotId    BIGINT        NOT NULL,
+        SourceAnimalId        BIGINT        NULL,
+        HorseId               INT           NULL,
+        SourceHorseName       NVARCHAR(256) NULL,
+        HorseName             NVARCHAR(256) NOT NULL,
+        ClothNumber           TINYINT       NULL,
+        Draw                  TINYINT       NULL,
+        Age                   TINYINT       NULL,
+        Sex                   NVARCHAR(32)  NULL,
+        SourceTrainerId       BIGINT        NULL,
+        TrainerId             SMALLINT      NULL,
+        TrainerName           NVARCHAR(256) NULL,
+        SourceJockeyId        BIGINT        NULL,
+        JockeyId              SMALLINT      NULL,
+        JockeyName            NVARCHAR(256) NULL,
+        WeightLbs             SMALLINT      NULL,
+        WeightText            NVARCHAR(32)  NULL,
+        JockeyClaimLbs        TINYINT       NULL,
+        PenaltyLbs            SMALLINT      NULL,
+        OfficialRating        SMALLINT      NULL,
+        HeadgearCode          NVARCHAR(16)  NULL,
+        HeadgearDescription   NVARCHAR(128) NULL,
+        HeadgearAbbreviation  NVARCHAR(32)  NULL,
+        WindSurgeryFirstRun   BIT           NULL,
+        IsReserve             BIT           NOT NULL CONSTRAINT DF_RacecardRunnerSnapshot_IsReserve DEFAULT 0,
+        ReserveNumber         TINYINT       NULL,
+        RunnerStatus          NVARCHAR(64)  NULL,
+        EntryStatus           NVARCHAR(64)  NULL,
+        IsNonRunner           BIT           NOT NULL CONSTRAINT DF_RacecardRunnerSnapshot_IsNonRunner DEFAULT 0,
+        NonRunnerReason       NVARCHAR(256) NULL,
+        NonRunnerDeclaredAt   DATETIME2(0)  NULL,
+        IsCourseWinner        BIT           NULL,
+        IsDistanceWinner      BIT           NULL,
+        CONSTRAINT FK_RacecardRunnerSnapshot_Snapshot FOREIGN KEY (RacecardSnapshotId)
+            REFERENCES dbo.RacecardSnapshot(RacecardSnapshotId) ON DELETE CASCADE,
+        CONSTRAINT FK_RacecardRunnerSnapshot_Horse FOREIGN KEY (HorseId) REFERENCES dbo.Horse(HorseId),
+        CONSTRAINT FK_RacecardRunnerSnapshot_Trainer FOREIGN KEY (TrainerId) REFERENCES dbo.Trainer(TrainerId),
+        CONSTRAINT FK_RacecardRunnerSnapshot_Jockey FOREIGN KEY (JockeyId) REFERENCES dbo.Jockey(JockeyId)
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RacecardRunnerSnapshot_Snapshot' AND object_id = OBJECT_ID(N'dbo.RacecardRunnerSnapshot', N'U'))
+    CREATE INDEX IX_RacecardRunnerSnapshot_Snapshot ON dbo.RacecardRunnerSnapshot(RacecardSnapshotId);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RacecardRunnerSnapshot_HorseId' AND object_id = OBJECT_ID(N'dbo.RacecardRunnerSnapshot', N'U'))
+    CREATE INDEX IX_RacecardRunnerSnapshot_HorseId ON dbo.RacecardRunnerSnapshot(HorseId, RacecardSnapshotId);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RacecardRunnerSnapshot_SourceAnimalId' AND object_id = OBJECT_ID(N'dbo.RacecardRunnerSnapshot', N'U'))
+    CREATE INDEX IX_RacecardRunnerSnapshot_SourceAnimalId ON dbo.RacecardRunnerSnapshot(SourceAnimalId, RacecardSnapshotId);
+GO
+
+IF OBJECT_ID(N'dbo.NonRunnerEvent', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.NonRunnerEvent
+    (
+        NonRunnerEventId    BIGINT        IDENTITY(1,1) NOT NULL CONSTRAINT PK_NonRunnerEvent PRIMARY KEY,
+        Source              NVARCHAR(32)  NOT NULL CONSTRAINT DF_NonRunnerEvent_Source DEFAULT 'BHA',
+        RaceKey             NVARCHAR(160) NOT NULL,
+        RunnerKey           NVARCHAR(320) NOT NULL,
+        FixtureYear         SMALLINT      NOT NULL,
+        FixtureId           INT           NOT NULL,
+        SourceRaceId        INT           NULL,
+        DivisionSequence    SMALLINT      NULL,
+        FixtureDate         DATE          NULL,
+        CourseName          NVARCHAR(256) NULL,
+        ScheduledOff        TIME(0)       NULL,
+        RaceTitle           NVARCHAR(512) NULL,
+        SourceAnimalId      BIGINT        NULL,
+        HorseName           NVARCHAR(256) NOT NULL,
+        NormalizedHorseName NVARCHAR(256) NOT NULL,
+        ClothNumber         TINYINT       NULL,
+        Draw                TINYINT       NULL,
+        Reason              NVARCHAR(256) NULL,
+        DeclaredAt          DATETIME2(0)  NULL,
+        FirstObservedUtc    DATETIME2(0)  NOT NULL CONSTRAINT DF_NonRunnerEvent_FirstObservedUtc DEFAULT SYSUTCDATETIME(),
+        LastObservedUtc     DATETIME2(0)  NOT NULL CONSTRAINT DF_NonRunnerEvent_LastObservedUtc DEFAULT SYSUTCDATETIME()
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_NonRunnerEvent_Source_Race_Runner' AND object_id = OBJECT_ID(N'dbo.NonRunnerEvent', N'U'))
+    CREATE UNIQUE INDEX UX_NonRunnerEvent_Source_Race_Runner ON dbo.NonRunnerEvent(Source, RaceKey, RunnerKey);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_NonRunnerEvent_Date_Course' AND object_id = OBJECT_ID(N'dbo.NonRunnerEvent', N'U'))
+    CREATE INDEX IX_NonRunnerEvent_Date_Course ON dbo.NonRunnerEvent(FixtureDate, CourseName, SourceRaceId);
+GO
+
+IF OBJECT_ID(N'dbo.BhaFixtureCaptureCheckpoint', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.BhaFixtureCaptureCheckpoint
+    (
+        FixtureYear      SMALLINT     NOT NULL,
+        FixtureId        INT          NOT NULL,
+        FixtureDate      DATE         NOT NULL,
+        RaceCount        INT          NOT NULL CONSTRAINT DF_BhaFixtureCaptureCheckpoint_RaceCount DEFAULT 0,
+        LastCompletedUtc DATETIME2(0) NOT NULL CONSTRAINT DF_BhaFixtureCaptureCheckpoint_LastCompletedUtc DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT PK_BhaFixtureCaptureCheckpoint PRIMARY KEY (FixtureYear, FixtureId)
+    );
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_BhaFixtureCaptureCheckpoint_Date' AND object_id = OBJECT_ID(N'dbo.BhaFixtureCaptureCheckpoint', N'U'))
+    CREATE INDEX IX_BhaFixtureCaptureCheckpoint_Date ON dbo.BhaFixtureCaptureCheckpoint(FixtureDate);
 GO

@@ -25,8 +25,16 @@ namespace HorseRacingML.ML
         public double Temperature { get; init; }
         public double DevBrier { get; init; }
         public double DevLogLoss { get; init; }
+        public double DevRaceLogLoss { get; init; }
+        public double DevTop1Accuracy { get; init; }
+        public double DevTop3Accuracy { get; init; }
+        public double DevCalibrationError { get; init; }
         public double TestBrier { get; init; }
         public double TestLogLoss { get; init; }
+        public double TestRaceLogLoss { get; init; }
+        public double TestTop1Accuracy { get; init; }
+        public double TestTop3Accuracy { get; init; }
+        public double TestCalibrationError { get; init; }
         public double DevMarketBrier { get; init; }
         public double DevMarketLogLoss { get; init; }
         public double TestMarketBrier { get; init; }
@@ -39,6 +47,10 @@ namespace HorseRacingML.ML
         public double? TestBrierDeltaVsBaseline { get; set; }
         public double? DevLogLossDeltaVsBaseline { get; set; }
         public double? TestLogLossDeltaVsBaseline { get; set; }
+        public double? DevRaceLogLossDeltaVsBaseline { get; set; }
+        public double? TestRaceLogLossDeltaVsBaseline { get; set; }
+        public double? DevCalibrationErrorDeltaVsBaseline { get; set; }
+        public double? TestCalibrationErrorDeltaVsBaseline { get; set; }
         public double? DevBlendLogLossDeltaVsBaseline { get; set; }
         public double? TestBlendLogLossDeltaVsBaseline { get; set; }
     }
@@ -62,16 +74,20 @@ namespace HorseRacingML.ML
             var lines = new List<string>
             {
                 $"Feature-block benchmark (parameter {ParameterId}); each row = {BaselineFeatureBlocks} + block",
-                "block            dims      devBrier   devLL      dDevBrier  devBlendLL dDevBlendLL  testBrier  testLL     dTestBrier testBlendLL dTestBlendLL"
+                "block            dims      devBrier   devLL      dDevBrier  devRaceLL  dDevRaceLL devTop1 devTop3 devECE   devBlendLL dDevBlendLL  testBrier  testLL     dTestBrier testRaceLL dTestRaceLL testTop1 testTop3 testECE  testBlendLL dTestBlendLL"
             };
 
             foreach (var row in Rows)
             {
                 lines.Add(
                     $"{row.Block,-16} {row.FeatureCount,8}  {D(row.DevBrier),10} {D(row.DevLogLoss),10} " +
-                    $"{Delta(row.DevBrierDeltaVsBaseline),10} {D(row.DevBlendLogLoss),10} " +
+                    $"{Delta(row.DevBrierDeltaVsBaseline),10} {D(row.DevRaceLogLoss),10} " +
+                    $"{Delta(row.DevRaceLogLossDeltaVsBaseline),10} {D(row.DevTop1Accuracy),7} {D(row.DevTop3Accuracy),7} " +
+                    $"{D(row.DevCalibrationError),7} {D(row.DevBlendLogLoss),10} " +
                     $"{Delta(row.DevBlendLogLossDeltaVsBaseline),11} {D(row.TestBrier),10} " +
                     $"{D(row.TestLogLoss),10} {Delta(row.TestBrierDeltaVsBaseline),10} " +
+                    $"{D(row.TestRaceLogLoss),10} {Delta(row.TestRaceLogLossDeltaVsBaseline),10} " +
+                    $"{D(row.TestTop1Accuracy),8} {D(row.TestTop3Accuracy),8} {D(row.TestCalibrationError),7} " +
                     $"{D(row.TestBlendLogLoss),11} {Delta(row.TestBlendLogLossDeltaVsBaseline),11}");
             }
 
@@ -194,7 +210,8 @@ namespace HorseRacingML.ML
                 ("DeepForm", FeatureBlocks.DeepForm, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.DeepForm)),
                 ("MarketLiquidity", FeatureBlocks.MarketLiquidity, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.MarketLiquidity)),
                 ("Sectionals", FeatureBlocks.Sectionals, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.Sectionals)),
-                ("Breeding", FeatureBlocks.Breeding, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.Breeding))
+                ("Breeding", FeatureBlocks.Breeding, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.Breeding)),
+                ("OverseasForm", FeatureBlocks.OverseasForm, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.OverseasForm))
             };
 
             var requestedBlocks = onlyBlocks is null || onlyBlocks.Count == 0
@@ -261,6 +278,14 @@ namespace HorseRacingML.ML
                     devView,
                     persistWeights: false,
                     earlyStopOnValidation: true);
+                var devRaceMetrics = RaceMetrics.Compute(
+                    devResult.ValidationRaceIds,
+                    devResult.ValidationPredictions,
+                    devResult.ValidationLabels);
+                double devCalibrationError = RaceMetrics.ComputeExpectedCalibrationError(
+                    devResult.ValidationRaceIds,
+                    devResult.ValidationPredictions,
+                    devResult.ValidationLabels);
                 var (devMarketLogLoss, devMarketBrier) =
                     PaceFeatureBenchmark.ComputeMarketMetrics(devResult.ValidationExamples, commissionRate);
 
@@ -296,6 +321,14 @@ namespace HorseRacingML.ML
                     earlyStopOnValidation: false,
                     blendModelWeight: devBlend?.ModelWeight ?? 1d,
                     blendMarketWeight: devBlend?.MarketWeight ?? 0d);
+                var testRaceMetrics = RaceMetrics.Compute(
+                    testResult.ValidationRaceIds,
+                    testResult.ValidationPredictions,
+                    testResult.ValidationLabels);
+                double testCalibrationError = RaceMetrics.ComputeExpectedCalibrationError(
+                    testResult.ValidationRaceIds,
+                    testResult.ValidationPredictions,
+                    testResult.ValidationLabels);
                 var (testMarketLogLoss, testMarketBrier) =
                     PaceFeatureBenchmark.ComputeMarketMetrics(testResult.ValidationExamples, commissionRate);
 
@@ -326,8 +359,16 @@ namespace HorseRacingML.ML
                     Temperature = devResult.ValidationTemperature,
                     DevBrier = devResult.ValidationBrier,
                     DevLogLoss = devResult.ValidationLoss,
+                    DevRaceLogLoss = devRaceMetrics.RaceLogLoss,
+                    DevTop1Accuracy = devRaceMetrics.Top1Accuracy,
+                    DevTop3Accuracy = devRaceMetrics.Top3Accuracy,
+                    DevCalibrationError = devCalibrationError,
                     TestBrier = testResult.ValidationBrier,
                     TestLogLoss = testResult.ValidationLoss,
+                    TestRaceLogLoss = testRaceMetrics.RaceLogLoss,
+                    TestTop1Accuracy = testRaceMetrics.Top1Accuracy,
+                    TestTop3Accuracy = testRaceMetrics.Top3Accuracy,
+                    TestCalibrationError = testCalibrationError,
                     DevMarketBrier = devMarketBrier,
                     DevMarketLogLoss = devMarketLogLoss,
                     TestMarketBrier = testMarketBrier,
@@ -363,6 +404,12 @@ namespace HorseRacingML.ML
                 row.TestBrierDeltaVsBaseline = row.TestBrier - baseline.TestBrier;
                 row.DevLogLossDeltaVsBaseline = row.DevLogLoss - baseline.DevLogLoss;
                 row.TestLogLossDeltaVsBaseline = row.TestLogLoss - baseline.TestLogLoss;
+                row.DevRaceLogLossDeltaVsBaseline = row.DevRaceLogLoss - baseline.DevRaceLogLoss;
+                row.TestRaceLogLossDeltaVsBaseline = row.TestRaceLogLoss - baseline.TestRaceLogLoss;
+                row.DevCalibrationErrorDeltaVsBaseline =
+                    row.DevCalibrationError - baseline.DevCalibrationError;
+                row.TestCalibrationErrorDeltaVsBaseline =
+                    row.TestCalibrationError - baseline.TestCalibrationError;
                 if (row.DevBlendLogLoss.HasValue && baseline.DevBlendLogLoss.HasValue)
                 {
                     row.DevBlendLogLossDeltaVsBaseline =

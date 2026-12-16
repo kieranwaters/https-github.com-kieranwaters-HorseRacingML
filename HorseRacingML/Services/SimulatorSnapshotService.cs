@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using HorseRacingML.Configuration;
 using HorseRacingML.Data;
 using HorseRacingML.ML;
 using HorseRacingML.Models;
@@ -45,22 +46,17 @@ namespace HorseRacingML.Services
             _trainer = trainer;
             _store = store;
             _logger = logger;
-            _minimumRaceDate = configuration.GetValue<DateTime?>("Training:SimulatorMinimumRaceDate")
-                ?? new DateTime(2017, 1, 1);
-            _maxTrainingRaces = Math.Max(
-                1_000,
-                configuration.GetValue<int?>("Training:SimulatorMaxTrainingRaces") ?? 200_000);
-            _maxRunners = Math.Max(
-                10_000,
-                configuration.GetValue<int?>("Training:SimulatorMaxRunners") ?? 1_000_000);
-            _keepUnpricedRunners = configuration.GetValue<bool?>("Training:KeepUnpricedRunners") ?? true;
-            _requirePreOffPrice = configuration.GetValue<bool?>("Training:RequirePreOffPrice") ?? true;
-            _seed = configuration.GetValue<int?>("Training:Seed") ?? 42;
-            _raceBatchSize = Math.Max(1, configuration.GetValue<int?>("Training:RaceBatchSize") ?? 64);
-            _winRateAlpha = configuration.GetValue<double?>("WinRateAlpha") ?? 1.0;
-            _winRateBeta = configuration.GetValue<double?>("WinRateBeta") ?? 9.0;
-            _modelDirectory = ModelArtifactStore.ResolveDirectory(
-                configuration.GetValue<string>("Training:ModelDirectory"));
+            var training = TrainingOptions.Bind(configuration);
+            _minimumRaceDate = training.SimulatorMinimumRaceDate;
+            _maxTrainingRaces = Math.Max(1_000, training.SimulatorMaxTrainingRaces);
+            _maxRunners = Math.Max(10_000, training.SimulatorMaxRunners);
+            _keepUnpricedRunners = training.KeepUnpricedRunners;
+            _requirePreOffPrice = training.RequirePreOffPrice;
+            _seed = training.Seed;
+            _raceBatchSize = Math.Max(1, training.RaceBatchSize);
+            _winRateAlpha = training.WinRateAlpha;
+            _winRateBeta = training.WinRateBeta;
+            _modelDirectory = ModelArtifactStore.ResolveDirectory(training.ModelDirectory);
         }
 
         public async Task<(bool Success, string? Error, string? SnapshotKey)> PrepareAndStoreAsync(
@@ -207,6 +203,12 @@ namespace HorseRacingML.Services
                         }
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    // Cancellation must never be swallowed into the retrain
+                    // fallback: that would keep a cancelled job running.
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(
@@ -271,7 +273,8 @@ namespace HorseRacingML.Services
                         includeIdentifiers: true,
                         requireMarketPrice: !_keepUnpricedRunners,
                         metadataRaceIds: trainingSet,
-                        marketBlind: savedParameter.MarketBlind),
+                        marketBlind: savedParameter.MarketBlind,
+                        cancellationToken: cancellationToken),
                     cancellationToken);
                 if (dataset.TrainingRaces.Count == 0 || dataset.ValidationRaces.Count == 0)
                 {
@@ -303,6 +306,9 @@ namespace HorseRacingML.Services
                     $"Training on {dataset.TrainingRaces.Count:N0} races",
                     55,
                     84,
+                    // The token must reach Train itself: Task.Run's token only
+                    // prevents starting the delegate, it cannot stop training
+                    // once running. Train checks it between epochs/batches.
                     () => _trainer.Train(
                         parameter,
                         0,
@@ -312,10 +318,15 @@ namespace HorseRacingML.Services
                         temperatureOverride: temperatureOverride,
                         earlyStopOnValidation: false,
                         blendModelWeight: savedParameter.BlendModelWeight ?? 1d,
-                        blendMarketWeight: savedParameter.BlendMarketWeight ?? 0d),
+                        blendMarketWeight: savedParameter.BlendMarketWeight ?? 0d,
+                        cancellationToken: cancellationToken),
                     cancellationToken);
 
                 report("Calibrating validation probabilities", 86);
+                // The live runtime applies the top-level probability exponent
+                // before blending/edges. Match it for the retrained replica so
+                // retrain snapshots and saved-model snapshots share one space.
+                result = HyperparameterTrainer.ApplyFinalProbabilityExponent(result);
                 predictions = MarketBlendCalibration.ApplyFullField(
                     result.ValidationPredictions,
                     result.ValidationRaceIds,

@@ -4,10 +4,11 @@
 @using System.Linq
 @{
     ViewData["Title"] = "Day Report";
+    var culture = CultureInfo.CurrentCulture;
     var generatedLocal = Model.GeneratedAt.ToLocalTime();
     var bankrollText = Model.Bankroll > 0
-        ? Model.Bankroll.ToString("C", CultureInfo.CurrentCulture)
-        : Model.Bankroll.ToString("0.00", CultureInfo.CurrentCulture);
+        ? Model.Bankroll.ToString("C", culture)
+        : Model.Bankroll.ToString("0.00", culture);
 
     string FormatProbabilityPercent(double value, CultureInfo culture)
     {
@@ -45,219 +46,757 @@
 
         return value.ToString("P6", culture);
     }
-}
 
-<div class="d-flex justify-content-between align-items-center mb-3">
-    <div>
-        <h1 class="mb-0">Day Report</h1>
-        <p class="text-muted mb-0">
-            Generated @generatedLocal.ToString("f", CultureInfo.CurrentCulture)
-            <span class="ms-2">Bankroll: @bankrollText</span>
-            <span class="ms-2">Edge and Kelly are net of commission.</span>
-        </p>
-    </div>
-    <button type="button" id="saveReportButton" class="btn btn-outline-primary">Save Report</button>
-</div>
-
-@if (Model.Races == null || Model.Races.Count == 0)
-{
-    <div class="alert alert-info">No race data was captured while scanning the open markets.</div>
-}
-else
-{
-    foreach (var race in Model.Races)
+    string FormatPercent(double? value, bool signed = false)
     {
-        var raceTitle = string.IsNullOrWhiteSpace(race.RaceTitle)
-            ? "Unknown Race"
-            : race.RaceTitle;
-
-        var venueParts = new[] { race.VenueName, race.VenueCountry }
-            .Where(p => !string.IsNullOrWhiteSpace(p))
-            .ToList();
-
-        var scheduleParts = new List<string>();
-        if (race.RaceDate.HasValue)
+        if (!value.HasValue || !double.IsFinite(value.Value))
         {
-            scheduleParts.Add(race.RaceDate.Value.ToString("yyyy-MM-dd", CultureInfo.CurrentCulture));
+            return "-";
         }
 
-        if (race.OffTime.HasValue)
-        {
-            scheduleParts.Add(race.OffTime.Value.ToString(@"hh\:mm", CultureInfo.CurrentCulture));
-        }
+        var percent = value.Value * 100d;
+        var sign = signed && percent > 0 ? "+" : string.Empty;
+        return sign + percent.ToString("0.##", culture) + "%";
+    }
 
-        var bookParts = new List<string>();
-        if (race.BackBookPercentage.HasValue)
-        {
-            bookParts.Add($"Back {race.BackBookPercentage.Value.ToString("0.##", CultureInfo.CurrentCulture)}%");
-        }
+    string FormatStake(decimal? value) =>
+        value.HasValue && value.Value > 0m ? value.Value.ToString("0.00", culture) : "-";
 
-        if (race.LayBookPercentage.HasValue)
-        {
-            bookParts.Add($"Lay {race.LayBookPercentage.Value.ToString("0.##", CultureInfo.CurrentCulture)}%");
-        }
+    string DescribeStrategy(SimulatorSelectionStrategy strategy) => strategy switch
+    {
+        SimulatorSelectionStrategy.HighestEdge => "Highest edge",
+        SimulatorSelectionStrategy.HighestDifferential => "Highest differential",
+        SimulatorSelectionStrategy.HighestKelly => "Highest Kelly",
+        SimulatorSelectionStrategy.ShortestPrice => "Shortest price",
+        SimulatorSelectionStrategy.MarketFavourite => "Market favourite",
+        SimulatorSelectionStrategy.ModelTopPick => "Model top pick",
+        _ => strategy.ToString()
+    };
 
-        var orderedRunners = (race.Runners ?? Enumerable.Empty<RunnerDayReport>())
-            .OrderByDescending(r => r.Differential ?? double.NegativeInfinity)
-            .ToList();
+    string DescribePriceSource(SimulatorPriceSource source) => source switch
+    {
+        SimulatorPriceSource.StartingPrice => "Starting price (unavailable live)",
+        SimulatorPriceSource.BetfairSp => "Betfair SP (live back-price proxy)",
+        SimulatorPriceSource.LastTraded => "Last traded (live back-price proxy)",
+        SimulatorPriceSource.BestAvailable => "Best available (live back-price proxy)",
+        _ => source.ToString()
+    };
 
-        <div class="card mb-4">
-            <div class="card-header bg-light">
-                <h2 class="h5 mb-1">@raceTitle</h2>
-                <div class="small text-muted">
-                    @if (venueParts.Count > 0)
-                    {
-                        <span>@string.Join(" - ", venueParts)</span>
-                    }
+    var applied = Model.RecommendationFilter;
+    var stakeSummary = applied.StakeMode switch
+    {
+        SimulatorStakeMode.Kelly => $"Kelly (max {applied.MaxKellyPercent.ToString("0.##", culture)}%)",
+        SimulatorStakeMode.Flat => $"Flat ({applied.FlatStake.ToString("0.00", culture)} per bet)",
+        SimulatorStakeMode.BankrollPercent =>
+            $"{applied.BankrollPercent.ToString("0.##", culture)}% of bankroll, max {applied.MaxStakePercent.ToString("0.##", culture)}%",
+        _ => applied.StakeMode.ToString()
+    };
 
-                    @if (scheduleParts.Count > 0)
-                    {
-                        <span class="ms-2">@string.Join(" ", scheduleParts)</span>
-                    }
+    var orderedRaces = (Model.Races ?? new List<RaceDayReport>())
+        .OrderBy(race => race.RaceDate ?? DateTime.MaxValue)
+        .ThenBy(race => race.OffTime ?? TimeSpan.MaxValue)
+        .ThenBy(race => race.VenueName ?? string.Empty, StringComparer.CurrentCultureIgnoreCase)
+        .ThenBy(race => race.RaceTitle ?? string.Empty, StringComparer.CurrentCultureIgnoreCase)
+        .ToList();
+    var passedFilterRaces = orderedRaces.Where(race => race.PassedRaceFilter).ToList();
+}
 
-                    @if (!string.IsNullOrWhiteSpace(race.RaceDetails))
-                    {
-                        <span class="ms-2">@race.RaceDetails</span>
-                    }
+<div class="day-report">
+    <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3">
+        <div>
+            <h1 class="mb-1">Day Report</h1>
+            <p class="text-muted mb-0 small">
+                Generated @generatedLocal.ToString("f", culture)
+                <span class="ms-2">Mode: <strong class="text-body">@(Model.Mode == DayReportMode.FilteredRaces ? "Filtered races only" : "All races")</strong></span>
+                <span class="ms-2">Betfair balance: <strong class="text-body">@bankrollText</strong></span>
+                <span class="ms-2">&middot;</span>
+                <span class="ms-2">Edge and Kelly are net of commission.</span>
+            </p>
+        </div>
+        <button type="button" id="saveReportButton" class="btn btn-outline-primary">Save Report</button>
+    </div>
 
-                    @if (bookParts.Count > 0)
-                    {
-                        <span class="ms-2">Book: @string.Join(" / ", bookParts)</span>
-                    }
+    <details class="card mb-4">
+        <summary class="card-header bg-light" style="cursor: pointer;">
+            <span class="fw-semibold">Report filter</span>
+            <span class="small text-muted ms-2">Edit and regenerate the report (re-scrapes Betfair)</span>
+        </summary>
+        <div class="card-body">
+            <form method="post" asp-area="" asp-controller="Home" asp-action="DayReport">
+                <input type="hidden" name="filterSubmitted" value="true" />
+                <input type="hidden" name="mode" value="@Model.Mode" />
+                <div class="row g-2 small">
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Betfair balance</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="StartingBankroll" value="@applied.StartingBankroll.ToString(CultureInfo.InvariantCulture)" readonly title="Parsed from the main Betfair account balance on the next report refresh." />
+                    </div>
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Race type</label>
+                        <select class="form-select form-select-sm" name="RaceType">
+                            @foreach (var option in new[] { "Any", "Flat", "Hurdle", "Chase", "NH Flat" })
+                            {
+                                <option value="@option" selected="@(string.Equals(applied.RaceType, option, StringComparison.OrdinalIgnoreCase))">@option</option>
+                            }
+                        </select>
+                    </div>
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Surface</label>
+                        <select class="form-select form-select-sm" name="Surface">
+                            @foreach (var option in new[] { "Any", "Turf", "Allweather", "Dirt" })
+                            {
+                                <option value="@option" selected="@(string.Equals(applied.Surface, option, StringComparison.OrdinalIgnoreCase))">@option</option>
+                            }
+                        </select>
+                    </div>
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Going</label>
+                        <input class="form-control form-control-sm" name="Going" value="@applied.Going" placeholder="Any" />
+                    </div>
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Age restriction</label>
+                        <input class="form-control form-control-sm" name="AgeRestriction" value="@applied.AgeRestriction" placeholder="Any" />
+                    </div>
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Course contains</label>
+                        <input class="form-control form-control-sm" name="CourseContains" value="@applied.CourseContains" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Class min</label>
+                        <input class="form-control form-control-sm" type="number" min="1" max="10" name="ClassMin" value="@applied.ClassMin?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Class max</label>
+                        <input class="form-control form-control-sm" type="number" min="1" max="10" name="ClassMax" value="@applied.ClassMax?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Min runners</label>
+                        <input class="form-control form-control-sm" type="number" min="0" name="MinRunners" value="@applied.MinRunners?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max runners</label>
+                        <input class="form-control form-control-sm" type="number" min="0" name="MaxRunners" value="@applied.MaxRunners?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Min distance (y)</label>
+                        <input class="form-control form-control-sm" type="number" min="0" name="MinDistanceYards" value="@applied.MinDistanceYards?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max distance (y)</label>
+                        <input class="form-control form-control-sm" type="number" min="0" name="MaxDistanceYards" value="@applied.MaxDistanceYards?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">From date</label>
+                        <input class="form-control form-control-sm" type="date" name="FromDate" value="@applied.FromDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">To date</label>
+                        <input class="form-control form-control-sm" type="date" name="ToDate" value="@applied.ToDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Min edge %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MinEdgePercent" value="@applied.MinEdgePercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max edge %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MaxEdgePercent" value="@applied.MaxEdgePercent?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Min odds</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MinOdds" value="@applied.MinOdds.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max odds</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MaxOdds" value="@applied.MaxOdds?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Min AI prob %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MinAiProbabilityPercent" value="@applied.MinAiProbabilityPercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max AI prob %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MaxAiProbabilityPercent" value="@applied.MaxAiProbabilityPercent?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Min prob spread</label>
+                        <input class="form-control form-control-sm" type="number" step="0.001" name="MinProbabilitySpread" value="@applied.MinProbabilitySpread.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Commission %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="CommissionPercent" value="@applied.CommissionPercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Slippage %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="PriceSlippagePercent" value="@applied.PriceSlippagePercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Price source</label>
+                        <select class="form-select form-select-sm" name="PriceSource">
+                            @foreach (var value in Enum.GetValues<SimulatorPriceSource>())
+                            {
+                                <option value="@((int)value)" selected="@(applied.PriceSource == value)">@DescribePriceSource(value)</option>
+                            }
+                        </select>
+                    </div>
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Strategy</label>
+                        <select class="form-select form-select-sm" name="SelectionStrategy">
+                            @foreach (var value in Enum.GetValues<SimulatorSelectionStrategy>())
+                            {
+                                <option value="@((int)value)" selected="@(applied.SelectionStrategy == value)">@DescribeStrategy(value)</option>
+                            }
+                        </select>
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Bets/race</label>
+                        <input class="form-control form-control-sm" type="number" min="1" max="10" name="BetsPerRace" value="@applied.BetsPerRace.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-md-3 col-lg-2">
+                        <label class="form-label mb-1">Stake mode</label>
+                        <select class="form-select form-select-sm" name="StakeMode">
+                            @foreach (var value in Enum.GetValues<SimulatorStakeMode>())
+                            {
+                                <option value="@((int)value)" selected="@(applied.StakeMode == value)">@value</option>
+                            }
+                        </select>
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max Kelly %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MaxKellyPercent" value="@applied.MaxKellyPercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Flat stake</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="FlatStake" value="@applied.FlatStake.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Bankroll %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="BankrollPercent" value="@applied.BankrollPercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max stake %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MaxStakePercent" value="@applied.MaxStakePercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max stake amt</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MaxStakeAmount" value="@applied.MaxStakeAmount?.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Min stake</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MinStake" value="@applied.MinStake.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max daily stake %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MaxDailyStakePercent" value="@applied.MaxDailyStakePercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
+                    <div class="col-6 col-md-2">
+                        <label class="form-label mb-1">Max daily loss %</label>
+                        <input class="form-control form-control-sm" type="number" step="0.01" name="MaxDailyLossPercent" value="@applied.MaxDailyLossPercent.ToString(CultureInfo.InvariantCulture)" />
+                    </div>
                 </div>
+                <div class="d-flex align-items-center gap-2 mt-3">
+                    <button type="submit" class="btn btn-sm btn-primary">Regenerate with filter</button>
+                    <span class="small text-muted">Starting price is unavailable live; live back prices act as the SP/last-traded/best-available proxy.</span>
+                </div>
+            </form>
+        </div>
+    </details>
+
+    <div class="card mb-4 border-success">
+        <div class="card-body">
+            <div class="d-flex justify-content-between align-items-baseline flex-wrap gap-2 mb-2">
+                <h2 class="h5 mb-0">Filtered bet recommendations</h2>
+                <span class="small text-muted">
+                    @Model.RecommendationRacesWithBet of @Model.RecommendationRacesConsidered races have a bet
+                </span>
             </div>
-            <div class="card-body">
+
+            <div class="report-chips mb-2">
+                <span class="report-chip"><span class="label">Race type</span>@applied.RaceType</span>
+                <span class="report-chip"><span class="label">Class</span>≥ @(applied.ClassMin?.ToString() ?? "any")</span>
+                <span class="report-chip"><span class="label">Distance</span>@(applied.MinDistanceYards?.ToString("N0", culture) ?? "0")–@(applied.MaxDistanceYards?.ToString("N0", culture) ?? "∞") yd</span>
+                <span class="report-chip"><span class="label">Min edge</span>@applied.MinEdgePercent.ToString("0.##", culture)% net</span>
+                <span class="report-chip"><span class="label">Odds</span>@applied.MinOdds.ToString("0.##", culture)–@(applied.MaxOdds?.ToString("0.##", culture) ?? "∞")</span>
+                <span class="report-chip"><span class="label">Min prob spread</span>@applied.MinProbabilitySpread.ToString("0.##", culture)</span>
+                <span class="report-chip"><span class="label">Commission</span>@applied.CommissionPercent.ToString("0.##", culture)%</span>
+                <span class="report-chip"><span class="label">Strategy</span>@DescribeStrategy(applied.SelectionStrategy)</span>
+                <span class="report-chip"><span class="label">Bets/race</span>@applied.BetsPerRace</span>
+                <span class="report-chip"><span class="label">Bankroll</span>@applied.StartingBankroll.ToString("C0", culture)</span>
+                <span class="report-chip"><span class="label">Stake</span>@stakeSummary</span>
+                <span class="report-chip" title="Live rows use the current Betfair back price as the proxy for SP, last traded and best available; official starting price is unavailable live."><span class="label">Price</span>@DescribePriceSource(applied.PriceSource)</span>
+            </div>
+
+            <div class="d-flex flex-wrap gap-3 small text-muted mb-3">
+                <span><strong class="text-body">@Model.RecommendationRacesConsidered</strong> races considered</span>
+                <span>
+                    @if (passedFilterRaces.Count > 0)
+                    {
+                        <button type="button"
+                                class="stat-link"
+                                data-bs-toggle="modal"
+                                data-bs-target="#passedFilterModal"
+                                title="Show the horses in the races that passed the filter">
+                            <strong class="text-body">@Model.RecommendationRacesPassedFilter</strong> passed filter
+                        </button>
+                    }
+                    else
+                    {
+                        <strong class="text-body">@Model.RecommendationRacesPassedFilter</strong>
+                        <span> passed filter</span>
+                    }
+                </span>
+                <span><strong class="text-body">@Model.RecommendationRacesSkippedLowSpread</strong> skipped low spread</span>
+                <span><strong class="text-body">@Model.RecommendationRacesWithCandidate</strong> with candidate</span>
+                <span><strong class="text-body">@Model.RecommendationRacesWithBet</strong> with a bet</span>
+            </div>
+
+            @if (Model.Recommendations.Count == 0)
+            {
+                <div class="alert alert-warning mb-0">
+                    No races or runners passed the filter combination. Every race either missed the race conditions
+                    or no runner met the minimum edge and price requirements.
+                </div>
+            }
+            else
+            {
                 <div class="table-responsive">
-                    <table class="table table-sm table-striped align-middle mb-0">
+                    <table class="table table-sm table-striped table-hover align-middle mb-0">
                         <thead>
                             <tr>
-                                <th scope="col">#</th>
-                                <th scope="col">Draw</th>
-                                <th scope="col">Horse</th>
-                                <th scope="col">Jockey</th>
-                                <th scope="col" class="text-end">Market Odds</th>
-                                <th scope="col" class="text-end">Net Odds</th>
-                                <th scope="col" class="text-end">AI Win %</th>
-                                <th scope="col" class="text-end">AI Odds</th>
-                                <th scope="col" class="text-end">Market Win %</th>
-                                <th scope="col" class="text-end">Edge</th>
-                                <th scope="col" class="text-end">Kelly %</th>
-                                <th scope="col" class="text-end">Stake</th>
+                                <th>Off</th>
+                                <th>Race</th>
+                                <th>Type</th>
+                                <th class="text-end">Class</th>
+                                <th class="text-end">Dist</th>
+                                <th>Horse</th>
+                                <th class="text-end" title="Adjusted back odds">Odds</th>
+                                <th class="text-end" title="Odds after commission">Net odds</th>
+                                <th class="text-end" title="Model win probability">AI %</th>
+                                <th class="text-end" title="Market implied win probability (after commission)">Market %</th>
+                                <th class="text-end" title="Expected value per unit staked, net of commission">Edge</th>
+                                <th class="text-end" title="Model probability minus market probability">Diff</th>
+                                <th class="text-end">Stake</th>
                             </tr>
                         </thead>
                         <tbody>
-                            @foreach (var runner in orderedRunners)
-                            {
-                                var cloth = runner.ClothNumber.HasValue
-                                    ? runner.ClothNumber.Value.ToString(CultureInfo.CurrentCulture)
-                                    : "-";
-
-                                var draw = runner.Draw.HasValue
-                                    ? runner.Draw.Value.ToString(CultureInfo.CurrentCulture)
-                                    : "-";
-
-                                var marketOdds = runner.MarketDecimalOdds.HasValue
-                                    ? runner.MarketDecimalOdds.Value.ToString("0.00", CultureInfo.CurrentCulture)
-                                    : "-";
-
-                                var effectiveOdds = runner.EffectiveMarketDecimalOdds.HasValue
-                                    ? runner.EffectiveMarketDecimalOdds.Value.ToString("0.00", CultureInfo.CurrentCulture)
-                                    : "-";
-
-                                string aiProb;
-                                string? aiProbTitle = null;
-                                if (runner.AiProbability.HasValue)
-                                {
-                                    aiProb = FormatProbabilityPercent(runner.AiProbability.Value, CultureInfo.CurrentCulture);
-                                    aiProbTitle = BuildProbabilityTooltip(runner.AiProbability.Value, CultureInfo.CurrentCulture);
-                                }
-                                else
-                                {
-                                    aiProb = "-";
-                                }
-
-                                var aiOdds = runner.AiDecimalOdds.HasValue
-                                    ? runner.AiDecimalOdds.Value.ToString("0.00", CultureInfo.CurrentCulture)
-                                    : "-";
-
-                                var marketProb = runner.MarketProbability.HasValue
-                                    ? (runner.MarketProbability.Value * 100).ToString("0.##", CultureInfo.CurrentCulture) + "%"
-                                    : "-";
-
-                                var diff = runner.Differential.HasValue
-                                    ? (runner.Differential.Value * 100).ToString("0.##", CultureInfo.CurrentCulture) + "%"
-                                    : "-";
-
-                                var kelly = runner.KellyFraction.HasValue
-                                    ? (runner.KellyFraction.Value * 100).ToString("0.##", CultureInfo.CurrentCulture) + "%"
-                                    : "-";
-
-                                var stake = runner.SuggestedStake.HasValue && runner.SuggestedStake.Value > 0
-                                    ? runner.SuggestedStake.Value.ToString("0.00", CultureInfo.CurrentCulture)
-                                    : "-";
-
-                                <tr>
-                                    <td>@cloth</td>
-                                    <td>@draw</td>
-                                    <td>
-                                        <div class="fw-semibold">@runner.HorseName</div>
-                                        @if (!string.IsNullOrWhiteSpace(runner.SelectionId))
-                                        {
-                                            <div class="text-muted small">Selection ID: @runner.SelectionId</div>
-                                        }
-
-                                        @if (runner.FeatureValues != null && runner.FeatureValues.Count > 0)
-                                        {
-                                            <details class="small mt-1">
-                                                <summary class="text-muted">Feature inputs</summary>
-                                                <dl class="row mb-0">
-                                                    @foreach (var feature in runner.FeatureValues.OrderBy(f => f.Key))
-                                                    {
-                                                        var valueText = feature.Value switch
-                                                        {
-                                                            null => "-",
-                                                            IFormattable formattable => formattable.ToString(null, CultureInfo.CurrentCulture),
-                                                            _ => feature.Value.ToString() ?? string.Empty
-                                                        };
-
-                                                        <dt class="col-sm-5">@feature.Key</dt>
-                                                        <dd class="col-sm-7">@valueText</dd>
-                                                    }
-                                                </dl>
-                                            </details>
-                                        }
-                                    </td>
-                                    <td>@runner.JockeyName</td>
-                                    <td class="text-end">@marketOdds</td>
-                                    <td class="text-end">@effectiveOdds</td>
-                                    <td class="text-end">
-                                        @if (runner.AiProbability.HasValue)
-                                        {
-                                            <span title="@aiProbTitle">@aiProb</span>
-                                        }
-                                        else
-                                        {
-                                            @aiProb
-                                        }
-                                    </td>
-                                    <td class="text-end">@aiOdds</td>
-                                    <td class="text-end">@marketProb</td>
-                                    <td class="text-end">@diff</td>
-                                    <td class="text-end">@kelly</td>
-                                    <td class="text-end">@stake</td>
-                                </tr>
-                            }
+                        @foreach (var rec in Model.Recommendations)
+                        {
+                            <tr>
+                                <td class="num">@(rec.OffTime?.ToString(@"hh\:mm", culture) ?? "-")</td>
+                                <td>
+                                    <div class="fw-semibold">@(rec.VenueName ?? rec.RaceTitle ?? "-")</div>
+                                    @if (!string.IsNullOrWhiteSpace(rec.RaceDetails))
+                                    {
+                                        <div class="text-muted small">@rec.RaceDetails</div>
+                                    }
+                                </td>
+                                <td>@(rec.RaceType ?? "-")</td>
+                                <td class="text-end num">@(rec.Class?.ToString() ?? "-")</td>
+                                <td class="text-end num">@(rec.DistanceText ?? rec.DistanceYards?.ToString(culture) ?? "-")</td>
+                                <td class="fw-semibold">@rec.HorseName</td>
+                                <td class="text-end num">@rec.DecimalOdds.ToString("0.00", culture)</td>
+                                <td class="text-end num">@rec.EffectiveDecimalOdds.ToString("0.00", culture)</td>
+                                <td class="text-end num">@FormatPercent(rec.AiProbability)</td>
+                                <td class="text-end num">@FormatPercent(rec.MarketProbability)</td>
+                                <td class="text-end num text-success fw-semibold">@FormatPercent(rec.Edge, signed: true)</td>
+                                <td class="text-end num">@FormatPercent(rec.Differential, signed: true)</td>
+                                <td class="text-end num fw-semibold">@rec.Stake.ToString("0.00", culture)</td>
+                            </tr>
+                        }
                         </tbody>
                     </table>
+                </div>
+                <div class="d-flex justify-content-between align-items-baseline flex-wrap gap-2 small text-muted mt-2">
+                    <span>@Model.Recommendations.Count recommended @(Model.Recommendations.Count == 1 ? "bet" : "bets")</span>
+                    <span>Total stake: <strong class="text-body">@Model.Recommendations.Sum(r => r.Stake).ToString("C", culture)</strong></span>
+                </div>
+            }
+        </div>
+    </div>
+
+    @if (passedFilterRaces.Count > 0)
+    {
+        <div class="modal fade" id="passedFilterModal" tabindex="-1" aria-labelledby="passedFilterModalLabel" aria-hidden="true">
+            <div class="modal-dialog modal-xl modal-dialog-scrollable">
+                <div class="modal-content">
+                    <div class="modal-header">
+                        <div>
+                            <h2 class="modal-title h5" id="passedFilterModalLabel">Races that passed the filter</h2>
+                            <div class="small text-muted">
+                                @passedFilterRaces.Count @(passedFilterRaces.Count == 1 ? "race" : "races") matched the race conditions; horse details and model prices are shown below.
+                            </div>
+                        </div>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        @foreach (var race in passedFilterRaces)
+                        {
+                            var modalHeading = !string.IsNullOrWhiteSpace(race.RaceTitle)
+                                ? race.RaceTitle.Trim()
+                                : race.OffTime.HasValue && !string.IsNullOrWhiteSpace(race.VenueName)
+                                    ? $"{race.OffTime.Value.ToString(@"hh\:mm", culture)} {race.VenueName.Trim()}"
+                                    : "Unknown Race";
+                            var modalMetaParts = new List<string>();
+                            if (race.RaceDate.HasValue)
+                            {
+                                modalMetaParts.Add(race.RaceDate.Value.ToString("ddd d MMM yyyy", culture));
+                            }
+                            if (!string.IsNullOrWhiteSpace(race.VenueCountry))
+                            {
+                                modalMetaParts.Add(race.VenueCountry.Trim());
+                            }
+                            if (!string.IsNullOrWhiteSpace(race.RaceDetails))
+                            {
+                                modalMetaParts.Add(race.RaceDetails.Trim());
+                            }
+                            var modalRunners = (race.Runners ?? Enumerable.Empty<RunnerDayReport>())
+                                .OrderByDescending(r => r.Differential ?? double.NegativeInfinity)
+                                .ToList();
+                            var modalShowDraw = modalRunners.Any(r => r.Draw.HasValue);
+                            var modalHasBet = modalRunners.Any(r => r.IsRecommended);
+
+                            <div class="card mb-3">
+                                <div class="card-header bg-light d-flex justify-content-between align-items-baseline flex-wrap gap-2">
+                                    <div>
+                                        <h3 class="h6 mb-0">@modalHeading</h3>
+                                        @if (modalMetaParts.Count > 0)
+                                        {
+                                            <div class="small text-muted mt-1">@string.Join(" · ", modalMetaParts)</div>
+                                        }
+                                    </div>
+                                    <span class="badge @(modalHasBet ? "bg-success" : "bg-secondary")">
+                                        @(modalHasBet ? "Recommended bet" : "No qualifying bet")
+                                    </span>
+                                </div>
+                                <div class="card-body p-0">
+                                    @if (!string.IsNullOrWhiteSpace(race.AiWarning))
+                                    {
+                                        <div class="alert alert-warning rounded-0 border-0 border-bottom mb-0 py-2 px-3 small">@race.AiWarning</div>
+                                    }
+                                    @if (modalRunners.Count == 0)
+                                    {
+                                        <div class="p-3 text-muted small">No runner details were captured for this race.</div>
+                                    }
+                                    else
+                                    {
+                                        <div class="table-responsive">
+                                            <table class="table table-sm table-striped table-hover align-middle mb-0">
+                                                <thead>
+                                                    <tr>
+                                                        <th class="text-end">#</th>
+                                                        @if (modalShowDraw)
+                                                        {
+                                                            <th class="text-end">Draw</th>
+                                                        }
+                                                        <th>Horse</th>
+                                                        <th>Jockey</th>
+                                                        <th class="text-end" title="Current Betfair back price">Back</th>
+                                                        <th class="text-end" title="Model win probability">AI win %</th>
+                                                        <th class="text-end" title="Model fair decimal odds">AI odds</th>
+                                                        <th class="text-end" title="Market implied win probability (after commission)">Mkt win %</th>
+                                                        <th class="text-end" title="Expected value per unit staked, net of commission">Edge</th>
+                                                        <th class="text-end" title="Model probability minus market probability">Diff</th>
+                                                        <th class="text-end" title="Kelly stake fraction (capped by the filter's max Kelly)">Kelly %</th>
+                                                        <th class="text-end" title="Recommended stake for highlighted bets; otherwise the Kelly-suggested stake">Stake</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                @foreach (var runner in modalRunners)
+                                                {
+                                                    var modalCloth = runner.ClothNumber?.ToString(culture) ?? "-";
+                                                    var modalDraw = runner.Draw?.ToString(culture) ?? "-";
+                                                    var modalOdds = runner.MarketDecimalOdds?.ToString("0.00", culture) ?? "-";
+                                                    var modalAiProb = runner.AiProbability.HasValue
+                                                        ? FormatProbabilityPercent(runner.AiProbability.Value, culture)
+                                                        : "-";
+                                                    var modalAiProbTitle = runner.AiProbability.HasValue
+                                                        ? BuildProbabilityTooltip(runner.AiProbability.Value, culture)
+                                                        : null;
+                                                    var modalAiOdds = runner.AiDecimalOdds?.ToString("0.00", culture) ?? "-";
+                                                    var modalMarketProb = FormatPercent(runner.MarketProbability);
+                                                    var modalEdge = FormatPercent(runner.Edge);
+                                                    var modalKelly = FormatPercent(runner.KellyFraction.HasValue ? (double?)runner.KellyFraction.Value : null);
+                                                    var modalStake = FormatStake(runner.IsRecommended ? runner.RecommendedStake : runner.SuggestedStake);
+                                                    var modalEdgeClass = runner.Edge.HasValue && runner.Edge.Value > 0 ? "text-success" : null;
+
+                                                    <tr class="@(runner.IsRecommended ? "table-success" : null)">
+                                                        <td class="text-end num">@modalCloth</td>
+                                                        @if (modalShowDraw)
+                                                        {
+                                                            <td class="text-end num">@modalDraw</td>
+                                                        }
+                                                        <td>
+                                                            <div class="fw-semibold">
+                                                                @runner.HorseName
+                                                                @if (runner.IsRecommended)
+                                                                {
+                                                                    <span class="badge bg-success ms-1">Recommended</span>
+                                                                }
+                                                            </div>
+                                                        </td>
+                                                        <td>@runner.JockeyName</td>
+                                                        <td class="text-end num">@modalOdds</td>
+                                                        <td class="text-end num">
+                                                            @if (runner.AiProbability.HasValue)
+                                                            {
+                                                                <span title="@modalAiProbTitle">@modalAiProb</span>
+                                                            }
+                                                            else
+                                                            {
+                                                                @modalAiProb
+                                                            }
+                                                        </td>
+                                                        <td class="text-end num">@modalAiOdds</td>
+                                                        <td class="text-end num">@modalMarketProb</td>
+                                                        <td class="text-end num @modalEdgeClass">@modalEdge</td>
+                                                        <td class="text-end num">@FormatPercent(runner.Differential, signed: true)</td>
+                                                        <td class="text-end num">@modalKelly</td>
+                                                        <td class="text-end num @(runner.IsRecommended ? "fw-semibold" : null)">@modalStake</td>
+                                                    </tr>
+                                                }
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    }
+                                </div>
+                            </div>
+                        }
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                    </div>
                 </div>
             </div>
         </div>
     }
-}
+
+    @if (orderedRaces.Count == 0)
+    {
+        <div class="alert alert-info">No race data was captured while scanning the open markets.</div>
+    }
+    else
+    {
+        foreach (var race in orderedRaces)
+        {
+            var heading = !string.IsNullOrWhiteSpace(race.RaceTitle)
+                ? race.RaceTitle.Trim()
+                : race.OffTime.HasValue && !string.IsNullOrWhiteSpace(race.VenueName)
+                    ? $"{race.OffTime.Value.ToString(@"hh\:mm", culture)} {race.VenueName.Trim()}"
+                    : "Unknown Race";
+
+            var metaParts = new List<string>();
+            if (race.RaceDate.HasValue)
+            {
+                metaParts.Add(race.RaceDate.Value.ToString("ddd d MMM yyyy", culture));
+            }
+
+            if (!string.IsNullOrWhiteSpace(race.VenueCountry))
+            {
+                metaParts.Add(race.VenueCountry.Trim());
+            }
+
+            if (!string.IsNullOrWhiteSpace(race.RaceDetails))
+            {
+                metaParts.Add(race.RaceDetails.Trim());
+            }
+
+            var bookParts = new List<string>();
+            if (race.BackBookPercentage.HasValue)
+            {
+                bookParts.Add($"Back {race.BackBookPercentage.Value.ToString("0.##", culture)}%");
+            }
+
+            if (race.LayBookPercentage.HasValue)
+            {
+                bookParts.Add($"Lay {race.LayBookPercentage.Value.ToString("0.##", culture)}%");
+            }
+
+            var orderedRunners = (race.Runners ?? Enumerable.Empty<RunnerDayReport>())
+                .OrderByDescending(r => r.Differential ?? double.NegativeInfinity)
+                .ToList();
+            var showDraw = orderedRunners.Any(r => r.Draw.HasValue);
+
+            <div class="card mb-4">
+                <div class="card-header bg-light d-flex justify-content-between align-items-baseline flex-wrap gap-2">
+                    <div>
+                        <h2 class="h5 mb-0">@heading</h2>
+                        @if (metaParts.Count > 0)
+                        {
+                            <div class="small text-muted mt-1">@string.Join(" · ", metaParts)</div>
+                        }
+                    </div>
+                    <div class="d-flex align-items-center gap-2 flex-wrap">
+                        @if (bookParts.Count > 0)
+                        {
+                            <div class="small text-muted">Book: @string.Join(" / ", bookParts)</div>
+                        }
+                        @if (!string.IsNullOrWhiteSpace(Model.ReportKey))
+                        {
+                            <form method="post" asp-area="" asp-controller="Home" asp-action="RecalculateRaceAi" class="d-inline race-action-form">
+                                <input type="hidden" name="reportKey" value="@Model.ReportKey" />
+                                <input type="hidden" name="marketId" value="@race.MarketId" />
+                                <button type="submit" class="btn btn-sm btn-outline-primary">Recalculate AI odds</button>
+                            </form>
+                            <form method="post" asp-area="" asp-controller="Home" asp-action="ReparseRaceOdds" class="d-inline race-action-form">
+                                <input type="hidden" name="reportKey" value="@Model.ReportKey" />
+                                <input type="hidden" name="marketId" value="@race.MarketId" />
+                                <button type="submit" class="btn btn-sm btn-outline-secondary">Reparse live odds</button>
+                            </form>
+                        }
+                    </div>
+                </div>
+                <div class="card-body">
+                    @if (!string.IsNullOrWhiteSpace(race.AiWarning))
+                    {
+                        <div class="alert alert-warning py-2 px-3 small mb-3">@race.AiWarning</div>
+                    }
+                    <div class="table-responsive">
+                        <table class="table table-sm table-striped table-hover align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th scope="col" class="text-end">#</th>
+                                    @if (showDraw)
+                                    {
+                                        <th scope="col" class="text-end">Draw</th>
+                                    }
+                                    <th scope="col">Horse</th>
+                                    <th scope="col">Jockey</th>
+                                    <th scope="col" class="text-end" title="Current Betfair back price">Back</th>
+                                    <th scope="col" class="text-end" title="Back price after commission">Net</th>
+                                    <th scope="col" class="text-end" title="Model win probability">AI win %</th>
+                                    <th scope="col" class="text-end" title="Model fair decimal odds">AI odds</th>
+                                    <th scope="col" class="text-end" title="Market implied win probability (after commission)">Mkt win %</th>
+                                    <th scope="col" class="text-end" title="Expected value per unit staked, net of commission">Edge</th>
+                                    <th scope="col" class="text-end" title="Kelly stake fraction (capped by the filter's max Kelly)">Kelly %</th>
+                                    <th scope="col" class="text-end" title="Recommended stake for highlighted bets; otherwise the Kelly-suggested stake">Stake</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var runner in orderedRunners)
+                                {
+                                    var cloth = runner.ClothNumber.HasValue
+                                        ? runner.ClothNumber.Value.ToString(culture)
+                                        : "-";
+
+                                    var draw = runner.Draw.HasValue
+                                        ? runner.Draw.Value.ToString(culture)
+                                        : "-";
+
+                                    var marketOdds = runner.MarketDecimalOdds.HasValue
+                                        ? runner.MarketDecimalOdds.Value.ToString("0.00", culture)
+                                        : "-";
+
+                                    var effectiveOdds = runner.EffectiveMarketDecimalOdds.HasValue
+                                        ? runner.EffectiveMarketDecimalOdds.Value.ToString("0.00", culture)
+                                        : "-";
+
+                                    string aiProb;
+                                    string? aiProbTitle = null;
+                                    if (runner.AiProbability.HasValue)
+                                    {
+                                        aiProb = FormatProbabilityPercent(runner.AiProbability.Value, culture);
+                                        aiProbTitle = BuildProbabilityTooltip(runner.AiProbability.Value, culture);
+                                    }
+                                    else
+                                    {
+                                        aiProb = "-";
+                                    }
+
+                                    var aiOdds = runner.AiDecimalOdds.HasValue
+                                        ? runner.AiDecimalOdds.Value.ToString("0.00", culture)
+                                        : "-";
+
+                                    var marketProb = FormatPercent(runner.MarketProbability);
+                                    var edge = FormatPercent(runner.Edge);
+                                    var kelly = FormatPercent(runner.KellyFraction.HasValue ? (double?)runner.KellyFraction.Value : null);
+                                    var stake = FormatStake(runner.IsRecommended ? runner.RecommendedStake : runner.SuggestedStake);
+                                    var featureCount = runner.FeatureValues?.Count ?? 0;
+                                    var hasDetails = featureCount > 0 || !string.IsNullOrWhiteSpace(runner.SelectionId);
+                                    var edgeClass = runner.Edge.HasValue && runner.Edge.Value > 0 ? "text-success" : null;
+
+                                    <tr class="@(runner.IsRecommended ? "table-success" : null)">
+                                        <td class="text-end num">@cloth</td>
+                                        @if (showDraw)
+                                        {
+                                            <td class="text-end num">@draw</td>
+                                        }
+                                        <td>
+                                            <div class="fw-semibold">
+                                                @runner.HorseName
+                                                @if (runner.IsRecommended)
+                                                {
+                                                    <span class="badge bg-success ms-1">Recommended</span>
+                                                }
+                                            </div>
+                                            @if (hasDetails)
+                                            {
+                                                <details class="feature-inputs small mt-1">
+                                                    <summary>Feature inputs@(featureCount > 0 ? $" ({featureCount})" : string.Empty)</summary>
+                                                    <dl class="row mb-0 mt-1">
+                                                        @if (!string.IsNullOrWhiteSpace(runner.SelectionId))
+                                                        {
+                                                            <dt class="col-sm-5">Selection ID</dt>
+                                                            <dd class="col-sm-7 mb-0">@runner.SelectionId</dd>
+                                                        }
+                                                        @if (runner.FeatureValues != null)
+                                                        {
+                                                            foreach (var feature in runner.FeatureValues.OrderBy(f => f.Key))
+                                                            {
+                                                                var valueText = feature.Value switch
+                                                                {
+                                                                    null => "-",
+                                                                    IFormattable formattable => formattable.ToString(null, culture),
+                                                                    _ => feature.Value.ToString() ?? string.Empty
+                                                                };
+
+                                                                <dt class="col-sm-5">@feature.Key</dt>
+                                                                <dd class="col-sm-7 mb-0">@valueText</dd>
+                                                            }
+                                                        }
+                                                    </dl>
+                                                </details>
+                                            }
+                                        </td>
+                                        <td>@runner.JockeyName</td>
+                                        <td class="text-end num">@marketOdds</td>
+                                        <td class="text-end num">@effectiveOdds</td>
+                                        <td class="text-end num">
+                                            @if (runner.AiProbability.HasValue)
+                                            {
+                                                <span title="@aiProbTitle">@aiProb</span>
+                                            }
+                                            else
+                                            {
+                                                @aiProb
+                                            }
+                                        </td>
+                                        <td class="text-end num">@aiOdds</td>
+                                        <td class="text-end num">@marketProb</td>
+                                        <td class="text-end num @edgeClass">@edge</td>
+                                        <td class="text-end num">@kelly</td>
+                                        <td class="text-end num @(runner.IsRecommended ? "fw-semibold" : null)">@stake</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        }
+    }
+</div>
 
 @section Scripts {
     <script>
         (function () {
+            document.querySelectorAll('form.race-action-form').forEach(function (form) {
+                form.addEventListener('submit', function () {
+                    const button = form.querySelector('button[type="submit"]');
+                    if (button) {
+                        button.disabled = true;
+                        button.textContent = 'Working...';
+                    }
+                });
+            });
+
             const saveButton = document.getElementById('saveReportButton');
             if (!saveButton) {
                 return;

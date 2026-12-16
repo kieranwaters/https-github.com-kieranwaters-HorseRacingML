@@ -13,14 +13,13 @@ namespace HorseRacingML.Tests
     public class RacingTvIntegrationTests
     {
         [Trait("Category", "Integration")]
-        [Fact]
+        [RequireEnvFact("HORSERACING_TEST_CONNECTION")]
         public void SectionalAndPedigreeJoinsLoadIntoTheEncodedDataset()
         {
             var baseConnectionString = Environment.GetEnvironmentVariable("HORSERACING_TEST_CONNECTION");
-            if (string.IsNullOrWhiteSpace(baseConnectionString))
-            {
-                return;
-            }
+            Assert.False(
+                string.IsNullOrWhiteSpace(baseConnectionString),
+                "HORSERACING_TEST_CONNECTION is not set (discovery should have skipped this test).");
 
             var builder = new SqlConnectionStringBuilder(baseConnectionString)
             {

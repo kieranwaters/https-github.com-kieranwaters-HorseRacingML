@@ -24,7 +24,8 @@ namespace HorseRacingML.Scraping
         private readonly decimal _bankroll;
         private readonly decimal? _maxKellyFraction;
         private readonly decimal _commissionRate;
-        private readonly bool _useMarketFallbackForAiDegeneracy;
+        private readonly IReadOnlyList<RacecardSnapshot> _bhaSnapshots;
+        private readonly SimulatorFilterRequest? _preFilter;
         private readonly string _modelDirectory;
         private decimal _availableBankroll;
         private int _betSlipSelectionsFilled;
@@ -34,9 +35,10 @@ namespace HorseRacingML.Scraping
             HyperparameterTrainer trainer,
             decimal bankroll,
             decimal? maxKellyFraction = null,
-            bool useMarketFallbackForAiDegeneracy = true,
             decimal commissionRate = 0.05m,
-            string? modelDirectory = null)
+            string? modelDirectory = null,
+            IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null,
+            SimulatorFilterRequest? preFilter = null)
         {
             _repo = repo ?? throw new ArgumentNullException(nameof(repo));
             _trainer = trainer ?? throw new ArgumentNullException(nameof(trainer));
@@ -45,7 +47,8 @@ namespace HorseRacingML.Scraping
             _maxKellyFraction = maxKellyFraction;
             _commissionRate = Math.Clamp(commissionRate, 0m, 1m);
             _betSlipSelectionsFilled = 0;
-            _useMarketFallbackForAiDegeneracy = useMarketFallbackForAiDegeneracy;
+            _bhaSnapshots = bhaSnapshots ?? Array.Empty<RacecardSnapshot>();
+            _preFilter = preFilter;
             _modelDirectory = ModelArtifactStore.ResolveDirectory(modelDirectory);
         }
         public IReadOnlyList<RaceDayReport> ScrapeOpenRaceTabsForReport(IWebDriver driver)
@@ -482,6 +485,7 @@ namespace HorseRacingML.Scraping
 
             var result = new BetfairScrapeResult(); // aggregate result
             var recommendations = new List<BetRecommendation>(); // all bet recs
+            var processedMarketIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var handle in handles)
             {
@@ -511,6 +515,12 @@ namespace HorseRacingML.Scraping
                     continue; // next tab
                 }
 
+                if (!processedMarketIds.Add(marketId))
+                {
+                    Console.WriteLine($"\tSkipping duplicate tab for market {marketId}.");
+                    continue;
+                }
+
                 if (executeBets)
                 {
                     try
@@ -523,7 +533,11 @@ namespace HorseRacingML.Scraping
                     }
                     catch (Exception ex)
                     {
-                        Console.Error.WriteLine($"\tCould not check placed-bet history for {marketId}: {ex.Message}");
+                        // Fail closed: without a reliable placed-bet check we
+                        // cannot rule out a duplicate bet, so skip this market
+                        // instead of falling through to placement.
+                        Console.Error.WriteLine($"\tCould not check placed-bet history for {marketId}; skipping market: {ex.Message}");
+                        continue;
                     }
                 }
 
@@ -667,6 +681,20 @@ namespace HorseRacingML.Scraping
                             BackBookPercentage = backBookPercentage,
                             LayBookPercentage = layBookPercentage
                         };
+
+                        // Enrich race metadata from the BHA snapshot before
+                        // feature preparation so the model is scored with the
+                        // same going/class/distance that the report filters
+                        // and displays later use.
+                        var bhaSnapshot = DayReportRecommendationService.FindBestBhaSnapshot(
+                            persistedUpcoming.RaceDate,
+                            persistedUpcoming.VenueName,
+                            persistedUpcoming.ScheduledOff,
+                            _bhaSnapshots);
+                        if (bhaSnapshot != null)
+                        {
+                            DayReportRecommendationService.ApplySnapshotMetadata(persistedUpcoming, bhaSnapshot);
+                        }
 
                         lock (_repoLock)
                         {
@@ -820,28 +848,79 @@ namespace HorseRacingML.Scraping
                     runnerEntries.Add((row, runnerFlow)); // keep mapping
                 }
 
-                PopulateFeatureVectors(
-                    parsedRaceDate,
-                    title,
-                    venueName,
-                    venueCountry,
-                    offTime,
-                    raceDetailsText,
-                    backBookPercentage,
-                    layBookPercentage,
-                    marketId,
-                    flows,
-                    rows.Count,
-                    preparedRows: null,
-                    persistedUpcoming: persistedUpcoming); // build features
+                // Pre-filter mode checks the saved race-level filters first,
+                // using the same metadata enrichment as the report, so
+                // non-qualifying races skip feature preparation and AI scoring.
+                bool calculateAiForRace = true;
+                if (_preFilter is not null)
+                {
+                    var metadataRace = new RaceDayReport
+                    {
+                        MarketId = marketId,
+                        RaceTitle = title,
+                        VenueName = venueName,
+                        VenueCountry = venueCountry,
+                        RaceDate = parsedRaceDate,
+                        OffTime = offTime,
+                        RaceDetails = raceDetailsText
+                    };
+                    DayReportRecommendationService.EnrichRaceMetadata(metadataRace, _bhaSnapshots);
+                    calculateAiForRace = DayReportRecommendationService.PassesRaceFilter(
+                        metadataRace,
+                        flows.Count,
+                        _preFilter);
+                    if (!calculateAiForRace)
+                    {
+                        Console.WriteLine($"\tSkipping AI odds for market {marketId}: race does not satisfy the saved Day Report filter.");
+                    }
+                }
+
+                if (calculateAiForRace)
+                {
+                    PopulateFeatureVectors(
+                        parsedRaceDate,
+                        title,
+                        venueName,
+                        venueCountry,
+                        offTime,
+                        raceDetailsText,
+                        backBookPercentage,
+                        layBookPercentage,
+                        marketId,
+                        flows,
+                        rows.Count,
+                        preparedRows: null,
+                        persistedUpcoming: persistedUpcoming); // build features
+                }
 
                 // Race-softmax models must be evaluated across the whole field.
-                // Fall back to per-runner scoring for binary/legacy models.
-                var hasRaceProbabilities = aiCalculator.TryCalculateRaceOdds(flows, out var raceProbabilities);
+                // Binary runtime models are normalised + temperature-scaled in
+                // the same field space as training; only legacy per-runner models
+                // fall back to scoring one runner at a time.
+                double[] raceProbabilities = Array.Empty<double>();
+                bool hasRaceProbabilities = false;
+                if (calculateAiForRace)
+                {
+                    hasRaceProbabilities = aiCalculator.TryCalculateRaceOdds(flows, out raceProbabilities)
+                        || aiCalculator.TryCalculateBinaryRaceOdds(flows, out raceProbabilities);
+                }
+
+                string? aiWarning = calculateAiForRace
+                    ? null
+                    : "AI odds not calculated: race does not satisfy the saved Day Report filter.";
+                if (calculateAiForRace && aiCalculator.IsRaceSoftmax && !hasRaceProbabilities)
+                {
+                    aiWarning = "AI probabilities unavailable: one or more runners lacked prepared features for a complete-field score.";
+                }
 
                 for (int runnerIndex = 0; runnerIndex < flows.Count; runnerIndex++) // process each runner
                 {
                     var rf = flows[runnerIndex];
+                    if (!calculateAiForRace)
+                    {
+                        rf.AiOdds = null;
+                        continue;
+                    }
                     if (rf.FeatureValues != null && !rf.FeatureValues.ContainsKey("RunnerCount") && rows.Count > 0)
                     {
                         rf.FeatureValues["RunnerCount"] = rows.Count; // ensure runner count
@@ -929,18 +1008,24 @@ namespace HorseRacingML.Scraping
                     Console.WriteLine($"\tAI probability summary before normalization for market {marketId}: valid={validAiBefore.Count}, missing={missingAiCount}, sum={sumProb.ToString("0.####", CultureInfo.InvariantCulture)}, min={minProb.ToString("0.####", CultureInfo.InvariantCulture)}, max={maxProb.ToString("0.####", CultureInfo.InvariantCulture)}"); // log
                 }
 
-                var aiDistributionUsable = NormalizeAiOdds(flows, _useMarketFallbackForAiDegeneracy); // normalize or abstain
-                if (!aiDistributionUsable)
+                var aiDistributionUsable = false;
+                if (calculateAiForRace)
                 {
-                    foreach (var flow in flows)
+                    aiDistributionUsable = NormalizeAiOdds(flows); // normalize or abstain
+                    if (!aiDistributionUsable)
                     {
-                        flow.AiOdds = null;
+                        aiWarning ??= "AI probabilities unavailable: model output was missing, degenerate, or too uniform to rank.";
+                        foreach (var flow in flows)
+                        {
+                            flow.AiOdds = null;
+                        }
                     }
                 }
 
                 if (IsUnitedStatesCountry(venueCountry))
                 {
                     Console.WriteLine("\tSkipping AI betting for United States race.");
+                    aiWarning = "AI probabilities skipped for United States race.";
                     foreach (var flow in flows)
                     {
                         flow.AiOdds = null;
@@ -959,8 +1044,10 @@ namespace HorseRacingML.Scraping
                         string.IsNullOrWhiteSpace(raceDetailsText) ? null : raceDetailsText.Trim(),
                         backBookPercentage,
                         layBookPercentage,
+                        driver.Url,
                         flows
                     ); // build report
+                    report.AiWarning = aiWarning;
 
                     result.Races.Add(report); // collect report
                 }
@@ -1037,6 +1124,7 @@ namespace HorseRacingML.Scraping
             string? raceDetails,
             decimal? backBookPercentage,
             decimal? layBookPercentage,
+            string? marketUrl,
             IEnumerable<RunnerFlow> flows)
         {
             var report = new RaceDayReport
@@ -1049,7 +1137,8 @@ namespace HorseRacingML.Scraping
                 OffTime = offTime,
                 RaceDetails = string.IsNullOrWhiteSpace(raceDetails) ? null : raceDetails.Trim(),
                 BackBookPercentage = backBookPercentage,
-                LayBookPercentage = layBookPercentage
+                LayBookPercentage = layBookPercentage,
+                MarketUrl = string.IsNullOrWhiteSpace(marketUrl) ? null : marketUrl.Trim()
             };
 
             foreach (var flow in flows)
@@ -1164,7 +1253,8 @@ namespace HorseRacingML.Scraping
             foreach (var flow in flows)
             {
                 var matchedFeatures = featureLookup.FindByHorse(flow.HorseName)
-                    ?? featureLookup.FindBySaddlecloth(flow.ClothNumber);
+                    ?? featureLookup.FindBySaddlecloth(flow.ClothNumber)
+                    ?? featureLookup.FindBySelectionId(flow.SelectionId);
                 flow.HasPreparedFeatures = matchedFeatures != null;
                 Dictionary<string, object?> featureVector;
                 if (matchedFeatures != null)
@@ -1321,21 +1411,25 @@ namespace HorseRacingML.Scraping
         {
             private readonly Dictionary<string, Dictionary<string, object?>> _byHorse;
             private readonly Dictionary<int, Dictionary<string, object?>> _bySaddlecloth;
+            private readonly Dictionary<string, Dictionary<string, object?>> _bySelectionId;
             private readonly IReadOnlyList<IDictionary<string, object?>> _rows;
 
             private FeatureLookup(
                 Dictionary<string, Dictionary<string, object?>> byHorse,
                 Dictionary<int, Dictionary<string, object?>> bySaddlecloth,
+                Dictionary<string, Dictionary<string, object?>> bySelectionId,
                 IReadOnlyList<IDictionary<string, object?>> rows)
             {
                 _byHorse = byHorse;
                 _bySaddlecloth = bySaddlecloth;
+                _bySelectionId = bySelectionId;
                 _rows = rows;
             }
 
             public static FeatureLookup Empty { get; } = new FeatureLookup(
                 new Dictionary<string, Dictionary<string, object?>>(StringComparer.OrdinalIgnoreCase),
                 new Dictionary<int, Dictionary<string, object?>>(),
+                new Dictionary<string, Dictionary<string, object?>>(StringComparer.OrdinalIgnoreCase),
                 Array.Empty<IDictionary<string, object?>>());
 
             public static FeatureLookup FromPreparedRace(PreparedRace race)
@@ -1345,29 +1439,17 @@ namespace HorseRacingML.Scraping
 
                 var byHorse = new Dictionary<string, Dictionary<string, object?>>(StringComparer.OrdinalIgnoreCase);
                 var byCloth = new Dictionary<int, Dictionary<string, object?>>();
+                var bySelectionId = new Dictionary<string, Dictionary<string, object?>>(StringComparer.OrdinalIgnoreCase);
                 var rows = new List<IDictionary<string, object?>>(race.Rows.Count);
 
                 foreach (var row in race.Rows)
                 {
                     var copy = new Dictionary<string, object?>(row, StringComparer.OrdinalIgnoreCase);
                     rows.Add(copy);
-
-                    if (row.TryGetValue("HorseName", out var horseObj) && horseObj is string horse && !string.IsNullOrWhiteSpace(horse))
-                    {
-                        var normalized = NormalizeName(horse);
-                        if (!string.IsNullOrEmpty(normalized) && !byHorse.ContainsKey(normalized))
-                        {
-                            byHorse[normalized] = copy;
-                        }
-                    }
-
-                    if (PreparedDataset.TryGetRequiredInt32(row, "SaddleclothNumber", out var saddlecloth))
-                    {
-                        byCloth[saddlecloth] = copy;
-                    }
+                    IndexRow(copy, byHorse, byCloth, bySelectionId);
                 }
 
-                return new FeatureLookup(byHorse, byCloth, rows);
+                return new FeatureLookup(byHorse, byCloth, bySelectionId, rows);
             }
 
             public static FeatureLookup FromRows(IReadOnlyList<IDictionary<string, object?>> rows)
@@ -1382,6 +1464,7 @@ namespace HorseRacingML.Scraping
 
                 var byHorse = new Dictionary<string, Dictionary<string, object?>>(StringComparer.OrdinalIgnoreCase);
                 var byCloth = new Dictionary<int, Dictionary<string, object?>>();
+                var bySelectionId = new Dictionary<string, Dictionary<string, object?>>(StringComparer.OrdinalIgnoreCase);
                 var copies = new List<IDictionary<string, object?>>(rows.Count);
 
                 foreach (var row in rows)
@@ -1395,20 +1478,7 @@ namespace HorseRacingML.Scraping
                         ? new Dictionary<string, object?>(dict, StringComparer.OrdinalIgnoreCase)
                         : new Dictionary<string, object?>(row, StringComparer.OrdinalIgnoreCase);
                     copies.Add(copy);
-
-                    if (copy.TryGetValue("HorseName", out var horseObj) && horseObj is string horse && !string.IsNullOrWhiteSpace(horse))
-                    {
-                        var normalized = NormalizeName(horse);
-                        if (!string.IsNullOrEmpty(normalized) && !byHorse.ContainsKey(normalized))
-                        {
-                            byHorse[normalized] = copy;
-                        }
-                    }
-
-                    if (PreparedDataset.TryGetRequiredInt32(copy, "SaddleclothNumber", out var saddlecloth))
-                    {
-                        byCloth[saddlecloth] = copy;
-                    }
+                    IndexRow(copy, byHorse, byCloth, bySelectionId);
                 }
 
                 if (copies.Count == 0)
@@ -1416,7 +1486,37 @@ namespace HorseRacingML.Scraping
                     return Empty;
                 }
 
-                return new FeatureLookup(byHorse, byCloth, copies);
+                return new FeatureLookup(byHorse, byCloth, bySelectionId, copies);
+            }
+
+            private static void IndexRow(
+                Dictionary<string, object?> row,
+                Dictionary<string, Dictionary<string, object?>> byHorse,
+                Dictionary<int, Dictionary<string, object?>> byCloth,
+                Dictionary<string, Dictionary<string, object?>> bySelectionId)
+            {
+                if (row.TryGetValue("HorseName", out var horseObj) && horseObj is string horse && !string.IsNullOrWhiteSpace(horse))
+                {
+                    var normalized = NormalizeName(horse);
+                    if (!string.IsNullOrEmpty(normalized) && !byHorse.ContainsKey(normalized))
+                    {
+                        byHorse[normalized] = row;
+                    }
+                }
+
+                if (PreparedDataset.TryGetRequiredInt32(row, "SaddleclothNumber", out var saddlecloth))
+                {
+                    byCloth[saddlecloth] = row;
+                }
+
+                if (row.TryGetValue("SelectionId", out var selectionObj) && selectionObj is not null)
+                {
+                    var selectionId = selectionObj.ToString()?.Trim();
+                    if (!string.IsNullOrEmpty(selectionId))
+                    {
+                        bySelectionId[selectionId] = row;
+                    }
+                }
             }
 
             public Dictionary<string, object?>? FindByHorse(string? horseName)
@@ -1443,6 +1543,16 @@ namespace HorseRacingML.Scraping
                 }
 
                 return _bySaddlecloth.TryGetValue(clothNumber.Value, out var features) ? features : null;
+            }
+
+            public Dictionary<string, object?>? FindBySelectionId(string? selectionId)
+            {
+                if (string.IsNullOrWhiteSpace(selectionId))
+                {
+                    return null;
+                }
+
+                return _bySelectionId.TryGetValue(selectionId.Trim(), out var features) ? features : null;
             }
         }
         private IEnumerable<BetRecommendation> CreateRecommendations(
@@ -1834,30 +1944,5 @@ namespace HorseRacingML.Scraping
 
             return result;
         }
-        private static string? FindFirstFeatureString(IEnumerable<RunnerFlow> flows, params string[] keys)
-        {
-            foreach (var flow in flows)
-            {
-                if (flow.FeatureValues == null)
-                {
-                    continue;
-                }
-
-                foreach (var key in keys)
-                {
-                    if (flow.FeatureValues.TryGetValue(key, out var value) && value != null)
-                    {
-                        var text = ConvertToInvariantString(value)?.Trim();
-                        if (!string.IsNullOrWhiteSpace(text))
-                        {
-                            return text;
-                        }
-                    }
-                }
-            }
-
-            return null;
-        }
-    
 }
 }

@@ -188,6 +188,8 @@ namespace HorseRacingML.Tests
 
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("MarketMoveRangeLog", FeatureBlocks.Pace));
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("MarketMoveRangeLog", FeatureBlocks.MarketMovement));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled("MarketMoveRangeLog", FeatureBlocks.MarketMovementDetail));
+            Assert.True(HyperparameterTrainer.IsFeatureInBlock("MarketMoveRangeLog", FeatureBlocks.MarketMovementDetail));
             Assert.True(HyperparameterTrainer.IsFeatureEnabled("MarketMoveOpeningMissing", FeatureBlocks.MarketMovement));
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("MedicationFlag", FeatureBlocks.PriceData));
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("MarketProbGapToLeader", FeatureBlocks.Pace));
@@ -910,7 +912,8 @@ namespace HorseRacingML.Tests
                     ["Training:EarlyStoppingPatience"] = "2",
                     ["Training:EvaluationFrequency"] = "1",
                     ["Training:AuxiliaryWinLossWeight"] = "0.15",
-                    ["Training:AuxiliaryFinishLossWeight"] = "0.35"
+                    ["Training:AuxiliaryFinishLossWeight"] = "0.35",
+                    ["Training:AuxiliaryPlaceLossWeight"] = "0.20"
                 })
                 .Build();
 
@@ -988,6 +991,7 @@ namespace HorseRacingML.Tests
             Assert.True(double.IsFinite(result.ValidationLoss));
             Assert.Equal(0.15f, result.AuxiliaryWinLossWeight);
             Assert.Equal(0.35f, result.AuxiliaryFinishLossWeight);
+            Assert.Equal(0.20f, result.AuxiliaryPlaceLossWeight);
             Assert.Equal(validationRaces.Sum(r => r.Runners.Count), result.ValidationPredictions.Count);
         }
 
@@ -1177,6 +1181,9 @@ namespace HorseRacingML.Tests
                 MarketOffsetScale = 1f,
                 BlendModelWeight = 1f,
                 BlendMarketWeight = 0f,
+                // Opt out of the base p^0.94 softening: this test asserts
+                // the raw market prior is reproduced exactly.
+                ProbabilityExponent = 1f,
                 Temperature = 1f,
                 HiddenLayers = new List<LayerWeights>(),
                 OutputLayer = new LayerWeights

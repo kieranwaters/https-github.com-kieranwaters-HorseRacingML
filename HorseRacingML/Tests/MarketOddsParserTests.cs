@@ -10,6 +10,7 @@ namespace HorseRacingML.Tests
         [InlineData("Evens", 2.0)]
         [InlineData("EVS", 2.0)]
         [InlineData("7/4", 2.75)]
+        [InlineData("5/2", 3.5)]
         [InlineData("85/40", 3.125)]
         [InlineData("11/10F", 2.1)]
         [InlineData("11/10J", 2.1)]

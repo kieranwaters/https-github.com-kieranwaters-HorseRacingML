@@ -10,8 +10,8 @@ using Xunit;
 namespace HorseRacingML.Tests
 {
     /// <summary>
-    /// Integration tests that need a real SQL Server. They are no-ops on a
-    /// developer machine without one: set HORSERACING_TEST_CONNECTION to a
+    /// Integration tests that need a real SQL Server. They skip (not silently
+    /// pass) when no server is configured: set HORSERACING_TEST_CONNECTION to a
     /// SQL Server connection string and they create, test and drop an isolated
     /// database.
     /// </summary>
@@ -28,14 +28,13 @@ namespace HorseRacingML.Tests
         }
 
         [Trait("Category", "Integration")]
-        [Fact]
+        [RequireEnvFact("HORSERACING_TEST_CONNECTION")]
         public void SchemaIsCreatedAndReferenceRowsAreDeduplicated()
         {
             var baseConnectionString = GetConnectionString();
-            if (string.IsNullOrWhiteSpace(baseConnectionString))
-            {
-                return;
-            }
+            Assert.False(
+                string.IsNullOrWhiteSpace(baseConnectionString),
+                "HORSERACING_TEST_CONNECTION is not set (discovery should have skipped this test).");
 
             var builder = new SqlConnectionStringBuilder(baseConnectionString)
             {
@@ -81,10 +80,6 @@ namespace HorseRacingML.Tests
                 connection.Open();
                 var migrations = connection.Query<int>("SELECT Version FROM dbo.SchemaMigrations;").ToList();
                 Assert.NotEmpty(migrations);
-            }
-            catch (SqlException)
-            {
-                // No SQL Server available or no permission to create a database.
             }
             finally
             {

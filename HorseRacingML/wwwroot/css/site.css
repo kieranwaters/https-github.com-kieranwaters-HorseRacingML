@@ -365,3 +365,86 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
     margin-left: 100%;
   }
 }
+
+/* Day report */
+.day-report th {
+  white-space: nowrap;
+}
+
+.day-report .num {
+  font-variant-numeric: tabular-nums;
+}
+
+.day-report .stat-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 0.18em;
+  cursor: pointer;
+}
+
+.day-report .stat-link:hover,
+.day-report .stat-link:focus-visible {
+  color: var(--app-text);
+  text-decoration-style: solid;
+}
+
+.day-report .report-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.day-report .report-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  padding: 0.15rem 0.55rem;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: var(--app-text);
+  background-color: var(--app-surface-alt);
+  border: 1px solid var(--app-border);
+  border-radius: 999px;
+}
+
+.day-report .report-chip .label {
+  font-size: 0.6875rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--app-muted);
+}
+
+.day-report details.feature-inputs > summary {
+  color: var(--app-muted);
+  cursor: pointer;
+}
+
+.day-report details.feature-inputs > summary:hover,
+.day-report details.feature-inputs[open] > summary {
+  color: var(--app-text);
+}
+
+.day-report details.feature-inputs dl {
+  color: var(--app-muted);
+}
+
+html[data-theme="dark"] .day-report .text-success {
+  color: #6fd39a !important;
+}
+
+html[data-theme="dark"] .day-report .card.border-success {
+  border-color: rgba(50, 168, 106, 0.55) !important;
+}
+
+html[data-theme="dark"] .day-report .table > tbody > tr.table-success {
+  --bs-table-color: var(--app-text);
+  --bs-table-bg: rgba(50, 168, 106, 0.15);
+  --bs-table-striped-bg: rgba(50, 168, 106, 0.19);
+  --bs-table-hover-bg: rgba(50, 168, 106, 0.22);
+  --bs-table-border-color: rgba(50, 168, 106, 0.3);
+}

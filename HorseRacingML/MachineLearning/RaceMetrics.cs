@@ -187,6 +187,97 @@ namespace HorseRacingML.ML
             return Compute(raceIds, predictions, labels).RaceLogLoss;
         }
 
+        /// <summary>
+        /// Binned expected calibration error over race-normalised runner
+        /// probabilities. Each bin compares the mean predicted probability
+        /// with the empirical win frequency; lower is better.
+        /// </summary>
+        public static double ComputeExpectedCalibrationError(
+            IReadOnlyList<int> raceIds,
+            IReadOnlyList<float> predictions,
+            IReadOnlyList<float> labels,
+            int binCount = 10)
+        {
+            if (raceIds is null || predictions is null || labels is null || binCount <= 0)
+            {
+                return 0d;
+            }
+
+            int count = Math.Min(raceIds.Count, Math.Min(predictions.Count, labels.Count));
+            if (count == 0)
+            {
+                return 0d;
+            }
+
+            var grouped = new Dictionary<int, List<int>>();
+            for (int i = 0; i < count; i++)
+            {
+                if (!grouped.TryGetValue(raceIds[i], out var indices))
+                {
+                    indices = new List<int>(8);
+                    grouped[raceIds[i]] = indices;
+                }
+
+                indices.Add(i);
+            }
+
+            var probabilitySum = new double[binCount];
+            var outcomeSum = new double[binCount];
+            var binCounts = new int[binCount];
+            int total = 0;
+
+            foreach (var indices in grouped.Values)
+            {
+                double normaliser = 0;
+                foreach (int index in indices)
+                {
+                    float probability = predictions[index];
+                    if (float.IsFinite(probability) && probability > 0f)
+                    {
+                        normaliser += probability;
+                    }
+                }
+
+                if (normaliser <= double.Epsilon || !double.IsFinite(normaliser))
+                {
+                    continue;
+                }
+
+                foreach (int index in indices)
+                {
+                    double probability = float.IsFinite(predictions[index]) && predictions[index] > 0f
+                        ? predictions[index] / normaliser
+                        : 0d;
+                    double outcome = labels[index] >= 0.5f ? 1d : 0d;
+                    int bin = Math.Clamp((int)(probability * binCount), 0, binCount - 1);
+                    probabilitySum[bin] += probability;
+                    outcomeSum[bin] += outcome;
+                    binCounts[bin]++;
+                    total++;
+                }
+            }
+
+            if (total == 0)
+            {
+                return 0d;
+            }
+
+            double error = 0d;
+            for (int bin = 0; bin < binCount; bin++)
+            {
+                if (binCounts[bin] == 0)
+                {
+                    continue;
+                }
+
+                double meanProbability = probabilitySum[bin] / binCounts[bin];
+                double meanOutcome = outcomeSum[bin] / binCounts[bin];
+                error += binCounts[bin] / (double)total * Math.Abs(meanProbability - meanOutcome);
+            }
+
+            return error;
+        }
+
         public static (double Top1, double Top3) ComputeAccuracy(
             IReadOnlyList<int> raceIds,
             IReadOnlyList<float> predictions,
@@ -194,6 +285,161 @@ namespace HorseRacingML.ML
         {
             var metrics = Compute(raceIds, predictions, labels);
             return (metrics.Top1Accuracy, metrics.Top3Accuracy);
+        }
+
+        /// <summary>
+        /// Applies the base final-race softening (p_i proportional to
+        /// p_i^exponent) once per contiguous race group, matching
+        /// <see cref="TrainedModelRuntime"/>'s live transform. Callers must
+        /// apply it to the final top-level model/ensemble probabilities, not
+        /// to individual ensemble members before combination.
+        /// </summary>
+        public static float[] ApplyProbabilityExponent(
+            IReadOnlyList<float> predictions,
+            IReadOnlyList<int> raceIds,
+            double exponent)
+        {
+            if (predictions is null || raceIds is null)
+            {
+                return Array.Empty<float>();
+            }
+
+            int count = Math.Min(predictions.Count, raceIds.Count);
+            if (count == 0)
+            {
+                return Array.Empty<float>();
+            }
+
+            if (!double.IsFinite(exponent) || exponent <= 0d || Math.Abs(exponent - 1d) < 1e-12)
+            {
+                var copy = new float[count];
+                for (int i = 0; i < count; i++)
+                {
+                    copy[i] = float.IsFinite(predictions[i]) && predictions[i] > 0f
+                        ? predictions[i]
+                        : 0f;
+                }
+
+                return copy;
+            }
+
+            var output = new float[count];
+            int start = 0;
+            while (start < count)
+            {
+                int end = start + 1;
+                while (end < count && raceIds[end] == raceIds[start])
+                {
+                    end++;
+                }
+
+                double sum = 0d;
+                for (int i = start; i < end; i++)
+                {
+                    double p = float.IsFinite(predictions[i]) ? predictions[i] : 0d;
+                    p = Math.Max(p, 1e-12d);
+                    output[i] = (float)Math.Pow(p, exponent);
+                    sum += output[i];
+                }
+
+                if (sum > double.Epsilon && double.IsFinite(sum))
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        output[i] = (float)(output[i] / sum);
+                    }
+                }
+                else
+                {
+                    // Preserve total mass for an all-zero/degenerate race.
+                    double uniform = (end - start) > 0 ? 1d / (end - start) : 0d;
+                    for (int i = start; i < end; i++)
+                    {
+                        output[i] = (float)uniform;
+                    }
+                }
+
+                start = end;
+            }
+
+            return output;
+        }
+
+        /// <summary>
+        /// Combines several probability vectors by averaging them in probability
+        /// space and renormalising per race. This is the arithmetic counterpart
+        /// to <see cref="AverageLogProbabilities"/> used to compare ensemble
+        /// combination rules.
+        /// </summary>
+        public static float[] AverageProbabilities(
+            IReadOnlyList<IReadOnlyList<float>> memberPredictions,
+            IReadOnlyList<int> raceIds)
+        {
+            if (memberPredictions is null || memberPredictions.Count == 0)
+            {
+                return Array.Empty<float>();
+            }
+
+            int count = memberPredictions[0].Count;
+            if (count == 0 || raceIds.Count != count)
+            {
+                return Array.Empty<float>();
+            }
+
+            var output = new float[count];
+            int start = 0;
+            while (start < count)
+            {
+                int end = start + 1;
+                while (end < count && raceIds[end] == raceIds[start])
+                {
+                    end++;
+                }
+
+                for (int i = start; i < end; i++)
+                {
+                    double sum = 0;
+                    int members = 0;
+                    foreach (var predictions in memberPredictions)
+                    {
+                        if (predictions.Count != count)
+                        {
+                            continue;
+                        }
+
+                        double probability = predictions[i];
+                        if (double.IsFinite(probability) && probability > 0)
+                        {
+                            sum += probability;
+                        }
+
+                        members++;
+                    }
+
+                    output[i] = members > 0 ? (float)(sum / members) : 0f;
+                }
+
+                double total = 0;
+                for (int i = start; i < end; i++)
+                {
+                    if (float.IsFinite(output[i]) && output[i] > 0)
+                    {
+                        total += output[i];
+                    }
+                }
+
+                if (total > double.Epsilon && double.IsFinite(total))
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        output[i] = (float)(Math.Max(0f, output[i]) / total);
+                    }
+                }
+
+                start = end;
+            }
+
+            return output;
         }
 
         /// <summary>

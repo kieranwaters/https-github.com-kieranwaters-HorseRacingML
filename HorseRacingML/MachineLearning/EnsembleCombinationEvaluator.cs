@@ -12,9 +12,9 @@ namespace HorseRacingML.ML
 {
     /// <summary>
     /// Compares how the members of one persisted ensemble are combined:
-    /// equal geometric mean (the live path), equal arithmetic mean, dev-fitted
-    /// weighted arithmetic/geometric combinations, and each member alone.
-    /// No retraining and no artifact changes.
+    /// equal geometric mean, equal arithmetic mean (the configured base),
+    /// dev-fitted weighted arithmetic/geometric combinations, and each member
+    /// alone. No retraining and no artifact changes.
     /// </summary>
     public static class EnsembleCombinationEvaluator
     {
@@ -54,6 +54,10 @@ namespace HorseRacingML.ML
             public Metrics? BestGeometricBrierTest { get; set; }
             public Metrics? BestGeometricLogLossDev { get; set; }
             public Metrics? BestGeometricLogLossTest { get; set; }
+            public Metrics? BestArithmeticRaceLogLossDev { get; set; }
+            public Metrics? BestArithmeticRaceLogLossTest { get; set; }
+            public Metrics? BestGeometricRaceLogLossDev { get; set; }
+            public Metrics? BestGeometricRaceLogLossTest { get; set; }
         }
 
         private sealed class Observation
@@ -173,17 +177,23 @@ namespace HorseRacingML.ML
 
             var bestArithmeticBrier = arithmeticCandidates.OrderBy(candidate => candidate.Metrics.Brier).First();
             var bestArithmeticLogLoss = arithmeticCandidates.OrderBy(candidate => candidate.Metrics.RunnerLogLoss).First();
+            var bestArithmeticRaceLogLoss = arithmeticCandidates.OrderBy(candidate => candidate.Metrics.RaceLogLoss).First();
             var bestGeometricBrier = geometricCandidates.OrderBy(candidate => candidate.Metrics.Brier).First();
             var bestGeometricLogLoss = geometricCandidates.OrderBy(candidate => candidate.Metrics.RunnerLogLoss).First();
+            var bestGeometricRaceLogLoss = geometricCandidates.OrderBy(candidate => candidate.Metrics.RaceLogLoss).First();
 
             report.BestArithmeticBrierDev = bestArithmeticBrier.Metrics;
             report.BestArithmeticBrierTest = EvaluateAll(test, geometric: false, equal: false, weight: bestArithmeticBrier.Weight);
             report.BestArithmeticLogLossDev = bestArithmeticLogLoss.Metrics;
             report.BestArithmeticLogLossTest = EvaluateAll(test, geometric: false, equal: false, weight: bestArithmeticLogLoss.Weight);
+            report.BestArithmeticRaceLogLossDev = bestArithmeticRaceLogLoss.Metrics;
+            report.BestArithmeticRaceLogLossTest = EvaluateAll(test, geometric: false, equal: false, weight: bestArithmeticRaceLogLoss.Weight);
             report.BestGeometricBrierDev = bestGeometricBrier.Metrics;
             report.BestGeometricBrierTest = EvaluateAll(test, geometric: true, equal: false, weight: bestGeometricBrier.Weight);
             report.BestGeometricLogLossDev = bestGeometricLogLoss.Metrics;
             report.BestGeometricLogLossTest = EvaluateAll(test, geometric: true, equal: false, weight: bestGeometricLogLoss.Weight);
+            report.BestGeometricRaceLogLossDev = bestGeometricRaceLogLoss.Metrics;
+            report.BestGeometricRaceLogLossTest = EvaluateAll(test, geometric: true, equal: false, weight: bestGeometricRaceLogLoss.Weight);
 
             log($"[combine] geometric equal dev Brier {report.GeometricEqualDev.Brier:F6}, test Brier {report.GeometricEqualTest.Brier:F6}");
             log($"[combine] arithmetic equal dev Brier {report.ArithmeticEqualDev.Brier:F6}, test Brier {report.ArithmeticEqualTest.Brier:F6}");
@@ -351,10 +361,15 @@ namespace HorseRacingML.ML
                         }
                         else
                         {
-                            int first = memberIndices[0];
-                            int second = memberIndices[1];
-                            value = weight * observation.MemberLogs[first][i] +
-                                    (1 - weight) * observation.MemberLogs[second][i];
+                            // `weight` is member[0]'s share; the remaining
+                            // members split the rest equally so every member
+                            // (not just the first two) contributes.
+                            double remainingWeight = (1 - weight) / (memberIndices.Count - 1);
+                            for (int m = 0; m < memberIndices.Count; m++)
+                            {
+                                double memberWeight = m == 0 ? weight : remainingWeight;
+                                value += memberWeight * observation.MemberLogs[memberIndices[m]][i];
+                            }
                         }
 
                         logs[i] = value;
@@ -396,10 +411,12 @@ namespace HorseRacingML.ML
                         }
                         else
                         {
-                            int first = memberIndices[0];
-                            int second = memberIndices[1];
-                            value = weight * observation.MemberProbabilities[first][i] +
-                                    (1 - weight) * observation.MemberProbabilities[second][i];
+                            double remainingWeight = (1 - weight) / (memberIndices.Count - 1);
+                            for (int m = 0; m < memberIndices.Count; m++)
+                            {
+                                double memberWeight = m == 0 ? weight : remainingWeight;
+                                value += memberWeight * observation.MemberProbabilities[memberIndices[m]][i];
+                            }
                         }
 
                         probabilities[i] = value;

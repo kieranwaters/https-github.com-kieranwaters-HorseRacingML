@@ -13,9 +13,16 @@ namespace HorseRacingML.Data
         UpcomingRace? FindUpcomingRace(DateTime raceDate, string? raceTitle, string? venueName);
         UpcomingRace? GetUpcomingRaceByMarketId(string? marketId);
 
-        // Defaults keep lightweight test/fake repositories source-compatible.
-        bool HasPlacedBet(string marketId) => false;
-        void InsertPlacedBet(PlacedBet bet) { }
-        int BackfillRunStyles(int batchSize = 20_000, int? maxRows = null, Action<string>? log = null, CancellationToken cancellationToken = default) => 0;
+        // The defaults deliberately throw instead of returning a benign
+        // no-op: a partial implementation that silently reported "no bet
+        // placed yet" (HasPlacedBet => false) or dropped a placed-bet
+        // record could double-place real bets. Fakes used in tests must
+        // implement the members they exercise.
+        bool HasPlacedBet(string marketId) => throw new NotImplementedException(
+            $"{GetType().Name} does not implement HasPlacedBet; refusing to guess whether a bet was placed.");
+        void InsertPlacedBet(PlacedBet bet) => throw new NotImplementedException(
+            $"{GetType().Name} does not implement InsertPlacedBet.");
+        int BackfillRunStyles(int batchSize = 20_000, int? maxRows = null, Action<string>? log = null, CancellationToken cancellationToken = default) => throw new NotImplementedException(
+            $"{GetType().Name} does not implement BackfillRunStyles.");
     }
 }

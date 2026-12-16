@@ -4,7 +4,9 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
+using HorseRacingML.Configuration;
 using HorseRacingML.Models;
 using Microsoft.Extensions.Configuration;
 
@@ -35,14 +37,17 @@ namespace HorseRacingML.Services
         private readonly int _forecastDays;
 
         public OpenMeteoWeatherClient(IConfiguration configuration)
+            : this(WeatherOptions.Bind(configuration))
+        {
+        }
+
+        private OpenMeteoWeatherClient(WeatherOptions options)
             : this(
-                configuration.GetValue<string>("Weather:ArchiveBaseUrl")
-                    ?? "https://archive-api.open-meteo.com/v1/archive",
-                configuration.GetValue<string>("Weather:ForecastBaseUrl")
-                    ?? "https://api.open-meteo.com/v1/forecast",
-                configuration.GetValue<int?>("Weather:RequestTimeoutSeconds") ?? 20,
-                configuration.GetValue<int?>("Weather:PastDays") ?? 14,
-                configuration.GetValue<int?>("Weather:ForecastDays") ?? 16)
+                options.ArchiveBaseUrl,
+                options.ForecastBaseUrl,
+                options.RequestTimeoutSeconds,
+                options.PastDays,
+                options.ForecastDays)
         {
         }
 
@@ -71,7 +76,8 @@ namespace HorseRacingML.Services
             double longitude,
             string? timeZoneId,
             DateTime startDate,
-            DateTime endDate)
+            DateTime endDate,
+            CancellationToken cancellationToken = default)
         {
             if (endDate < startDate)
             {
@@ -89,14 +95,15 @@ namespace HorseRacingML.Services
                 DailyVariables,
                 Uri.EscapeDataString(string.IsNullOrWhiteSpace(timeZoneId) ? "auto" : timeZoneId!));
 
-            return Fetch(courseId, url, "archive");
+            return Fetch(courseId, url, "archive", cancellationToken);
         }
 
         public IReadOnlyList<CourseWeatherDay> GetForecast(
             short courseId,
             double latitude,
             double longitude,
-            string? timeZoneId)
+            string? timeZoneId,
+            CancellationToken cancellationToken = default)
         {
             var url = string.Format(
                 CultureInfo.InvariantCulture,
@@ -109,15 +116,26 @@ namespace HorseRacingML.Services
                 _pastDays,
                 _forecastDays);
 
-            return Fetch(courseId, url, "forecast");
+            return Fetch(courseId, url, "forecast", cancellationToken);
         }
 
-        private IReadOnlyList<CourseWeatherDay> Fetch(short courseId, string url, string source)
+        private IReadOnlyList<CourseWeatherDay> Fetch(
+            short courseId,
+            string url,
+            string source,
+            CancellationToken cancellationToken = default)
         {
             string json;
             try
             {
-                json = _http.GetStringAsync(url).ConfigureAwait(false).GetAwaiter().GetResult();
+                // The synchronous pipeline blocks here, but the token now
+                // reaches the HTTP call, so cancelling a backfill job aborts
+                // the in-flight request instead of waiting out the timeout.
+                json = _http.GetStringAsync(url, cancellationToken).ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
             }
             catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
             {

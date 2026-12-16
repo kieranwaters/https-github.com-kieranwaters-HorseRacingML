@@ -23,6 +23,9 @@ namespace HorseRacingML.ML
         public double Temperature { get; set; }
         public double DevModelLogLoss { get; set; }
         public double DevModelBrier { get; set; }
+        public double DevRaceLogLoss { get; set; }
+        public double DevTop1Accuracy { get; set; }
+        public double DevTop3Accuracy { get; set; }
         public double DevMarketLogLoss { get; set; }
         public double DevMarketBrier { get; set; }
         public double? DevFairMarketLogLoss { get; set; }
@@ -35,6 +38,8 @@ namespace HorseRacingML.ML
         public double SelectionScore { get; set; }
         public double? TestModelLogLoss { get; set; }
         public double? TestModelBrier { get; set; }
+        public double? TestRaceLogLoss { get; set; }
+        public double? TestTop3Accuracy { get; set; }
         public double? TestMarketLogLoss { get; set; }
         public double? TestMarketBrier { get; set; }
         public double? TestFairMarketLogLoss { get; set; }
@@ -232,7 +237,9 @@ namespace HorseRacingML.ML
                 MarketBlendParameters? devFair = null;
                 MarketBlendParameters? devBlend = null;
                 bool passedGate = true;
-                double selectionScore = result.ValidationBrier;
+                // RaceSoftmax is deployed on race-level log loss, so the
+                // sweep selects on it (not runner Brier/log loss).
+                double selectionScore = result.ValidationRaceLogLoss;
 
                 var report = new SweepCandidateReport
                 {
@@ -249,6 +256,9 @@ namespace HorseRacingML.ML
                     Temperature = result.ValidationTemperature,
                     DevModelLogLoss = result.ValidationLoss,
                     DevModelBrier = result.ValidationBrier,
+                    DevRaceLogLoss = result.ValidationRaceLogLoss,
+                    DevTop1Accuracy = result.ValidationAccuracy,
+                    DevTop3Accuracy = result.ValidationTop3Accuracy,
                     DevMarketLogLoss = devMarketLogLoss,
                     DevMarketBrier = devMarketBrier,
                     DevFairMarketLogLoss = devFair?.Metrics.LogLoss,
@@ -262,14 +272,15 @@ namespace HorseRacingML.ML
                 };
                 reports.Add(report);
 
-                log($"[sweep] {candidate.Name}: dev LL {report.DevModelLogLoss:F6} Brier {report.DevModelBrier:F6} " +
+                log($"[sweep] {candidate.Name}: dev race LL {report.DevRaceLogLoss:F6} runner LL {report.DevModelLogLoss:F6} Brier {report.DevModelBrier:F6} " +
                     $"blendLL {report.DevBlendLogLoss?.ToString("F6", CultureInfo.InvariantCulture) ?? "n/a"} " +
                     $"gate={(report.PassedMarketGate ? "PASS" : "fail")}");
             }
 
             var winner = reports
-                .OrderBy(c => c.DevModelBrier)
+                .OrderBy(c => c.DevRaceLogLoss)
                 .ThenBy(c => c.DevModelLogLoss)
+                .ThenBy(c => c.DevModelBrier)
                 .FirstOrDefault();
 
             if (winner is not null)
@@ -336,6 +347,8 @@ namespace HorseRacingML.ML
 
                 winner.TestModelLogLoss = testResult.ValidationLoss;
                 winner.TestModelBrier = testResult.ValidationBrier;
+                winner.TestRaceLogLoss = testResult.ValidationRaceLogLoss;
+                winner.TestTop3Accuracy = testResult.ValidationTop3Accuracy;
                 winner.TestMarketLogLoss = testMarketLogLoss;
                 winner.TestMarketBrier = testMarketBrier;
                 winner.TestFairMarketLogLoss = testFair?.LogLoss;

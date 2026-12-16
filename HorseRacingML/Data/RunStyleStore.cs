@@ -23,11 +23,25 @@ namespace HorseRacingML.Data
     /// </summary>
     internal static class RunStyleStore
     {
-        public static void EnsureTable(SqlConnection connection)
+        // Ensured once per database per process instead of probing
+        // OBJECT_ID on every Upsert (previously one extra round-trip per
+        // bulk insert batch).
+        private static readonly HashSet<string> EnsuredDatabases = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly object EnsuredLock = new();
+
+        public static void EnsureTable(SqlConnection connection, SqlTransaction? transaction = null)
         {
             if (connection is null)
             {
                 throw new ArgumentNullException(nameof(connection));
+            }
+
+            lock (EnsuredLock)
+            {
+                if (EnsuredDatabases.Contains(connection.Database))
+                {
+                    return;
+                }
             }
 
             connection.Execute(@"
@@ -46,10 +60,24 @@ BEGIN
         CONSTRAINT PK_RunnerRunStyle PRIMARY KEY (RaceId, HorseId),
         CONSTRAINT CK_RunnerRunStyle_EarlyPosition CHECK (EarlyPosition BETWEEN 0 AND 5)
     );
-END;", commandTimeout: 120);
+END;", null, transaction, 120);
+
+            // Only cache outside a transaction: if the caller's transaction
+            // rolls back, the CREATE TABLE rolls back with it and a cached
+            // "ensured" would wrongly skip recreation on the next call.
+            if (transaction is null)
+            {
+                lock (EnsuredLock)
+                {
+                    EnsuredDatabases.Add(connection.Database);
+                }
+            }
         }
 
         public static int Upsert(SqlConnection connection, IEnumerable<RunStyleInput> inputs)
+            => Upsert(connection, inputs, null);
+
+        public static int Upsert(SqlConnection connection, IEnumerable<RunStyleInput> inputs, SqlTransaction? transaction)
         {
             if (connection is null)
             {
@@ -68,7 +96,7 @@ END;", commandTimeout: 120);
                 return 0;
             }
 
-            EnsureTable(connection);
+            EnsureTable(connection, transaction);
 
             var table = new DataTable();
             table.Columns.Add("RaceId", typeof(int));
@@ -105,9 +133,9 @@ CREATE TABLE #RunStyleStage
     Keen          BIT     NOT NULL,
     SlowStart     BIT     NOT NULL,
     Version       TINYINT NOT NULL
-);", commandTimeout: 600);
+);", null, transaction, 600);
 
-            using (var bulk = new SqlBulkCopy(connection)
+            using (var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.Default, transaction)
             {
                 DestinationTableName = "#RunStyleStage",
                 BatchSize = 10_000,
@@ -140,7 +168,7 @@ WHEN NOT MATCHED THEN
     VALUES (source.RaceId, source.HorseId, source.EarlyPosition, source.HeldUp,
             source.Keen, source.SlowStart, source.Version);
 
-DROP TABLE #RunStyleStage;", commandTimeout: 600);
+DROP TABLE #RunStyleStage;", null, transaction, 600);
 
             return records.Count;
         }

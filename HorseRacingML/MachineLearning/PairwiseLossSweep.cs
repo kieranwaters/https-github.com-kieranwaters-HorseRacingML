@@ -55,7 +55,10 @@ namespace HorseRacingML.ML
             public int FeatureCount { get; init; }
             public double ReferenceTop1Accuracy { get; init; }
             public double? BestBrierWeight { get; init; }
+            /// <summary>Weight minimising mean dev race log loss (subject to the Top1 constraint).</summary>
             public double? BestLogLossWeight { get; init; }
+            public double? BestRaceLogLossWeight { get; init; }
+            public double? BestRunnerLogLossWeight { get; init; }
             public List<WeightSummary> Summaries { get; init; } = new();
             public List<CandidateReport> Candidates { get; init; } = new();
         }
@@ -68,7 +71,9 @@ namespace HorseRacingML.ML
             DateTime devEnd,
             IReadOnlyList<double> pairwiseWeights,
             IReadOnlyList<int> seeds,
-            Action<string>? log = null)
+            Action<string>? log = null,
+            bool smoothMax = false,
+            double? smoothMaxScale = null)
         {
             if (configuration is null) throw new ArgumentNullException(nameof(configuration));
             if (repository is null) throw new ArgumentNullException(nameof(repository));
@@ -106,7 +111,10 @@ namespace HorseRacingML.ML
                     .AddConfiguration(configuration)
                     .AddInMemoryCollection(new Dictionary<string, string?>
                     {
-                        ["Training:PairwiseLossWeight"] = weight.ToString(CultureInfo.InvariantCulture)
+                        [smoothMax ? "Training:SmoothMaxLossWeight" : "Training:PairwiseLossWeight"] =
+                            weight.ToString(CultureInfo.InvariantCulture),
+                        ["Training:SmoothMaxScale"] =
+                            (smoothMaxScale ?? 1.0).ToString(CultureInfo.InvariantCulture)
                     })
                     .Build();
                 var weightTrainer = new HyperparameterTrainer(weightConfig);
@@ -195,7 +203,8 @@ namespace HorseRacingML.ML
             }
 
             var bestBrier = eligible.OrderBy(summary => summary.MeanBrier).FirstOrDefault();
-            var bestLogLoss = eligible.OrderBy(summary => summary.MeanRunnerLogLoss).FirstOrDefault();
+            var bestRaceLogLoss = eligible.OrderBy(summary => summary.MeanRaceLogLoss).FirstOrDefault();
+            var bestRunnerLogLoss = eligible.OrderBy(summary => summary.MeanRunnerLogLoss).FirstOrDefault();
 
             var report = new Report
             {
@@ -208,7 +217,9 @@ namespace HorseRacingML.ML
                 FeatureCount = full.FeatureCount,
                 ReferenceTop1Accuracy = referenceTop1,
                 BestBrierWeight = bestBrier?.PairwiseWeight,
-                BestLogLossWeight = bestLogLoss?.PairwiseWeight,
+                BestLogLossWeight = bestRaceLogLoss?.PairwiseWeight,
+                BestRaceLogLossWeight = bestRaceLogLoss?.PairwiseWeight,
+                BestRunnerLogLossWeight = bestRunnerLogLoss?.PairwiseWeight,
                 Summaries = summaries,
                 Candidates = candidates
             };
