@@ -55,15 +55,13 @@ namespace HorseRacingML.Jobs
 
             var action = mode == WeatherBackfillMode.CacheOnly ? "Weather feature rebuild" : "Weather backfill";
             context.Report($"{action} started ({fromDate:yyyy-MM-dd} to {toDate:yyyy-MM-dd}, {mode})", 0);
-            var summary = await Task.Run(
-                () => weather.Backfill(
-                    fromDate,
-                    toDate,
-                    maxCourses,
-                    message => context.Report(message),
-                    context.CancellationToken,
-                    mode),
-                context.CancellationToken);
+            var summary = await weather.BackfillAsync(
+                fromDate,
+                toDate,
+                maxCourses,
+                message => context.Report(message),
+                context.CancellationToken,
+                mode).ConfigureAwait(false);
 
             var message = $"{action} finished: {summary.RaceRowsUpserted} race rows, " +
                           $"{summary.WeatherDaysUpserted} weather days, {summary.CoursesSkipped} skipped";

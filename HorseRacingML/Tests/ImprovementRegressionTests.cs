@@ -117,7 +117,7 @@ namespace HorseRacingML.Tests
             Assert.False(training.KeepUnpricedRunners);
             Assert.True(training.RequirePreOffPrice);
             Assert.Equal(42, training.Seed);
-            Assert.Equal(64, training.RaceBatchSize);
+            Assert.Equal(128, training.RaceBatchSize);
             Assert.Equal(new DateTime(2017, 1, 1), training.MinimumRaceDate);
             Assert.Equal(3, training.EnsembleSize);
             Assert.Equal("Arithmetic", training.EnsembleCombination);

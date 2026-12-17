@@ -10,9 +10,10 @@ using Microsoft.Extensions.Logging;
 namespace HorseRacingML.Services
 {
     /// <summary>
-    /// Periodically runs the existing market scan during racing hours so
-    /// RunnerFlow receives pre-off price snapshots. The scan does not place
-    /// bets; it only records the flows and reports value opportunities.
+    /// Periodically runs a report-only market scan during racing hours so
+    /// RunnerFlow receives pre-off price snapshots. It queues the dedicated
+    /// <see cref="BackgroundJobKind.MarketSnapshot"/> job kind, which never
+    /// places bets; it only records flows and reports value opportunities.
     /// Disabled by default because it needs Betfair credentials and Chrome.
     /// </summary>
     public sealed class MarketSnapshotScheduler : BackgroundService
@@ -30,6 +31,8 @@ namespace HorseRacingML.Services
             _configuration = configuration;
             _logger = logger;
         }
+
+        internal static BackgroundJobKind ScheduledJobKind => BackgroundJobKind.MarketSnapshot;
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
@@ -59,7 +62,7 @@ namespace HorseRacingML.Services
                     if (now.Hour >= startHour && now.Hour < endHour)
                     {
                         var queued = _queue.TryEnqueue(
-                            BackgroundJobKind.AutomateBets,
+                            ScheduledJobKind,
                             "Market snapshot",
                             new Dictionary<string, string?>());
                         if (queued)

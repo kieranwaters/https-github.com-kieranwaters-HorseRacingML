@@ -233,7 +233,7 @@ namespace HorseRacingML.ML
                 flow.LegacyProbability = legacyProbability;
             }
 
-            if (TryCalculateWithTrainedModel(flow, out var probability))
+            if (flow is not null && TryCalculateWithTrainedModel(flow, out var probability))
             {
                 return probability;
             }
@@ -243,7 +243,7 @@ namespace HorseRacingML.ML
                 return legacyProbability.Value;
             }
 
-            return CalculateLegacyOdds(flow);
+            return CalculateLegacyOdds(flow!);
         }
 
         private bool TryCalculateWithTrainedModel(RunnerFlow flow, out double probability)

@@ -315,7 +315,7 @@ namespace HorseRacingML.Scraping
                 {
                     // Open and parse one race at a time. Opening every race in the
                     // meeting at once left dozens of tabs loading and looked like a hang.
-                    string newHandle = null;
+                    string? newHandle = null;
                     try
                     {
                         var beforeOpen = driver.WindowHandles.ToList();
@@ -362,7 +362,7 @@ namespace HorseRacingML.Scraping
                     try
                     {
                         var handlesAfterClose = driver.WindowHandles; // remaining windows
-                        string target = null;
+                        string? target = null;
                         if (handlesAfterClose.Contains(meetingHandle)) target = meetingHandle;
                         else if (handlesAfterClose.Contains(dayHandle)) target = dayHandle;
                         else if (handlesAfterClose.Count > 0) target = handlesAfterClose.First(); // choose best remaining
@@ -487,7 +487,7 @@ namespace HorseRacingML.Scraping
 
             _status.Update("Scraping finished.");
         }
-        private static string ExtractFavouriteTag(string frac) { if (string.IsNullOrWhiteSpace(frac)) return null; frac = frac.ToUpperInvariant(); if (frac.Contains("JF")) return "JF"; if (frac.Contains("CF")) return "CF"; if (frac.EndsWith("F")) return "F"; return null; } // F/JF/CF
+        private static string? ExtractFavouriteTag(string frac) { if (string.IsNullOrWhiteSpace(frac)) return null; frac = frac.ToUpperInvariant(); if (frac.Contains("JF")) return "JF"; if (frac.Contains("CF")) return "CF"; if (frac.EndsWith("F")) return "F"; return null; } // F/JF/CF
 
         internal static decimal? ParseBeatenLengths(string s) { if (string.IsNullOrWhiteSpace(s)) return null; s = s.Trim().ToLowerInvariant(); if (s == "nk" || s == "neck") return 0.3m; if (s == "hd" || s == "head") return 0.2m; if (s == "shd" || s == "short head" || s == "shorthead" || s == "s.h" || s == "sh") return 0.1m; if (s == "nse" || s == "nose") return 0.05m; s = s.Replace("¾", ".75").Replace("½", ".5").Replace("¼", ".25"); if (decimal.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out var v)) return v; return null; } // adds s.h/sh/nse/nose/neck/head
 
@@ -640,7 +640,7 @@ namespace HorseRacingML.Scraping
                 {
                     try
                     {
-                        metaLine = (string)((IJavaScriptExecutor)driver).ExecuteScript("var cand=[\"li[class*='RacingRacecardSummary__StyledAdditionalInfo']\",\"[data-testid='racecard-additional-info']\",\"[class*='RacingRacecardSummary__StyledAdditionalInfoWrapper']\",\"[data-testid='race-summary']\",\"[data-testid='result-additional-info']\"];for(var i=0;i<cand.length;i++){var el=document.querySelector(cand[i]);if(el){return (el.innerText||el.textContent||'');}}return ''"); // scan likely containers
+                        metaLine = ((string?)((IJavaScriptExecutor)driver).ExecuteScript("var cand=[\"li[class*='RacingRacecardSummary__StyledAdditionalInfo']\",\"[data-testid='racecard-additional-info']\",\"[class*='RacingRacecardSummary__StyledAdditionalInfoWrapper']\",\"[data-testid='race-summary']\",\"[data-testid='result-additional-info']\"];for(var i=0;i<cand.length;i++){var el=document.querySelector(cand[i]);if(el){return (el.innerText||el.textContent||'');}}return ''")) ?? string.Empty; // scan likely containers
                     }
                     catch { metaLine = ""; } // ignore
                 }
@@ -648,7 +648,7 @@ namespace HorseRacingML.Scraping
                 {
                     try
                     {
-                        metaLine = (string)((IJavaScriptExecutor)driver).ExecuteScript("var w=document.querySelector(\"[data-testid='race-container']\");return w?(w.innerText||''):''"); // broad section grab
+                        metaLine = ((string?)((IJavaScriptExecutor)driver).ExecuteScript("var w=document.querySelector(\"[data-testid='race-container']\");return w?(w.innerText||''):''")) ?? string.Empty; // broad section grab
                     }
                     catch { }
                 }
@@ -658,10 +658,10 @@ namespace HorseRacingML.Scraping
             var status = TextOrEmpty(driver, By.CssSelector(".RacingRacecardSummary__StyledEndedState, .RacingRacecardSummary__StyledEndState, [data-testid='racecard-end-state'], [data-test-id='racecard-end-state']")); // end state
             if (string.IsNullOrWhiteSpace(status)) status = TextOrEmpty(driver, By.XPath("//li[contains(@class,'RacingRacecardSummary__StyledAdditionalInfo')]//span[contains(@class,'EndState') or contains(.,'Weighed In') or contains(.,'Abandoned') or contains(.,'Void')]")); // alt end state
             status = Normalize(status); // tidy
-            string ageRestriction = null, distanceText = null, going = null, runners = null, offTime = null, winTime = null, surface = null; byte? classVal = null;
+            string? ageRestriction = null, distanceText = null, going = null, runners = null, offTime = null, winTime = null, surface = null; byte? classVal = null;
             try
             {
-                string detailsJson = (string)((IJavaScriptExecutor)driver).ExecuteScript("var cont=document.querySelector(\"[data-testid='race-summary'],[data-testid='racecard-additional-info'],[data-testid='result-additional-info'],ul[class*='MainDetailsList']\"); if(!cont) return ''; var res={}; var items=cont.querySelectorAll('li'); for(var i=0;i<items.length;i++){var spans=items[i].querySelectorAll('span'); if(spans.length>=2){var key=spans[0].innerText.trim().toLowerCase(); var val=spans[1].innerText.trim(); if(key&&val) res[key]=val;}} return JSON.stringify(res);");
+                string detailsJson = ((string?)((IJavaScriptExecutor)driver).ExecuteScript("var cont=document.querySelector(\"[data-testid='race-summary'],[data-testid='racecard-additional-info'],[data-testid='result-additional-info'],ul[class*='MainDetailsList']\"); if(!cont) return ''; var res={}; var items=cont.querySelectorAll('li'); for(var i=0;i<items.length;i++){var spans=items[i].querySelectorAll('span'); if(spans.length>=2){var key=spans[0].innerText.trim().toLowerCase(); var val=spans[1].innerText.trim(); if(key&&val) res[key]=val;}} return JSON.stringify(res);")) ?? string.Empty;
                 if (!string.IsNullOrWhiteSpace(detailsJson))
                 {
                     var dict = JsonSerializer.Deserialize<Dictionary<string, string>>(detailsJson);
@@ -718,7 +718,7 @@ namespace HorseRacingML.Scraping
             {
                 try
                 {
-                    string json = (string)((IJavaScriptExecutor)driver).ExecuteScript("var s=[].slice.call(document.querySelectorAll('script[type=\"application/ld+json\"]'));for(var i=0;i<s.length;i++){try{var o=JSON.parse(s[i].textContent||s[i].innerText||'{}');if(o&&((o['@type']&&String(o['@type']).toLowerCase().includes('horserace'))||(o['sport']&&String(o['sport']).toLowerCase().includes('horse'))))return JSON.stringify(o);if(o&&o['@graph']){for(var j=0;j<o['@graph'].length;j++){var g=o['@graph'][j];if(g&&g['@type']&&String(g['@type']).toLowerCase().includes('horserace'))return JSON.stringify(g);}}}catch(e){}}return ''"); // pull JSON-LD
+                    string json = ((string?)((IJavaScriptExecutor)driver).ExecuteScript("var s=[].slice.call(document.querySelectorAll('script[type=\"application/ld+json\"]'));for(var i=0;i<s.length;i++){try{var o=JSON.parse(s[i].textContent||s[i].innerText||'{}');if(o&&((o['@type']&&String(o['@type']).toLowerCase().includes('horserace'))||(o['sport']&&String(o['sport']).toLowerCase().includes('horse'))))return JSON.stringify(o);if(o&&o['@graph']){for(var j=0;j<o['@graph'].length;j++){var g=o['@graph'][j];if(g&&g['@type']&&String(g['@type']).toLowerCase().includes('horserace'))return JSON.stringify(g);}}}catch(e){}}return ''")) ?? string.Empty; // pull JSON-LD
                     if (!string.IsNullOrWhiteSpace(json))
                     {
                         var mDist = System.Text.RegularExpressions.Regex.Match(json, @"""(?:distance|raceDistance|distanceName)""\s*:\s*""(.*?)""", System.Text.RegularExpressions.RegexOptions.IgnoreCase); // distance in JSON
@@ -736,7 +736,7 @@ namespace HorseRacingML.Scraping
 
             if (string.IsNullOrWhiteSpace(distanceText) || string.IsNullOrWhiteSpace(going) || string.IsNullOrWhiteSpace(offTime) || string.IsNullOrWhiteSpace(winTime) || string.IsNullOrWhiteSpace(runners) || !classVal.HasValue || string.IsNullOrWhiteSpace(surface))
             {
-                string allText = (string)((IJavaScriptExecutor)driver).ExecuteScript("return (document.body.innerText||'')"); // page text
+                string allText = ((string?)((IJavaScriptExecutor)driver).ExecuteScript("return (document.body.innerText||'')")) ?? string.Empty; // page text
                 if (string.IsNullOrWhiteSpace(distanceText)) { var mDist = System.Text.RegularExpressions.Regex.Match(allText, @"\b(\d+\s*m(?:\s*\d+\s*f)?(?:\s*\d+\s*y)?)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase); if (mDist.Success) distanceText = mDist.Groups[1].Value; } // distance
                 if (string.IsNullOrWhiteSpace(going)) { var mGoing = System.Text.RegularExpressions.Regex.Match(allText, @"\b(Heavy|Soft|Good to Soft|Good|Good to Firm|Firm|Standard(?: to (?:Slow|Fast))?|Yielding)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase); if (mGoing.Success) going = mGoing.Groups[1].Value; } // going
                 if (string.IsNullOrWhiteSpace(offTime)) { var mOff = System.Text.RegularExpressions.Regex.Match(allText, @"Off time\s*[:\-]?\s*([0-2]?\d:[0-5]\d)", System.Text.RegularExpressions.RegexOptions.IgnoreCase); if (mOff.Success) offTime = mOff.Groups[1].Value; } // off time
@@ -805,7 +805,7 @@ for (var i = 0; i < rows.length; i++) {
 }
 return JSON.stringify(out);
 """;
-            var rowsJson = (string)((IJavaScriptExecutor)driver).ExecuteScript(rowsScript);
+            var rowsJson = ((string?)((IJavaScriptExecutor)driver).ExecuteScript(rowsScript)) ?? string.Empty;
             var rawRows = string.IsNullOrWhiteSpace(rowsJson)
                 ? new List<RawRunnerRow>()
                 : JsonSerializer.Deserialize<List<RawRunnerRow>>(rowsJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new List<RawRunnerRow>();
@@ -844,11 +844,11 @@ return JSON.stringify(out);
                 string jockey = CleanName(raw.Jockey); // jockey
                 string spFrac = raw.Sp ?? ""; // sp frac
                 decimal? spDec = FractionToDecimal(spFrac); // sp dec
-                string favTag = ExtractFavouriteTag(spFrac); // fav tag
+                string? favTag = ExtractFavouriteTag(spFrac); // fav tag
                 string beatenTxt = raw.Beaten ?? ""; // beaten text
                 decimal? beatenLen = ParseBeatenLengths(beatenTxt); // beaten len
                 string comment = raw.Comment ?? ""; // comment (also contains op/tchd tokens)
-                string opFrac = ExtractOddsToken(comment, "op"); // op frac
+                string? opFrac = ExtractOddsToken(comment, "op"); // op frac
                 (string? tchLow, string? tchHigh) = ExtractTouchedTokens(comment); // low/high
                 var trainerId = string.IsNullOrWhiteSpace(trainer) ? (int?)null : ResolveCachedId(_trainerIds, trainer, () => _repo.InsertTrainer(new Trainer { Name = trainer })); // trainer id
                 var jockeyId = string.IsNullOrWhiteSpace(jockey) ? (int?)null : ResolveCachedId(_jockeyIds, jockey, () => _repo.InsertJockey(new Jockey { Name = jockey })); // jockey id
@@ -1100,7 +1100,7 @@ return JSON.stringify(out);
         }
         private static string InferRaceType(string title) { if (string.IsNullOrWhiteSpace(title)) return ""; var keys = new[] { "Handicap", "Maiden", "Novice", "Apprentice", "Claiming", "Selling", "Stakes" }; return keys.FirstOrDefault(k => title.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0) ?? ""; } // type
         private static byte? ExtractClass(string meta) { if (string.IsNullOrWhiteSpace(meta)) return null; var m = System.Text.RegularExpressions.Regex.Match(meta, @"Class\s*[:\-]?\s*(\d)", System.Text.RegularExpressions.RegexOptions.IgnoreCase); return m.Success ? (byte?)byte.Parse(m.Groups[1].Value) : null; } // Class 1..7
-        private static string InferSurface(string meta) { if (string.IsNullOrWhiteSpace(meta)) return null; if (meta.Contains("All Weather", StringComparison.OrdinalIgnoreCase) || meta.Contains("Allweather", StringComparison.OrdinalIgnoreCase)) return "Allweather"; return "Turf"; } // surface
+        private static string? InferSurface(string? meta) { if (string.IsNullOrWhiteSpace(meta)) return null; if (meta.Contains("All Weather", StringComparison.OrdinalIgnoreCase) || meta.Contains("Allweather", StringComparison.OrdinalIgnoreCase)) return "Allweather"; return "Turf"; } // surface
     
 }
 }

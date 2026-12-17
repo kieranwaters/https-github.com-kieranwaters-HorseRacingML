@@ -1,7 +1,5 @@
-using System;
 using System.Threading.Tasks;
-using HorseRacingML.Controllers;
-using HorseRacingML.Scraping;
+using HorseRacingML.Services;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HorseRacingML.Jobs
@@ -12,8 +10,8 @@ namespace HorseRacingML.Jobs
 
         public async Task ExecuteAsync(JobExecutionContext context)
         {
-            var controller = ActivatorUtilities.CreateInstance<HomeController>(context.Services);
-            await Task.Run(() => controller.RunAutomateBetsWork(context), context.CancellationToken);
+            var service = context.Services.GetRequiredService<MarketAutomationService>();
+            await service.RunAutomatedBetsAsync(context);
         }
     }
 }

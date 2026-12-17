@@ -53,7 +53,12 @@ namespace HorseRacingML.Data
                 configuration.GetValue<int?>("Training:MarketAnchorMinutes") ?? 5);
         }
 
-        public void Run(DateTime fromInclusive, DateTime toInclusive, bool import, bool keepArchives, bool filtered = false)
+        public async Task RunAsync(
+            DateTime fromInclusive,
+            DateTime toInclusive,
+            bool import,
+            bool keepArchives,
+            bool filtered = false)
         {
             if (toInclusive < fromInclusive)
             {
@@ -66,7 +71,7 @@ namespace HorseRacingML.Data
                 _log("[betfair-download] filtered mode: WIN markets, GB+IE countries, event+minute files");
             }
 
-            Login();
+            await LoginAsync().ConfigureAwait(false);
             var start = new DateTime(fromInclusive.Year, fromInclusive.Month, 1);
             var end = new DateTime(toInclusive.Year, toInclusive.Month, 1);
             var monthCount = 0;
@@ -139,12 +144,12 @@ namespace HorseRacingML.Data
                 $"[betfair-download] finished: {monthCount} months, {downloadedCount} downloaded, {importedCount} imported.");
         }
 
-        private void Login()
+        private async Task LoginAsync()
         {
             _log("[betfair-download] logging in to Betfair");
             try
             {
-                _navigation.LoginAsync().GetAwaiter().GetResult();
+                await _navigation.LoginAsync().ConfigureAwait(false);
             }
             catch (WebDriverTimeoutException)
             {
@@ -422,14 +427,14 @@ namespace HorseRacingML.Data
 
         private string CallPortal(string path, string? body = null)
         {
-            return (string)((IJavaScriptExecutor)Driver).ExecuteAsyncScript(
+            return ((string?)((IJavaScriptExecutor)Driver).ExecuteAsyncScript(
                 "var p=arguments[0], b=arguments[1], cb=arguments[arguments.length-1];" +
                 "var o={credentials:'include',headers:{'X-Application':arguments[2]}};" +
                 "if(b){o.method='POST';o.headers['Content-Type']='application/json';o.body=b;}" +
                 "fetch(p,o).then(r=>r.text()).then(t=>cb(t)).catch(e=>cb('ERR '+e));",
                 PortalBase + StorePath + path,
                 body,
-                ApplicationKey);
+                ApplicationKey)) ?? string.Empty;
         }
 
         public void Dispose() => _navigation.Dispose();

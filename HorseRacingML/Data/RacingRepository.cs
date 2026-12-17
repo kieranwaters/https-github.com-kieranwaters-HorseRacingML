@@ -32,11 +32,17 @@ namespace HorseRacingML.Data
         // still gets its tables created instead of being skipped forever.
         private static readonly ConcurrentDictionary<string, byte> EnsuredTables = new();
 
+        private static string EnsuredTableKey(IDbConnection conn, string table)
+        {
+            var dataSource = conn is SqlConnection sql ? sql.DataSource : string.Empty;
+            return dataSource + "|" + conn.Database + "|" + table;
+        }
+
         private static bool AlreadyEnsured(IDbConnection conn, string table)
-            => EnsuredTables.ContainsKey(conn.Database + "|" + table);
+            => EnsuredTables.ContainsKey(EnsuredTableKey(conn, table));
 
         private static void MarkEnsured(IDbConnection conn, string table)
-            => EnsuredTables[conn.Database + "|" + table] = 1;
+            => EnsuredTables[EnsuredTableKey(conn, table)] = 1;
         private IDbConnection OpenConnection()
         {
             const int maxAttempts = 3;
@@ -802,8 +808,7 @@ WHERE RaceId = @RaceId;";
                 ",\n    ",
                 metadataColumns.Select(name => $"{name} = COALESCE(m.{name}, rr.{name})"));
 
-            using var conn = new SqlConnection(_connectionString);
-            conn.Open();
+            using var conn = (SqlConnection)OpenConnection();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = $@"
 CREATE TABLE #ResultMetadata
@@ -873,8 +878,7 @@ DROP TABLE #ResultMetadata;";
                     r.DistanceBeatenLengths ?? (object)DBNull.Value);
             }
 
-            using var conn = new SqlConnection(_connectionString);
-            conn.Open();
+            using var conn = (SqlConnection)OpenConnection();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"
 CREATE TABLE #DistanceBeaten
@@ -1062,10 +1066,8 @@ HAVING MIN(HasResults) = 1";
                 return 0;
             }
 
-            using var readConnection = new SqlConnection(_connectionString);
-            using var writeConnection = new SqlConnection(_connectionString);
-            readConnection.Open();
-            writeConnection.Open();
+            using var readConnection = (SqlConnection)OpenConnection();
+            using var writeConnection = (SqlConnection)OpenConnection();
             RunStyleStore.EnsureTable(writeConnection);
 
             const string sql = @"

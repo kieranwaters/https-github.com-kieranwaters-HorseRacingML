@@ -7,6 +7,12 @@ namespace HorseRacingML.Services
 {
     public sealed class DayReportState
     {
+        /// <summary>
+        /// Per-report lock guarding mutations of the shared report/filter
+        /// model by concurrent recalculate/reparse requests.
+        /// </summary>
+        public object SyncRoot { get; } = new();
+
         public string Key { get; init; } = string.Empty;
         public DayReportViewModel Report { get; init; } = new();
         public SimulatorFilterRequest Filter { get; init; } = new();

@@ -8,6 +8,7 @@ namespace HorseRacingML.Jobs
 {
     public sealed class BackgroundJobStore
     {
+        internal const int MaxRetainedJobs = 200;
         private readonly ConcurrentDictionary<Guid, BackgroundJobRecord> _jobs = new();
         private readonly ConcurrentDictionary<BackgroundJobKind, Guid> _active = new();
         private long _sequence;
@@ -109,6 +110,29 @@ namespace HorseRacingML.Jobs
                 _active.TryRemove(record.Kind, out _);
                 record.CancellationTokenSource?.Dispose();
                 record.CancellationTokenSource = null;
+            }
+
+            PruneCompleted();
+        }
+
+        private void PruneCompleted()
+        {
+            if (_jobs.Count <= MaxRetainedJobs)
+            {
+                return;
+            }
+
+            var stale = _jobs.Values
+                .Where(job => job.Status is BackgroundJobStatus.Succeeded
+                    or BackgroundJobStatus.Failed
+                    or BackgroundJobStatus.Cancelled)
+                .OrderByDescending(job => job.Sequence)
+                .Skip(MaxRetainedJobs)
+                .Select(job => job.Id)
+                .ToList();
+            foreach (var id in stale)
+            {
+                _jobs.TryRemove(id, out _);
             }
         }
 

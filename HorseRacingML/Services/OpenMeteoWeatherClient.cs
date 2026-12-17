@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
@@ -17,9 +18,9 @@ namespace HorseRacingML.Services
     /// non-commercial use and data is licensed CC BY 4.0, so the application
     /// includes attribution wherever the weather is displayed.
     ///
-    /// The client is synchronous because the existing scraper and trainer
-    /// pipeline is synchronous. Calls are short and cached in CourseWeatherDaily,
-    /// so this is not on a hot path.
+    /// Background backfills use the async methods. Synchronous wrappers remain
+    /// for the synchronous trainer feature-engineering path and use
+    /// <see cref="HttpClient.Send"/> rather than blocking on async HTTP tasks.
     /// </summary>
     public sealed class OpenMeteoWeatherClient : IDisposable
     {
@@ -84,7 +85,57 @@ namespace HorseRacingML.Services
                 return Array.Empty<CourseWeatherDay>();
             }
 
-            var url = string.Format(
+            var url = BuildArchiveUrl(latitude, longitude, timeZoneId, startDate, endDate);
+            return Fetch(courseId, url, "archive", cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<CourseWeatherDay>> GetArchiveAsync(
+            short courseId,
+            double latitude,
+            double longitude,
+            string? timeZoneId,
+            DateTime startDate,
+            DateTime endDate,
+            CancellationToken cancellationToken = default)
+        {
+            if (endDate < startDate)
+            {
+                return Array.Empty<CourseWeatherDay>();
+            }
+
+            var url = BuildArchiveUrl(latitude, longitude, timeZoneId, startDate, endDate);
+            return await FetchAsync(courseId, url, "archive", cancellationToken).ConfigureAwait(false);
+        }
+
+        public IReadOnlyList<CourseWeatherDay> GetForecast(
+            short courseId,
+            double latitude,
+            double longitude,
+            string? timeZoneId,
+            CancellationToken cancellationToken = default)
+        {
+            var url = BuildForecastUrl(latitude, longitude, timeZoneId);
+            return Fetch(courseId, url, "forecast", cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<CourseWeatherDay>> GetForecastAsync(
+            short courseId,
+            double latitude,
+            double longitude,
+            string? timeZoneId,
+            CancellationToken cancellationToken = default)
+        {
+            var url = BuildForecastUrl(latitude, longitude, timeZoneId);
+            return await FetchAsync(courseId, url, "forecast", cancellationToken).ConfigureAwait(false);
+        }
+
+        private string BuildArchiveUrl(
+            double latitude,
+            double longitude,
+            string? timeZoneId,
+            DateTime startDate,
+            DateTime endDate)
+            => string.Format(
                 CultureInfo.InvariantCulture,
                 "{0}?latitude={1:0.####}&longitude={2:0.####}&start_date={3:yyyy-MM-dd}&end_date={4:yyyy-MM-dd}&daily={5}&timezone={6}&timeformat=iso8601",
                 _archiveBaseUrl,
@@ -95,17 +146,8 @@ namespace HorseRacingML.Services
                 DailyVariables,
                 Uri.EscapeDataString(string.IsNullOrWhiteSpace(timeZoneId) ? "auto" : timeZoneId!));
 
-            return Fetch(courseId, url, "archive", cancellationToken);
-        }
-
-        public IReadOnlyList<CourseWeatherDay> GetForecast(
-            short courseId,
-            double latitude,
-            double longitude,
-            string? timeZoneId,
-            CancellationToken cancellationToken = default)
-        {
-            var url = string.Format(
+        private string BuildForecastUrl(double latitude, double longitude, string? timeZoneId)
+            => string.Format(
                 CultureInfo.InvariantCulture,
                 "{0}?latitude={1:0.####}&longitude={2:0.####}&daily={3}&timezone={4}&past_days={5}&forecast_days={6}&timeformat=iso8601",
                 _forecastBaseUrl,
@@ -116,9 +158,6 @@ namespace HorseRacingML.Services
                 _pastDays,
                 _forecastDays);
 
-            return Fetch(courseId, url, "forecast", cancellationToken);
-        }
-
         private IReadOnlyList<CourseWeatherDay> Fetch(
             short courseId,
             string url,
@@ -128,10 +167,40 @@ namespace HorseRacingML.Services
             string json;
             try
             {
-                // The synchronous pipeline blocks here, but the token now
-                // reaches the HTTP call, so cancelling a backfill job aborts
-                // the in-flight request instead of waiting out the timeout.
-                json = _http.GetStringAsync(url, cancellationToken).ConfigureAwait(false).GetAwaiter().GetResult();
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                HttpResponseMessage response;
+                try
+                {
+                    response = _http.Send(
+                        request,
+                        HttpCompletionOption.ResponseContentRead,
+                        cancellationToken);
+                }
+                catch (NotSupportedException)
+                {
+                    // Custom test handlers only implement SendAsync; the real
+                    // SocketsHttpHandler supports the synchronous Send path.
+                    using var fallbackRequest = new HttpRequestMessage(HttpMethod.Get, url);
+                    response = _http.SendAsync(
+                        fallbackRequest,
+                        HttpCompletionOption.ResponseContentRead,
+                        cancellationToken).ConfigureAwait(false).GetAwaiter().GetResult();
+                }
+
+                using (response)
+                {
+                    if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                    {
+                        throw new WeatherRateLimitException(
+                            $"Open-Meteo rate limit reached for course {courseId} ({source}). " +
+                            "The backfill is resumable; rerun it later or self-host Open-Meteo.");
+                    }
+
+                    response.EnsureSuccessStatusCode();
+                    using var stream = response.Content.ReadAsStream(cancellationToken);
+                    using var reader = new StreamReader(stream);
+                    json = reader.ReadToEnd();
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -143,7 +212,50 @@ namespace HorseRacingML.Services
                     $"Open-Meteo rate limit reached for course {courseId} ({source}). " +
                     "The backfill is resumable; rerun it later or self-host Open-Meteo.", ex);
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+            {
+                throw new InvalidOperationException(
+                    $"Weather request failed for course {courseId} ({source}): {ex.Message}", ex);
+            }
+
+            return ParseDaily(json, courseId, source);
+        }
+
+        private async Task<IReadOnlyList<CourseWeatherDay>> FetchAsync(
+            short courseId,
+            string url,
+            string source,
+            CancellationToken cancellationToken = default)
+        {
+            string json;
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                using var response = await _http.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseContentRead,
+                    cancellationToken).ConfigureAwait(false);
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    throw new WeatherRateLimitException(
+                        $"Open-Meteo rate limit reached for course {courseId} ({source}). " +
+                        "The backfill is resumable; rerun it later or self-host Open-Meteo.");
+                }
+
+                response.EnsureSuccessStatusCode();
+                json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                throw new WeatherRateLimitException(
+                    $"Open-Meteo rate limit reached for course {courseId} ({source}). " +
+                    "The backfill is resumable; rerun it later or self-host Open-Meteo.", ex);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
             {
                 throw new InvalidOperationException(
                     $"Weather request failed for course {courseId} ({source}): {ex.Message}", ex);
@@ -258,7 +370,7 @@ namespace HorseRacingML.Services
 
     public sealed class WeatherRateLimitException : Exception
     {
-        public WeatherRateLimitException(string message, Exception innerException)
+        public WeatherRateLimitException(string message, Exception? innerException = null)
             : base(message, innerException)
         {
         }

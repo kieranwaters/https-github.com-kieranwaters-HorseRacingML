@@ -320,6 +320,64 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void ProcessRaceDeferredCommitsStateOnlyWhenInvoked()
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;"
+                })
+                .Build();
+
+            var trainer = new HyperparameterTrainer(configuration);
+            var stateType = typeof(HyperparameterTrainer).GetNestedType("FeatureEngineeringState", BindingFlags.NonPublic);
+            Assert.NotNull(stateType);
+
+            var state = Activator.CreateInstance(
+                stateType!,
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null,
+                args: new object?[] { trainer, null },
+                culture: null);
+            Assert.NotNull(state);
+
+            var processRaceDeferred = stateType!.GetMethod(
+                "ProcessRaceDeferred",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.NotNull(processRaceDeferred);
+
+            var raceOne = new List<Dictionary<string, object?>>
+            {
+                CreateRunner(raceId: 1, horseId: 1, finishPos: 1, beatenText: null, day: 1),
+                CreateRunner(raceId: 1, horseId: 2, finishPos: 2, beatenText: "2", day: 1)
+            };
+            var commit = Assert.IsType<Action>(
+                processRaceDeferred!.Invoke(state, new object?[] { raceOne, true, true }));
+
+            var raceTwo = new List<Dictionary<string, object?>>
+            {
+                CreateRunner(raceId: 2, horseId: 1, finishPos: 1, beatenText: null, day: 1),
+                CreateRunner(raceId: 2, horseId: 3, finishPos: 2, beatenText: "1", day: 1)
+            };
+
+            // The earlier same-time race has not been committed yet, so horse 1
+            // must not see its own race-one result in race two's features.
+            processRaceDeferred.Invoke(state, new object?[] { raceTwo, true, false });
+            Assert.Equal(0, Convert.ToInt32(raceTwo[0]["CareerStarts"]));
+            Assert.True(Convert.ToBoolean(raceTwo[0]["IsFirstStart"]));
+
+            commit();
+
+            var raceThree = new List<Dictionary<string, object?>>
+            {
+                CreateRunner(raceId: 3, horseId: 1, finishPos: 1, beatenText: null, day: 2),
+                CreateRunner(raceId: 3, horseId: 3, finishPos: 2, beatenText: "1", day: 2)
+            };
+            processRaceDeferred.Invoke(state, new object?[] { raceThree, true, true });
+            Assert.Equal(1, Convert.ToInt32(raceThree[0]["CareerStarts"]));
+        }
+
+        [Fact]
         public void ProcessRaceBuildsFieldStrengthFromOfficialRatings()
         {
             var configuration = new ConfigurationBuilder()
@@ -386,6 +444,7 @@ namespace HorseRacingML.Tests
                 {
                     ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;",
                     ["Training:UseFullDayMarketMovement"] = "true",
+                    ["Training:AllowFullDayMarketMovementAblation"] = "true",
                     ["Training:FeatureBlocks"] = "all"
                 })
                 .Build();

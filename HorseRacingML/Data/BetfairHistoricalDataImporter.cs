@@ -408,6 +408,7 @@ namespace HorseRacingML.Data
             foreach (var runner in accumulator.Runners.Values)
             {
                 var anchor = ResolveMarketAnchor(runner, anchorCutoffUtc);
+                var preOff = ResolvePreOffSummary(runner, anchorCutoffUtc);
                 market.Runners.Add(new BetfairRunnerImport
                 {
                     SelectionId = runner.SelectionId,
@@ -415,13 +416,15 @@ namespace HorseRacingML.Data
                     Status = runner.Status,
                     SortPriority = runner.SortPriority,
                     Bsp = runner.Bsp,
+                    // LastTradedPrice is retained as the closing pre-off price
+                    // for settlement/CLV evaluation; it is not a model feature.
                     LastTradedPrice = runner.LastTradedPrice,
                     MarketAnchorPrice = anchor.Price,
                     MarketAnchorCapturedUtc = anchor.CapturedUtc,
-                    PreOffHigh = runner.PreOffHigh,
-                    PreOffLow = runner.PreOffLow,
-                    TradedVolume = ResolveTradedVolume(runner),
-                    ProjectedSp = runner.ProjectedSp
+                    PreOffHigh = preOff.High,
+                    PreOffLow = preOff.Low,
+                    TradedVolume = preOff.TradedVolume,
+                    ProjectedSp = preOff.ProjectedSp
                 });
             }
 
@@ -569,21 +572,17 @@ namespace HorseRacingML.Data
             DateTime? timestampUtc)
         {
             var ltp = TryGetDecimal(change, "ltp");
-            if (ltp.HasValue && ltp.Value > 1m)
+            bool hasLtp = ltp.HasValue && ltp.Value > 1m;
+            if (hasLtp)
             {
-                runner.LastTradedPrice = ltp;
-                if (timestampUtc.HasValue)
+                var ltpValue = ltp.GetValueOrDefault();
+                runner.LastTradedPrice = ltpValue;
+                if (timestampUtc is DateTime timestamp)
                 {
                     // Keep every pre-off LTP point: the suspend time may only
                     // appear later in the stream, which moves the T-N cutoff.
-                    runner.PreOffTradedPrices.Add((timestampUtc.Value, ltp.Value));
+                    runner.PreOffTradedPrices.Add((timestamp, ltpValue));
                 }
-                runner.PreOffHigh = !runner.PreOffHigh.HasValue || ltp.Value > runner.PreOffHigh.Value
-                    ? ltp
-                    : runner.PreOffHigh;
-                runner.PreOffLow = !runner.PreOffLow.HasValue || ltp.Value < runner.PreOffLow.Value
-                    ? ltp
-                    : runner.PreOffLow;
             }
 
             if (change.TryGetProperty("trd", out var traded) &&
@@ -600,10 +599,80 @@ namespace HorseRacingML.Data
             }
 
             var projectedSp = TryGetDecimal(change, "spn") ?? TryGetDecimal(change, "spf");
-            if (projectedSp.HasValue && projectedSp.Value > 1m)
+            bool hasProjectedSp = projectedSp.HasValue && projectedSp.Value > 1m;
+            if (hasProjectedSp)
             {
                 runner.ProjectedSp = projectedSp;
             }
+
+            // Materialise the model-feature snapshot as-of-time. The T-N cutoff
+            // is only known once the market definition supplies suspend time,
+            // so retain every pre-off observation and resolve the cutoff when
+            // the stream has finished. Otherwise range, volume and projected
+            // SP would include the final minutes after T-N.
+            decimal? currentVolume = null;
+            if (runner.SawTradedLadder && runner.TradedLadder.Count > 0)
+            {
+                currentVolume = runner.TradedLadder.Values.Sum();
+            }
+            else if (runner.TradedDeltaTotal > 0m)
+            {
+                currentVolume = runner.TradedDeltaTotal;
+            }
+
+            runner.PreOffObservations.Add((
+                timestampUtc,
+                hasLtp ? ltp : null,
+                currentVolume,
+                hasProjectedSp ? projectedSp : null));
+        }
+
+        private static (
+            decimal? High,
+            decimal? Low,
+            decimal? TradedVolume,
+            decimal? ProjectedSp) ResolvePreOffSummary(
+            RunnerAccumulator runner,
+            DateTime? cutoffUtc)
+        {
+            decimal? high = null;
+            decimal? low = null;
+            decimal? volume = null;
+            decimal? projectedSp = null;
+
+            foreach (var observation in runner.PreOffObservations)
+            {
+                if (cutoffUtc.HasValue)
+                {
+                    if (!observation.TimestampUtc.HasValue ||
+                        observation.TimestampUtc.Value > cutoffUtc.Value)
+                    {
+                        continue;
+                    }
+                }
+
+                if (observation.Ltp is > 1m)
+                {
+                    high = !high.HasValue || observation.Ltp.Value > high.Value
+                        ? observation.Ltp
+                        : high;
+                    low = !low.HasValue || observation.Ltp.Value < low.Value
+                        ? observation.Ltp
+                        : low;
+                }
+
+                if (observation.TradedVolume.HasValue)
+                {
+                    volume = observation.TradedVolume;
+                }
+
+                if (observation.ProjectedSp.HasValue)
+                {
+                    projectedSp = observation.ProjectedSp;
+                }
+            }
+
+            return (high, low, volume, projectedSp);
         }
 
         private static void ApplyLadder(
@@ -814,16 +883,6 @@ namespace HorseRacingML.Data
             }
 
             return (price, captured);
-        }
-
-        private static decimal? ResolveTradedVolume(RunnerAccumulator runner)
-        {
-            if (runner.SawTradedLadder && runner.TradedLadder.Count > 0)
-            {
-                return runner.TradedLadder.Values.Sum();
-            }
-
-            return runner.TradedDeltaTotal > 0m ? runner.TradedDeltaTotal : null;
         }
 
         private BetfairCourseRow? ResolveCourse(string venue)
@@ -1136,8 +1195,11 @@ namespace HorseRacingML.Data
             public decimal? Bsp { get; set; }
             public decimal? LastTradedPrice { get; set; }
             public List<(DateTime TimestampUtc, decimal Price)> PreOffTradedPrices { get; } = new();
-            public decimal? PreOffHigh { get; set; }
-            public decimal? PreOffLow { get; set; }
+            public List<(
+                DateTime? TimestampUtc,
+                decimal? Ltp,
+                decimal? TradedVolume,
+                decimal? ProjectedSp)> PreOffObservations { get; } = new();
             public decimal? ProjectedSp { get; set; }
             public bool SawTradedLadder { get; set; }
             public decimal TradedDeltaTotal { get; set; }

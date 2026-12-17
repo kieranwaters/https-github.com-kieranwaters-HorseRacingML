@@ -1,0 +1,78 @@
+@model string
+@{
+    ViewData["Title"] = "Day Report";
+}
+
+<div class="card mt-4">
+    <div class="card-body" id="dayReportPending">
+        <h1 class="h4">Generating Day Report…</h1>
+        <p class="text-muted mb-2">
+            The Betfair market scan is running on the background worker. This page checks its
+            progress every two seconds and opens the report automatically when it completes.
+        </p>
+        <div class="alert alert-info mb-2" role="status" aria-live="polite">
+            <strong>Status: <span id="dayReportStatus">Queued</span></strong>
+            <div class="mt-1" id="dayReportMessage">Waiting for the background worker…</div>
+        </div>
+        <div class="progress mb-3" style="height: 8px;">
+            <div id="dayReportProgress"
+                 class="progress-bar progress-bar-striped progress-bar-animated"
+                 role="progressbar"
+                 style="width: 0%;"></div>
+        </div>
+        <div class="d-flex gap-2">
+            <a asp-controller="Jobs" asp-action="Index" class="btn btn-sm btn-outline-secondary">View job queue</a>
+            <a asp-action="Index" class="btn btn-sm btn-outline-secondary">Back to home</a>
+        </div>
+    </div>
+</div>
+
+<script>
+    (function () {
+        const jobId = '@Model';
+        const statusUrl = '@Url.Action("Status", "Jobs", new { id = Model })';
+        const resultUrl = '@Url.Action("DayReportResult", "Home")';
+        const statusEl = document.getElementById('dayReportStatus');
+        const messageEl = document.getElementById('dayReportMessage');
+        const progressEl = document.getElementById('dayReportProgress');
+        let finished = false;
+
+        async function poll() {
+            if (finished) return;
+            try {
+                const response = await fetch(statusUrl, {
+                    headers: { 'Accept': 'application/json' },
+                    cache: 'no-store'
+                });
+                if (response.ok) {
+                    const job = await response.json();
+                    statusEl.textContent = job.status || '';
+                    if (job.message) messageEl.textContent = job.message;
+                    if (typeof job.progress === 'number') {
+                        progressEl.style.width = job.progress + '%';
+                        progressEl.classList.remove('progress-bar-animated');
+                    } else {
+                        progressEl.style.width = '35%';
+                    }
+                    if (job.status === 'Succeeded') {
+                        finished = true;
+                        window.location.href = resultUrl + '?reportKey=' + encodeURIComponent(jobId);
+                        return;
+                    }
+                    if (job.status === 'Failed' || job.status === 'Cancelled') {
+                        finished = true;
+                        progressEl.classList.remove('progress-bar-animated');
+                        progressEl.style.width = '100%';
+                        messageEl.textContent = job.error || job.message || ('Day Report ' + job.status.toLowerCase() + '.');
+                        return;
+                    }
+                }
+            } catch (err) {
+                // Transient polling failure; retry below.
+            }
+            window.setTimeout(poll, 2000);
+        }
+
+        window.setTimeout(poll, 1000);
+    })();
+</script>

@@ -356,13 +356,40 @@ namespace HorseRacingML.ML
 
             public void ProcessRace(List<Dictionary<string, object?>> rows, bool includeRace, bool updateState)
             {
+                var commit = ProcessRaceCore(rows, includeRace, updateState, deferCommit: false);
+                commit?.Invoke();
+            }
+
+            /// <summary>
+            /// Processes a race and returns the deferred post-race state commit
+            /// instead of applying it immediately. Callers use this to finish
+            /// every race sharing the same scheduled off time before any of
+            /// their results advance the rolling history. Null is returned when
+            /// the race was skipped or was only encoded without a state update.
+            /// </summary>
+            public Action? ProcessRaceDeferred(List<Dictionary<string, object?>> rows, bool includeRace, bool updateState)
+            {
                 if (rows is null)
                 {
                     throw new ArgumentNullException(nameof(rows));
                 }
                 if (rows.Count == 0 || (!includeRace && !updateState))
                 {
-                    return;
+                    return null;
+                }
+
+                return ProcessRaceCore(rows, includeRace, updateState, deferCommit: true);
+            }
+
+            private Action? ProcessRaceCore(List<Dictionary<string, object?>> rows, bool includeRace, bool updateState, bool deferCommit)
+            {
+                if (rows is null)
+                {
+                    throw new ArgumentNullException(nameof(rows));
+                }
+                if (rows.Count == 0 || (!includeRace && !updateState))
+                {
+                    return null;
                 }
                 rows.RemoveAll(row =>
                 {
@@ -391,7 +418,7 @@ namespace HorseRacingML.ML
 
                 if (rows.Count == 0 || (!includeRace && !updateState))
                 {
-                    return;
+                    return null;
                 }
 
                 NormalizeRaceMetadata(rows);
@@ -829,7 +856,7 @@ namespace HorseRacingML.ML
                                     : (float?)null);
                         }
                         int horseId = PreparedDataset.GetRequiredInt32(row, "HorseId");
-                        DateTime date = (DateTime)row["RaceDate"];
+                        DateTime date = row["RaceDate"] is DateTime raceDateValue ? raceDateValue : default;
                         var paceInfo = _trainer.EnablePaceFeatures
                             ? ReadRunStyleInfo(row)
                             : RunStyleInfo.Unknown;
@@ -1033,7 +1060,8 @@ namespace HorseRacingML.ML
                                 : 0f;
                             row["AgeProgression"] = history.Count > 0 ? age - history[^1].Age : 0f;
                             row["ClassChangeFromLast"] = history.Count > 0 ? classVal - history[^1].RaceClass : 0;
-                            row["DaysSinceLastRace"] = history.Count > 0 ? (float)(date - history[^1].Date).TotalDays : 0f;
+                            float daysSinceLast = history.Count > 0 ? (float)(date - history[^1].Date).TotalDays : 0f;
+                            row["DaysSinceLastRace"] = daysSinceLast;
                             row["LastFinishPos"] = history.Count > 0 ? history[^1].Finish ?? 0 : 0;
                             int lastWinIdx = history.FindLastIndex(h => h.Won);
                             bool hasLastWin = lastWinIdx >= 0;
@@ -1048,7 +1076,6 @@ namespace HorseRacingML.ML
                                 row["DaysSinceLastWin"] = null;
                                 row["RacesSinceLastWin"] = null;
                             }
-                            var daysSinceLast = (float)row["DaysSinceLastRace"];
                             row["LayoffShort"] = hasHistory && daysSinceLast < 30f;
                             row["LayoffMedium"] = hasHistory && daysSinceLast >= 30f && daysSinceLast <= 90f;
                             row["LayoffLong"] = hasHistory && daysSinceLast > 90f;
@@ -1282,7 +1309,8 @@ namespace HorseRacingML.ML
                             row["GoingAvgNorm"] = gStats.completedStarts > 0 ? gStats.sumNorm / gStats.completedStarts : NeutralNormPosition;
                             row["LastGoingNormPos"] = gStats.starts > 0 ? gStats.lastNorm : NeutralNormPosition;
                             var goingFeatureKey = going.Replace(" ", "");
-                            row[$"LayoffNormalized_{goingFeatureKey}"] = (float)row["LayoffNormalized"];
+                            row[$"LayoffNormalized_{goingFeatureKey}"] =
+                                row["LayoffNormalized"] is float layoffNormalizedValue ? layoffNormalizedValue : 0f;
                             string surface = FeatureText.NormalizeSurface(row["Surface"] as string);
                             row["Surface"] = surface;
                             if (!_surfaceStats.TryGetValue(horseId, out var sDict))
@@ -1340,18 +1368,18 @@ namespace HorseRacingML.ML
                             int distanceYards = row.TryGetValue("DistanceYards", out var distanceObj) && PreparedDataset.TryConvertToInt32(distanceObj, out var distanceValue)
                                             ? distanceValue
                                             : 0;
-                            int? winningMs = row.TryGetValue("WinningTimeMs", out var winningObj) && PreparedDataset.TryConvertToInt32(winningObj, out var winningValue)
+                            int winningMs = row.TryGetValue("WinningTimeMs", out var winningObj) && PreparedDataset.TryConvertToInt32(winningObj, out var winningValue)
                                 ? winningValue
-                            : (int?)null;
-                            bool speedMissing = !(winningMs.HasValue && winningMs.Value > 0);
+                                : 0;
+                            bool speedMissing = winningMs <= 0;
                             float raceSpeed = speedMissing
                                 ? 0f
-                                : distanceYards / (float)winningMs.Value;
+                                : distanceYards / (float)winningMs;
                             row["RaceSpeed"] = raceSpeed;
                             if (!speedMissing)
                             {
                                 float beaten = row["DistanceBeatenLengths"] != null ? Convert.ToSingle(row["DistanceBeatenLengths"]) : 0f;
-                                float runnerTime = winningMs.Value + beaten * MsPerLength;
+                                float runnerTime = winningMs + beaten * MsPerLength;
                                 runnerSpeed = runnerTime > 0f ? distanceYards / runnerTime : 0f;
                                 row["RunnerSpeed"] = runnerSpeed;
                             }
@@ -1366,7 +1394,8 @@ namespace HorseRacingML.ML
                             row["SpeedRatio"] = raceSpeed != 0f ? runnerSpeed / raceSpeed : 0f;
                             string bucket = DistanceBucket(distanceYards);
                             row["DistanceBucket"] = bucket;
-                            row[$"RelativeDraw_{bucket}"] = (float)row["RelativeDraw"];
+                            row[$"RelativeDraw_{bucket}"] =
+                                row["RelativeDraw"] is float relativeDrawValue ? relativeDrawValue : 0f;
                             // Missing draws carry no draw-bias signal and must
                             // not be pooled into the draw-0 bucket.
                             row["DrawBias"] = 0f;
@@ -1770,14 +1799,28 @@ namespace HorseRacingML.ML
                 var updates = new List<RunnerUpdate>(rows.Count);
                 ProcessRows(updates);
 
+                Action? deferredCommit = null;
+                if (updateState)
+                {
+                    deferredCommit = () =>
+                    {
+                        ApplyUpdates(updates);
+                        UpdateMeetingState();
+                    };
+                }
+
                 if (!includeRace)
                 {
                     if (updateState)
                     {
-                        ApplyUpdates(updates);
-                        UpdateMeetingState();
+                        if (deferCommit)
+                        {
+                            return deferredCommit;
+                        }
+
+                        deferredCommit!.Invoke();
                     }
-                    return;
+                    return null;
                 }
 
                 // Relative features are only needed for encoded races, not for
@@ -1805,20 +1848,25 @@ namespace HorseRacingML.ML
                     raceRow["RaceAvgWinRateLast5"] = raceAvgWinRate;
                 }
 
-                if (updateState)
+                if (updateState && deferredCommit is not null && !deferCommit)
                 {
                     // Features were computed above from the state as it existed
                     // before this race. Apply the state changes only after every
                     // runner has been encoded, so a result can never leak into its
-                    // own features (and no second feature pass is needed).
-                    ApplyUpdates(updates);
-                    UpdateMeetingState();
+                    // own features (and no second feature pass is needed). When
+                    // called with deferCommit the caller applies the returned
+                    // commit after every race at the same scheduled off time has
+                    // been featurised.
+                    deferredCommit.Invoke();
+                    deferredCommit = null;
                 }
 
                 foreach (var raceRow in rows)
                 {
                     TrimRunnerRow(raceRow, _identifierKeys);
                 }
+
+                return deferredCommit;
             }
 
             /// <summary>
@@ -2580,8 +2628,8 @@ namespace HorseRacingML.ML
                 float recentAverage = recent.Count > 0
                     ? recent.Average()
                     : 0f;
-                float lastSpeed = history.Count > 0 && history[^1].Speed.HasValue
-                    ? history[^1].Speed.Value
+                float lastSpeed = history.Count > 0
+                    ? history[^1].Speed.GetValueOrDefault()
                     : 0f;
                 // PeakSpeedRatio and LastRunSpeedRatio are retired from new
                 // training schemas, but stay in the live feature row so older

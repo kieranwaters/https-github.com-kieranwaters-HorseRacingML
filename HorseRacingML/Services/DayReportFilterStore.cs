@@ -54,6 +54,7 @@ namespace HorseRacingML.Services
 
             lock (Sync)
             {
+                string? temporaryPath = null;
                 try
                 {
                     var directory = Path.GetDirectoryName(FilePath);
@@ -62,14 +63,23 @@ namespace HorseRacingML.Services
                         Directory.CreateDirectory(directory);
                     }
 
+                    // Write to a sibling temp file and move into place so a
+                    // crash mid-write cannot corrupt the saved filter.
+                    temporaryPath = FilePath + ".tmp-" + Guid.NewGuid().ToString("N");
                     File.WriteAllText(
-                        FilePath,
+                        temporaryPath,
                         JsonSerializer.Serialize(filter, SerializerOptions));
+                    File.Move(temporaryPath, FilePath, overwrite: true);
+                    temporaryPath = null;
                 }
                 catch
                 {
                     // Saving the preset is best-effort; the report still applies
                     // the submitted filter for the current request.
+                    if (temporaryPath is not null)
+                    {
+                        try { File.Delete(temporaryPath); } catch { }
+                    }
                 }
             }
         }

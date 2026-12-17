@@ -7,6 +7,7 @@ using HorseRacingML.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using System.Diagnostics;
+using System.Text.Json;
 using System.Threading.Tasks;
 using HorseRacingML.ML;
 using System.Globalization;
@@ -178,48 +179,6 @@ namespace HorseRacingML.Controllers
             return RedirectToAction(nameof(WeatherStatus));
         }
 
-        [NonAction]
-        public void RunAutomateBetsWork(JobExecutionContext context)
-        {
-            var betfair = context.Services.GetRequiredService<BetfairNavigationService>();
-            var trainer = context.Services.GetRequiredService<HyperparameterTrainer>();
-            try
-            {
-                context.CancellationToken.ThrowIfCancellationRequested();
-                var recommendations = betfair
-                    .LoginAndScrapeOpenRaceTabsAsync(_repository, trainer)
-                    .GetAwaiter()
-                    .GetResult();
-                if (recommendations.Count > 0)
-                {
-                    var best = recommendations
-                        .OrderByDescending(r => r.Differential)
-                        .ThenByDescending(r => r.KellyFraction)
-                        .First();
-
-                    var horse = string.IsNullOrWhiteSpace(best.HorseName) ? "selection" : best.HorseName;
-                    var race = string.IsNullOrWhiteSpace(best.RaceTitle) ? "race" : best.RaceTitle;
-                    var venue = string.IsNullOrWhiteSpace(best.VenueName) ? string.Empty : $" at {best.VenueName}";
-                    var message = $"Best value bet: {horse}{venue} ({race}).";
-                    _status.Update(message);
-                    context.Report(message, 100);
-                }
-                else
-                {
-                    const string message = "No positive expected value opportunities were found while scanning markets.";
-                    _status.Update(message);
-                    context.Report(message, 100);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Automated betting failed.");
-                _status.Update($"Automated betting failed: {ex.Message}");
-                context.Report($"Automated betting failed: {ex.Message}", null);
-                throw;
-            }
-        }
-
         /// <summary>
         /// One-off/periodic backfill of parsed run styles from historical
         /// comments. Optional maxRows is useful for a smoke test before running
@@ -271,84 +230,42 @@ namespace HorseRacingML.Controllers
         }
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> DayReport(
-            [FromServices] BetfairNavigationService betfair,
-            [FromServices] HyperparameterTrainer trainer,
-            [FromServices] BhaRacecardRepository bhaRepository,
+        public IActionResult DayReport(
             [FromForm] SimulatorFilterRequest? filter,
             bool filterSubmitted = false,
             DayReportMode mode = DayReportMode.AllRaces)
         {
-            // Resolve the filter before scraping so the pre-filtered mode can
-            // skip feature preparation and AI scoring for ineligible races.
-            SimulatorFilterRequest appliedFilter;
-            bool usingDefaultFilter = false;
-            bool submittedFilter = filterSubmitted && filter is not null;
-            if (submittedFilter)
+            // The Selenium scan can take minutes, so it runs on the background
+            // job worker and the browser polls the job status page.
+            var payload = new Dictionary<string, string?>
             {
-                appliedFilter = filter!;
-            }
-            else if (mode == DayReportMode.FilteredRaces)
+                ["mode"] = mode.ToString(),
+                ["filterSubmitted"] = filterSubmitted.ToString(),
+                ["filterJson"] = filter is null ? string.Empty : JsonSerializer.Serialize(filter)
+            };
+
+            if (!_jobQueue.TryEnqueue(BackgroundJobKind.DayReport, "Day Report", payload))
             {
-                var savedFilter = DayReportFilterStore.Load();
-                if (savedFilter is not null)
-                {
-                    appliedFilter = savedFilter;
-                }
-                else
-                {
-                    appliedFilter = DayReportRecommendationService.CreateRequestedFilter(0m, _bettingOptions);
-                    usingDefaultFilter = true;
-                }
-            }
-            else
-            {
-                appliedFilter = DayReportRecommendationService.CreateRequestedFilter(0m, _bettingOptions);
-                usingDefaultFilter = true;
+                TempData["Message"] = "A Day Report is already being generated or queued.";
+                return RedirectToAction(nameof(Index));
             }
 
-            IReadOnlyList<RacecardSnapshot>? snapshots = null;
-            try
+            var job = _jobStore.List()
+                .FirstOrDefault(candidate => candidate.Kind == BackgroundJobKind.DayReport);
+            return View("DayReportPending", job?.Id.ToString("N") ?? string.Empty);
+        }
+
+        [HttpGet]
+        public IActionResult DayReportResult(string reportKey)
+        {
+            var state = DayReportStateStore.Get(reportKey);
+            if (state is null)
             {
-                // Load before scraping so the same metadata is used by feature
-                // preparation and by the report filter/display.
-                snapshots = bhaRepository.GetLatestRacecards(
-                    DateTime.Today.AddDays(-1),
-                    DateTime.Today.AddDays(2));
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Could not load BHA racecard metadata for the day report.");
+                _status.Update("Day report session expired; generate the Day Report again.");
+                return RedirectToAction(nameof(Index));
             }
 
-            var preFilter = mode == DayReportMode.FilteredRaces ? appliedFilter : null;
-            var report = await betfair.LoginAndGenerateDayReportAsync(
-                _repository,
-                trainer,
-                snapshots,
-                preFilter);
-            report.Mode = mode;
-
-            // Stakes are always sized from the Betfair main-account balance
-            // parsed during login when it was available.
-            if (report.Bankroll > 0m)
-            {
-                appliedFilter.StartingBankroll = report.Bankroll;
-            }
-            else if (usingDefaultFilter || appliedFilter.StartingBankroll <= 0m)
-            {
-                appliedFilter.StartingBankroll = DayReportRecommendationService.DefaultStartingBankroll;
-            }
-
-            if (submittedFilter)
-            {
-                DayReportFilterStore.Save(appliedFilter);
-            }
-
-            DayReportRecommendationService.Apply(report, appliedFilter, snapshots);
-            report.ReportKey = DayReportStateStore.Save(report, appliedFilter, snapshots);
-            _status.Update($"Day report generated at {DateTime.Now:G}.");
-            return View(report);
+            return View("DayReport", state.Report);
         }
 
         [HttpPost]
@@ -365,25 +282,28 @@ namespace HorseRacingML.Controllers
                 return RedirectToAction(nameof(Index));
             }
 
-            var race = state.Report.Races.FirstOrDefault(candidate =>
-                string.Equals(candidate.MarketId, marketId, StringComparison.OrdinalIgnoreCase));
-            if (race is null)
+            lock (state.SyncRoot)
             {
-                _status.Update($"Race {marketId} was not found in the saved Day Report.");
+                var race = state.Report.Races.FirstOrDefault(candidate =>
+                    string.Equals(candidate.MarketId, marketId, StringComparison.OrdinalIgnoreCase));
+                if (race is null)
+                {
+                    _status.Update($"Race {marketId} was not found in the saved Day Report.");
+                    return View("DayReport", state.Report);
+                }
+
+                bool updated = DayReportRaceService.RecalculateAiOdds(race, trainer, out var warning);
+                if (!updated)
+                {
+                    race.AiWarning = warning;
+                }
+
+                DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
+                _status.Update(updated
+                    ? $"Recalculated AI odds for {race.RaceTitle ?? race.MarketId} at {DateTime.Now:T}."
+                    : $"AI recalculation for {race.RaceTitle ?? race.MarketId} failed: {warning}");
                 return View("DayReport", state.Report);
             }
-
-            bool updated = DayReportRaceService.RecalculateAiOdds(race, trainer, out var warning);
-            if (!updated)
-            {
-                race.AiWarning = warning;
-            }
-
-            DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
-            _status.Update(updated
-                ? $"Recalculated AI odds for {race.RaceTitle ?? race.MarketId} at {DateTime.Now:T}."
-                : $"AI recalculation for {race.RaceTitle ?? race.MarketId} failed: {warning}");
-            return View("DayReport", state.Report);
         }
 
         [HttpPost]
@@ -401,20 +321,31 @@ namespace HorseRacingML.Controllers
                 return RedirectToAction(nameof(Index));
             }
 
-            int raceIndex = state.Report.Races.FindIndex(candidate =>
-                string.Equals(candidate.MarketId, marketId, StringComparison.OrdinalIgnoreCase));
-            if (raceIndex < 0)
+            int raceIndex;
+            string? raceMarketId;
+            string? raceMarketUrl;
+            string? raceTitle;
+            lock (state.SyncRoot)
             {
-                _status.Update($"Race {marketId} was not found in the saved Day Report.");
-                return View("DayReport", state.Report);
-            }
+                raceIndex = state.Report.Races.FindIndex(candidate =>
+                    string.Equals(candidate.MarketId, marketId, StringComparison.OrdinalIgnoreCase));
+                if (raceIndex < 0)
+                {
+                    _status.Update($"Race {marketId} was not found in the saved Day Report.");
+                    return View("DayReport", state.Report);
+                }
 
-            var race = state.Report.Races[raceIndex];
-            if (string.IsNullOrWhiteSpace(race.MarketUrl))
-            {
-                race.AiWarning = "Live odds could not be reparsed because this race has no captured Betfair market URL; regenerate the Day Report.";
-                DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
-                return View("DayReport", state.Report);
+                var race = state.Report.Races[raceIndex];
+                if (string.IsNullOrWhiteSpace(race.MarketUrl))
+                {
+                    race.AiWarning = "Live odds could not be reparsed because this race has no captured Betfair market URL; regenerate the Day Report.";
+                    DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
+                    return View("DayReport", state.Report);
+                }
+
+                raceMarketId = race.MarketId;
+                raceMarketUrl = race.MarketUrl;
+                raceTitle = race.RaceTitle ?? race.MarketId;
             }
 
             try
@@ -422,34 +353,54 @@ namespace HorseRacingML.Controllers
                 var (updated, bankroll) = await betfair.ReparseRaceLiveOddsAsync(
                     _repository,
                     trainer,
-                    race.MarketId,
-                    race.MarketUrl,
-                    state.Snapshots);
-                if (updated is not null)
+                    raceMarketId,
+                    raceMarketUrl,
+                    state.Snapshots,
+                    HttpContext.RequestAborted);
+                lock (state.SyncRoot)
                 {
-                    state.Report.Races[raceIndex] = updated;
-                    if (bankroll > 0m)
+                    if (updated is not null)
                     {
-                        state.Report.Bankroll = bankroll;
-                        state.Filter.StartingBankroll = bankroll;
-                    }
+                        if (raceIndex < state.Report.Races.Count)
+                        {
+                            state.Report.Races[raceIndex] = updated;
+                        }
 
-                    DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
-                    _status.Update($"Reparsed live odds for {updated.RaceTitle ?? updated.MarketId} at {DateTime.Now:T}.");
-                }
-                else
-                {
-                    race.AiWarning = "Live odds could not be reparsed from Betfair; the previous snapshot has been kept.";
-                    DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
-                    _status.Update($"Could not reparse live odds for {race.RaceTitle ?? race.MarketId}.");
+                        if (bankroll > 0m)
+                        {
+                            state.Report.Bankroll = bankroll;
+                            state.Filter.StartingBankroll = bankroll;
+                        }
+
+                        DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
+                        _status.Update($"Reparsed live odds for {updated.RaceTitle ?? updated.MarketId} at {DateTime.Now:T}.");
+                    }
+                    else
+                    {
+                        if (raceIndex < state.Report.Races.Count)
+                        {
+                            state.Report.Races[raceIndex].AiWarning =
+                                "Live odds could not be reparsed from Betfair; the previous snapshot has been kept.";
+                        }
+
+                        DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
+                        _status.Update($"Could not reparse live odds for {raceTitle}.");
+                    }
                 }
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to reparse live odds for market {MarketId}.", marketId);
-                race.AiWarning = $"Live odds reparse failed: {ex.Message}";
-                DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
-                _status.Update($"Could not reparse live odds for {race.RaceTitle ?? race.MarketId}: {ex.Message}");
+                lock (state.SyncRoot)
+                {
+                    if (raceIndex < state.Report.Races.Count)
+                    {
+                        state.Report.Races[raceIndex].AiWarning = $"Live odds reparse failed: {ex.Message}";
+                    }
+
+                    DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
+                    _status.Update($"Could not reparse live odds for {raceTitle}: {ex.Message}");
+                }
             }
 
             return View("DayReport", state.Report);

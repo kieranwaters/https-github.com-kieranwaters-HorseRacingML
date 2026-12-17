@@ -31,21 +31,40 @@ namespace HorseRacingML.ML
         MarketMovementDetail = 1 << 15,
         OverseasForm = 1 << 16,
         Default = Pace
-            | TrainerForm
             | MarketMovement
-            | WeatherBalance
             | RaceContext
-            | FormContext
             | PriceData
             | TrackGeometry
-            | DeepForm
             | Sectionals
-            | Breeding
-            | BeatenLengths,
+            | Breeding,
     }
 
     public static class FeatureBlockNames
     {
+        /// <summary>
+        /// Union of every individually selectable feature block. Kept in one
+        /// place so <c>all</c>, <see cref="IndividualBlocks"/> and tests cannot
+        /// drift apart when a new block is added.
+        /// </summary>
+        public const FeatureBlocks All =
+            FeatureBlocks.Pace
+            | FeatureBlocks.TrainerForm
+            | FeatureBlocks.MarketMovement
+            | FeatureBlocks.WeatherBalance
+            | FeatureBlocks.RaceContext
+            | FeatureBlocks.FormContext
+            | FeatureBlocks.PriceData
+            | FeatureBlocks.WeatherExtended
+            | FeatureBlocks.TrackGeometry
+            | FeatureBlocks.DeepForm
+            | FeatureBlocks.MarketLiquidity
+            | FeatureBlocks.Sectionals
+            | FeatureBlocks.Breeding
+            | FeatureBlocks.BeatenLengths
+            | FeatureBlocks.Racecard
+            | FeatureBlocks.OverseasForm
+            | FeatureBlocks.MarketMovementDetail;
+
         public static FeatureBlocks Parse(string? value, FeatureBlocks fallback = FeatureBlocks.Default)
         {
             if (string.IsNullOrWhiteSpace(value))
@@ -73,25 +92,10 @@ namespace HorseRacingML.ML
 
                 if (name.Equals("all", StringComparison.OrdinalIgnoreCase))
                 {
-                    return FeatureBlocks.Pace
-                        | FeatureBlocks.TrainerForm
-                        | FeatureBlocks.MarketMovement
-                        | FeatureBlocks.WeatherBalance
-                        | FeatureBlocks.RaceContext
-                        | FeatureBlocks.FormContext
-                        | FeatureBlocks.PriceData
-                        | FeatureBlocks.WeatherExtended
-                        | FeatureBlocks.TrackGeometry
-                        | FeatureBlocks.DeepForm
-                        | FeatureBlocks.MarketLiquidity
-                        | FeatureBlocks.Sectionals
-                        | FeatureBlocks.Breeding
-                        | FeatureBlocks.BeatenLengths
-                        | FeatureBlocks.Racecard
-                        | FeatureBlocks.OverseasForm;
+                    return All;
                 }
 
-                blocks |= name.ToLowerInvariant() switch
+                var parsed = name.ToLowerInvariant() switch
                 {
                     "pace" or "runstyle" => FeatureBlocks.Pace,
                     "trainer" or "trainerform" or "trainerage" or "age" => FeatureBlocks.TrainerForm,
@@ -112,9 +116,27 @@ namespace HorseRacingML.ML
                     "form" or "formcontext" => FeatureBlocks.FormContext,
                     _ => FeatureBlocks.None
                 };
+
+                if (parsed == FeatureBlocks.None)
+                {
+                    throw new ArgumentException(
+                        $"Unknown feature block '{rawName}'. Valid blocks: " +
+                        string.Join(", ", AllBlockNames()) + ", none, default, all.",
+                        nameof(value));
+                }
+
+                blocks |= parsed;
             }
 
             return blocks;
+        }
+
+        private static IEnumerable<string> AllBlockNames()
+        {
+            foreach (var block in IndividualBlocks())
+            {
+                yield return Format(block);
+            }
         }
 
         public static string Format(FeatureBlocks blocks)

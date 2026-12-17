@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using HorseRacingML.Data;
 using HorseRacingML.Models;
 using Microsoft.Extensions.Configuration;
@@ -103,6 +104,17 @@ namespace HorseRacingML.Services
             Action<string>? log = null,
             CancellationToken cancellationToken = default,
             WeatherBackfillMode mode = WeatherBackfillMode.Normal)
+            => BackfillAsync(fromDate, toDate, maxCourses, log, cancellationToken, mode)
+                .GetAwaiter()
+                .GetResult();
+
+        public async Task<WeatherBackfillSummary> BackfillAsync(
+            DateTime fromDate,
+            DateTime toDate,
+            int? maxCourses = null,
+            Action<string>? log = null,
+            CancellationToken cancellationToken = default,
+            WeatherBackfillMode mode = WeatherBackfillMode.Normal)
         {
             var summary = new WeatherBackfillSummary();
             var today = DateTime.Today;
@@ -131,15 +143,13 @@ namespace HorseRacingML.Services
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    var processed = BackfillCourse(
+                    var (processed, daysWritten, racesWritten) = await BackfillCourseAsync(
                         course,
                         fromDate,
                         toDate,
                         log,
                         cancellationToken,
-                        mode,
-                        out var daysWritten,
-                        out var racesWritten);
+                        mode).ConfigureAwait(false);
 
                     if (!processed)
                     {
@@ -195,28 +205,40 @@ namespace HorseRacingML.Services
             int? maxCourses = null,
             Action<string>? log = null,
             CancellationToken cancellationToken = default)
-        {
-            return Backfill(
+            => BackfillAsync(
+                fromDate,
+                toDate,
+                maxCourses,
+                log,
+                cancellationToken,
+                WeatherBackfillMode.CacheOnly)
+                .GetAwaiter()
+                .GetResult();
+
+        public Task<WeatherBackfillSummary> PopulateFromCacheAsync(
+            DateTime fromDate,
+            DateTime toDate,
+            int? maxCourses = null,
+            Action<string>? log = null,
+            CancellationToken cancellationToken = default)
+            => BackfillAsync(
                 fromDate,
                 toDate,
                 maxCourses,
                 log,
                 cancellationToken,
                 WeatherBackfillMode.CacheOnly);
-        }
 
-        private bool BackfillCourse(
+        private async Task<(bool Processed, int WeatherDaysWritten, int RacesWritten)> BackfillCourseAsync(
             Course course,
             DateTime fromDate,
             DateTime toDate,
             Action<string>? log,
             CancellationToken cancellationToken,
-            WeatherBackfillMode mode,
-            out int weatherDaysWritten,
-            out int racesWritten)
+            WeatherBackfillMode mode)
         {
-            weatherDaysWritten = 0;
-            racesWritten = 0;
+            int weatherDaysWritten = 0;
+            int racesWritten = 0;
 
             // Read the whole history up to the end date so the previous meeting
             // and its going are available even when fromDate is mid-season.
@@ -224,7 +246,7 @@ namespace HorseRacingML.Services
             var inRange = races.Where(race => race.RaceDate.Date >= fromDate).ToList();
             if (inRange.Count == 0)
             {
-                return false;
+                return (false, weatherDaysWritten, racesWritten);
             }
 
             foreach (var yearGroup in inRange.GroupBy(race => race.RaceDate.Year).OrderBy(group => group.Key))
@@ -293,7 +315,12 @@ namespace HorseRacingML.Services
                 }
                 else
                 {
-                    weather = FetchDaily(course, fetchStart, fetchEnd, log, cancellationToken);
+                    weather = await FetchDailyAsync(
+                        course,
+                        fetchStart,
+                        fetchEnd,
+                        log,
+                        cancellationToken).ConfigureAwait(false);
                     if (weather.Count == 0)
                     {
                         log?.Invoke($"  {course.Name} {yearGroup.Key}: no weather returned; skipped.");
@@ -359,7 +386,7 @@ namespace HorseRacingML.Services
                 }
             }
 
-            return true;
+            return (true, weatherDaysWritten, racesWritten);
         }
 
         /// <summary>
@@ -401,7 +428,7 @@ namespace HorseRacingML.Services
             return withWindDirection >= requiredDays;
         }
 
-        private IReadOnlyList<CourseWeatherDay> FetchDaily(
+        private async Task<IReadOnlyList<CourseWeatherDay>> FetchDailyAsync(
             Course course,
             DateTime startDate,
             DateTime endDate,
@@ -419,14 +446,14 @@ namespace HorseRacingML.Services
 
             if (startDate <= archiveEnd)
             {
-                var archive = _client.GetArchive(
+                var archive = await _client.GetArchiveAsync(
                     course.CourseId,
                     course.Latitude!.Value,
                     course.Longitude!.Value,
                     course.TimeZoneId,
                     startDate,
                     archiveEnd,
-                    cancellationToken);
+                    cancellationToken).ConfigureAwait(false);
                 foreach (var day in archive)
                 {
                     combined[day.WeatherDate.Date] = day;
@@ -438,12 +465,12 @@ namespace HorseRacingML.Services
             var forecastEnd = endDate < today.AddDays(_forecastDays) ? endDate : today.AddDays(_forecastDays);
             if (forecastStart <= forecastEnd)
             {
-                var forecast = _client.GetForecast(
+                var forecast = await _client.GetForecastAsync(
                     course.CourseId,
                     course.Latitude!.Value,
                     course.Longitude!.Value,
                     course.TimeZoneId,
-                    cancellationToken);
+                    cancellationToken).ConfigureAwait(false);
 
                 foreach (var day in forecast)
                 {

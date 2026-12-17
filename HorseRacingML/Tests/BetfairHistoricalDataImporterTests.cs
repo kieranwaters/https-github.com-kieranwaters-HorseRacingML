@@ -14,9 +14,9 @@ namespace HorseRacingML.Tests
     public class BetfairHistoricalDataImporterTests
     {
         private const string SyntheticStream = """
-{"op":"mcm","clk":"1","pt":1704117540000,"mc":[{"id":"1.123","marketDefinition":{"bspMarket":true,"marketType":"WIN","numberOfWinners":1,"marketTime":"2024-01-01T14:00:00.000Z","suspendTime":"2024-01-01T14:00:00.000Z","bspReconciled":false,"inPlay":false,"venue":"Ascot","countryCode":"GB","timezone":"Europe/London","name":"14:00 Ascot","runners":[{"id":111,"name":"1. Alpha","status":"ACTIVE","sortPriority":1},{"id":222,"name":"2. Beta","status":"ACTIVE","sortPriority":2}]},"rc":[]}]}
-{"op":"mcm","clk":"2","pt":1704117570000,"mc":[{"id":"1.123","rc":[{"id":111,"ltp":3.0,"trd":[[3.0,100]],"spn":3.2,"batb":[[0,3.0,50]],"batl":[[0,3.2,40]]},{"id":222,"ltp":4.0,"trd":[[4.0,200]],"spn":4.2}]}]}
-{"op":"mcm","clk":"3","pt":1704117590000,"mc":[{"id":"1.123","rc":[{"id":111,"ltp":2.5,"trd":[[2.5,50]],"spn":2.7}]}]}
+{"op":"mcm","clk":"1","pt":1704116700000,"mc":[{"id":"1.123","marketDefinition":{"bspMarket":true,"marketType":"WIN","numberOfWinners":1,"marketTime":"2024-01-01T14:00:00.000Z","suspendTime":"2024-01-01T14:00:00.000Z","bspReconciled":false,"inPlay":false,"venue":"Ascot","countryCode":"GB","timezone":"Europe/London","name":"14:00 Ascot","runners":[{"id":111,"name":"1. Alpha","status":"ACTIVE","sortPriority":1},{"id":222,"name":"2. Beta","status":"ACTIVE","sortPriority":2}]},"rc":[]}]}
+{"op":"mcm","clk":"2","pt":1704117000000,"mc":[{"id":"1.123","rc":[{"id":111,"ltp":3.0,"trd":[[3.0,100]],"spn":3.2,"batb":[[0,3.0,50]],"batl":[[0,3.2,40]]},{"id":222,"ltp":4.0,"trd":[[4.0,200]],"spn":4.2}]}]}
+{"op":"mcm","clk":"3","pt":1704117360000,"mc":[{"id":"1.123","rc":[{"id":111,"ltp":2.5,"trd":[[2.5,50]],"spn":2.7}]}]}
 {"op":"mcm","clk":"4","pt":1704117720000,"mc":[{"id":"1.123","marketDefinition":{"bspReconciled":true,"inPlay":true,"runners":[{"id":111,"bsp":2.6},{"id":222,"bsp":4.1}]},"rc":[{"id":111,"ltp":1.5}]}]}
 """;
 
@@ -36,14 +36,20 @@ namespace HorseRacingML.Tests
             Assert.Equal("14:00 Ascot", market.MarketName);
             Assert.Equal("Ascot", market.Venue);
             Assert.True(market.BspReconciled);
-            Assert.Equal(350m, market.TotalMatched);
+
+            // Feature-side Betfair values are as-of the T-5 anchor cutoff
+            // (13:55 UTC), so the 13:56 observation must not change them.
+            Assert.Equal(300m, market.TotalMatched);
 
             var alpha = Assert.Single(market.Runners, runner => runner.SelectionId == 111);
+            Assert.Equal(3.0m, alpha.MarketAnchorPrice);
             Assert.Equal(3.0m, alpha.PreOffHigh);
-            Assert.Equal(2.5m, alpha.PreOffLow);
+            Assert.Equal(3.0m, alpha.PreOffLow);
+            Assert.Equal(100m, alpha.TradedVolume);
+            Assert.Equal(3.2m, alpha.ProjectedSp);
+            // The closing pre-off price is still kept for settlement/CLV,
+            // but is deliberately not a model feature.
             Assert.Equal(2.5m, alpha.LastTradedPrice);
-            Assert.Equal(150m, alpha.TradedVolume);
-            Assert.Equal(2.7m, alpha.ProjectedSp);
             Assert.Equal(2.6m, alpha.Bsp);
 
             var beta = Assert.Single(market.Runners, runner => runner.SelectionId == 222);
@@ -52,6 +58,23 @@ namespace HorseRacingML.Tests
             Assert.Equal(200m, beta.TradedVolume);
             Assert.Equal(4.2m, beta.ProjectedSp);
             Assert.Equal(4.1m, beta.Bsp);
+        }
+
+        [Fact]
+        public void PostAnchorObservationsDoNotLeakIntoPreOffFeatures()
+        {
+            var repository = new BetfairHistoricalRepository(
+                "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;");
+            var importer = new BetfairHistoricalDataImporter(repository);
+            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(SyntheticStream));
+            var market = Assert.Single(importer.ParseMarkets(stream, "synthetic.json").Markets);
+            var alpha = Assert.Single(market.Runners, runner => runner.SelectionId == 111);
+
+            // 13:56 is after the 13:55 T-5 cutoff, so the low price, extra
+            // volume and lower projected SP from that update must be excluded.
+            Assert.NotEqual(2.5m, alpha.PreOffLow);
+            Assert.NotEqual(150m, alpha.TradedVolume);
+            Assert.NotEqual(2.7m, alpha.ProjectedSp);
         }
 
         [Fact]
@@ -138,7 +161,7 @@ namespace HorseRacingML.Tests
                       FROM dbo.Race WHERE RaceId = @RaceId",
                     new { RaceId = raceId });
                 Assert.Equal("1.123", race.BetfairMarketId);
-                Assert.Equal(350m, race.BetfairTotalMatched);
+                Assert.Equal(300m, race.BetfairTotalMatched);
                 Assert.True(race.BetfairBspReconciled);
 
                 var runners = connection.Query<ImportedRunnerRow>(
@@ -152,7 +175,7 @@ namespace HorseRacingML.Tests
                 var alpha = Assert.Single(runners, runner => runner.Name == "Alpha");
                 Assert.Equal(2.6m, alpha.BetfairSP);
                 Assert.Equal(3.0m, alpha.BetfairPreOffHigh);
-                Assert.Equal(2.5m, alpha.BetfairPreOffLow);
+                Assert.Equal(3.0m, alpha.BetfairPreOffLow);
 
                 var beta = Assert.Single(runners, runner => runner.Name == "Beta");
                 Assert.Equal(4.1m, beta.BetfairSP);

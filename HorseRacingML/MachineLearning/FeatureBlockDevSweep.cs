@@ -39,6 +39,18 @@ namespace HorseRacingML.ML
             public double DevBrier { get; init; }
             public double FullFieldRunnerLogLoss { get; init; }
             public double FullFieldBrier { get; init; }
+            public int ForeignFormRaceCount { get; init; }
+            public double ForeignFormRaceLogLoss { get; init; }
+            public double ForeignFormTop1Accuracy { get; init; }
+            public double ForeignFormTop3Accuracy { get; init; }
+            public int SparseHistoryRaceCount { get; init; }
+            public double SparseHistoryRaceLogLoss { get; init; }
+            public double SparseHistoryTop1Accuracy { get; init; }
+            public double SparseHistoryTop3Accuracy { get; init; }
+            public int ForeignOrSparseRaceCount { get; init; }
+            public double ForeignOrSparseRaceLogLoss { get; init; }
+            public double ForeignOrSparseTop1Accuracy { get; init; }
+            public double ForeignOrSparseTop3Accuracy { get; init; }
             public int? BestEpoch { get; init; }
             public double Temperature { get; init; }
             public int RaceCount { get; init; }
@@ -1050,10 +1062,22 @@ namespace HorseRacingML.ML
                 persistWeights: false,
                 earlyStopOnValidation: true);
             var priced = ComputePricedMetrics(result);
+            var foreignForm = ComputePricedMetrics(result, runner => runner.HasPriorOverseasForm);
+            var sparseHistory = ComputePricedMetrics(result, runner => runner.DomesticCareerStarts <= 2);
+            var foreignOrSparse = ComputePricedMetrics(
+                result,
+                runner => runner.HasPriorOverseasForm || runner.DomesticCareerStarts <= 2);
             log(
                 $"[blocks-dev] {name}: race LL {priced.RaceLogLoss:F6}, top1 {priced.Top1Accuracy:P2}, " +
                 $"top3 {priced.Top3Accuracy:P2}, runner LL {priced.RunnerLogLoss:F4}, Brier {priced.Brier:F4}, " +
                 $"epoch {result.BestEpoch}");
+            log(
+                $"[blocks-dev] {name}: subset foreign-form races {foreignForm.RaceCount} " +
+                $"LL {foreignForm.RaceLogLoss:F6} top1 {foreignForm.Top1Accuracy:P2} top3 {foreignForm.Top3Accuracy:P2}; " +
+                $"sparse-history races {sparseHistory.RaceCount} " +
+                $"LL {sparseHistory.RaceLogLoss:F6} top1 {sparseHistory.Top1Accuracy:P2} top3 {sparseHistory.Top3Accuracy:P2}; " +
+                $"either {foreignOrSparse.RaceCount} " +
+                $"LL {foreignOrSparse.RaceLogLoss:F6} top1 {foreignOrSparse.Top1Accuracy:P2} top3 {foreignOrSparse.Top3Accuracy:P2}");
 
             trainingResult = keepTrainingArtifacts ? result : null;
             trainingView = keepTrainingArtifacts ? view : null;
@@ -1071,6 +1095,18 @@ namespace HorseRacingML.ML
                 DevBrier = priced.Brier,
                 FullFieldRunnerLogLoss = result.ValidationLoss,
                 FullFieldBrier = result.ValidationBrier,
+                ForeignFormRaceCount = foreignForm.RaceCount,
+                ForeignFormRaceLogLoss = foreignForm.RaceLogLoss,
+                ForeignFormTop1Accuracy = foreignForm.Top1Accuracy,
+                ForeignFormTop3Accuracy = foreignForm.Top3Accuracy,
+                SparseHistoryRaceCount = sparseHistory.RaceCount,
+                SparseHistoryRaceLogLoss = sparseHistory.RaceLogLoss,
+                SparseHistoryTop1Accuracy = sparseHistory.Top1Accuracy,
+                SparseHistoryTop3Accuracy = sparseHistory.Top3Accuracy,
+                ForeignOrSparseRaceCount = foreignOrSparse.RaceCount,
+                ForeignOrSparseRaceLogLoss = foreignOrSparse.RaceLogLoss,
+                ForeignOrSparseTop1Accuracy = foreignOrSparse.Top1Accuracy,
+                ForeignOrSparseTop3Accuracy = foreignOrSparse.Top3Accuracy,
                 BestEpoch = result.BestEpoch,
                 Temperature = result.ValidationTemperature,
                 RaceCount = priced.RaceCount,
@@ -1246,6 +1282,11 @@ namespace HorseRacingML.ML
         }
 
         private static RaceEvaluationMetrics ComputePricedMetrics(HyperparameterTrainer.TrainingResult result)
+            => ComputePricedMetrics(result, raceQualifier: null);
+
+        private static RaceEvaluationMetrics ComputePricedMetrics(
+            HyperparameterTrainer.TrainingResult result,
+            Func<HyperparameterTrainer.RunnerExample, bool>? raceQualifier)
         {
             var predictions = new List<float>();
             var labels = new List<float>();
@@ -1255,9 +1296,26 @@ namespace HorseRacingML.ML
                 Math.Min(
                     result.ValidationLabels.Count,
                     Math.Min(result.ValidationRaceIds.Count, result.ValidationExamples.Count)));
+            HashSet<int>? qualifyingRaces = null;
+            if (raceQualifier is not null)
+            {
+                qualifyingRaces = new HashSet<int>();
+                for (int i = 0; i < count; i++)
+                {
+                    if (raceQualifier(result.ValidationExamples[i]))
+                    {
+                        qualifyingRaces.Add(result.ValidationRaceIds[i]);
+                    }
+                }
+            }
+
             for (int i = 0; i < count; i++)
             {
                 if (!result.ValidationExamples[i].HasMarketPrice)
+                {
+                    continue;
+                }
+                if (qualifyingRaces is not null && !qualifyingRaces.Contains(result.ValidationRaceIds[i]))
                 {
                     continue;
                 }

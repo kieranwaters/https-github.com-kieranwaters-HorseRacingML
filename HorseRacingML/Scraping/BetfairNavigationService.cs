@@ -36,6 +36,7 @@ namespace HorseRacingML.Scraping
         private decimal _bankroll;
         private readonly decimal? _maxKellyFraction;
         private readonly decimal _commissionRate;
+        private readonly bool _allowAutomatedBetExecution;
         private readonly string _modelDirectory;
         private static readonly Regex NonNumericCharactersRegex = new("[^0-9.,-]", RegexOptions.Compiled);
 
@@ -51,7 +52,23 @@ namespace HorseRacingML.Scraping
             _bankroll = _configuredBankroll;
             _maxKellyFraction = betting.MaxKellyFraction;
             _commissionRate = Math.Clamp(betting.CommissionRate, 0m, 1m);
+            _allowAutomatedBetExecution = betting.AllowAutomatedBetExecution;
             _modelDirectory = ModelArtifactStore.ResolveDirectory(training.ModelDirectory);
+        }
+
+        /// <summary>
+        /// Real-money bet clicks require the explicit
+        /// Betting:AllowAutomatedBetExecution opt-in. Report-only scans never
+        /// call this guard.
+        /// </summary>
+        internal static void EnsureAutomatedBetExecutionAllowed(bool allowed)
+        {
+            if (!allowed)
+            {
+                throw new InvalidOperationException(
+                    "Automated bet execution is disabled. Set Betting:AllowAutomatedBetExecution=true " +
+                    "to allow a job to click Betfair bet buttons.");
+            }
         }
 
         private IWebDriver EnsureDriver()
@@ -118,16 +135,26 @@ namespace HorseRacingML.Scraping
                 preFilter);
         }
 
-        public IReadOnlyList<BetRecommendation> ScrapeOpenRaceTabs(
+        /// <summary>
+        /// Report-only scan of the currently open race tabs. Never clicks bet
+        /// buttons; RunnerFlow snapshots are still persisted.
+        /// </summary>
+        public IReadOnlyList<BetRecommendation> ScanOpenRaceTabs(
             RacingRepository repo,
             HyperparameterTrainer trainer,
-            IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null)
+            IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null,
+            CancellationToken cancellationToken = default)
         {
             // Serialised with Login/open-tabs: one driver, one caller at a time.
-            _gate.Wait();
+            _gate.Wait(cancellationToken);
             try
             {
-                return ScrapeOpenRaceTabsCore(repo, trainer, bhaSnapshots);
+                return ScrapeOpenRaceTabsCore(
+                    repo,
+                    trainer,
+                    bhaSnapshots,
+                    executeBets: false,
+                    cancellationToken);
             }
             finally
             {
@@ -138,8 +165,11 @@ namespace HorseRacingML.Scraping
         private IReadOnlyList<BetRecommendation> ScrapeOpenRaceTabsCore(
             RacingRepository repo,
             HyperparameterTrainer trainer,
-            IReadOnlyList<RacecardSnapshot>? bhaSnapshots)
+            IReadOnlyList<RacecardSnapshot>? bhaSnapshots,
+            bool executeBets,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var driver = Driver;
             string? baseHandle = null;
             try
@@ -155,7 +185,9 @@ namespace HorseRacingML.Scraping
             {
                 var bankroll = GetEffectiveBankroll();
                 var scraper = CreateScraper(repo, trainer, bankroll, bhaSnapshots);
-                return scraper.ScrapeOpenRaceTabs(driver);
+                return executeBets
+                    ? scraper.PlaceBackBets(driver, cancellationToken)
+                    : scraper.ScanOpenRaceTabs(driver, cancellationToken);
             }
             finally
             {
@@ -164,20 +196,61 @@ namespace HorseRacingML.Scraping
         }
 
         /// <summary>
-        /// Login, open the meetings and scan them under one gate acquisition so
-        /// a background job cannot interleave tabs between the steps.
+        /// Login, open the meetings and run a report-only scan under one gate
+        /// acquisition so a background job cannot interleave tabs between the
+        /// steps. No bet buttons are clicked.
         /// </summary>
-        public async Task<IReadOnlyList<BetRecommendation>> LoginAndScrapeOpenRaceTabsAsync(
+        public async Task<IReadOnlyList<BetRecommendation>> LoginAndScanOpenRaceTabsAsync(
             RacingRepository repo,
             HyperparameterTrainer trainer,
-            IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null)
+            IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null,
+            CancellationToken cancellationToken = default)
         {
-            await _gate.WaitAsync().ConfigureAwait(false);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 await LoginCoreAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 await OpenHorseRaceMeetingsInNewTabsCoreAsync().ConfigureAwait(false);
-                return ScrapeOpenRaceTabsCore(repo, trainer, bhaSnapshots);
+                return ScrapeOpenRaceTabsCore(
+                    repo,
+                    trainer,
+                    bhaSnapshots,
+                    executeBets: false,
+                    cancellationToken);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Login, open the meetings and place Back-All bets for qualifying
+        /// runners. Requires the explicit Betting:AllowAutomatedBetExecution
+        /// opt-in; throws before touching the browser when it is disabled.
+        /// </summary>
+        public async Task<IReadOnlyList<BetRecommendation>> LoginAndPlaceBackBetsAsync(
+            RacingRepository repo,
+            HyperparameterTrainer trainer,
+            IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null,
+            CancellationToken cancellationToken = default)
+        {
+            EnsureAutomatedBetExecutionAllowed(_allowAutomatedBetExecution);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await LoginCoreAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                await OpenHorseRaceMeetingsInNewTabsCoreAsync().ConfigureAwait(false);
+                return ScrapeOpenRaceTabsCore(
+                    repo,
+                    trainer,
+                    bhaSnapshots,
+                    executeBets: true,
+                    cancellationToken);
             }
             finally
             {
@@ -800,7 +873,7 @@ namespace HorseRacingML.Scraping
             }
 
             wait.Until(d =>
-                ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").ToString() == "complete");
+                ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState")?.ToString() == "complete");
 
             // Capture the main-account/wallet balance from the exchange plus
             // landing page before navigating into the horse-racing view. This
@@ -895,14 +968,15 @@ namespace HorseRacingML.Scraping
             HyperparameterTrainer trainer,
             string marketId,
             string? marketUrl,
-            IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null)
+            IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(marketUrl))
             {
                 return (null, GetEffectiveBankroll());
             }
 
-            await _gate.WaitAsync().ConfigureAwait(false);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 bool hasActiveSession = false;
@@ -930,7 +1004,7 @@ namespace HorseRacingML.Scraping
                 driver.Navigate().GoToUrl(marketUrl);
                 var bankroll = GetEffectiveBankroll();
                 var scraper = CreateScraper(repo, trainer, bankroll, bhaSnapshots, preFilter: null);
-                var races = scraper.ScrapeOpenRaceTabsForReport(driver);
+                var races = scraper.ScrapeOpenRaceTabsForReport(driver, cancellationToken);
                 var updated = races.FirstOrDefault(race =>
                                   !string.IsNullOrWhiteSpace(race.MarketId) &&
                                   string.Equals(race.MarketId, marketId, StringComparison.OrdinalIgnoreCase))
@@ -969,14 +1043,17 @@ namespace HorseRacingML.Scraping
             RacingRepository repo,
             HyperparameterTrainer trainer,
             IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null,
-            SimulatorFilterRequest? preFilter = null)
+            SimulatorFilterRequest? preFilter = null,
+            CancellationToken cancellationToken = default)
         {
-            await _gate.WaitAsync().ConfigureAwait(false);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 await LoginCoreAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 await OpenHorseRaceMeetingsInNewTabsCoreAsync().ConfigureAwait(false);
-                return GenerateDayReportCore(repo, trainer, bhaSnapshots, preFilter);
+                return GenerateDayReportCore(repo, trainer, bhaSnapshots, preFilter, cancellationToken);
             }
             finally
             {
@@ -988,7 +1065,8 @@ namespace HorseRacingML.Scraping
             RacingRepository repo,
             HyperparameterTrainer trainer,
             IReadOnlyList<RacecardSnapshot>? bhaSnapshots,
-            SimulatorFilterRequest? preFilter = null)
+            SimulatorFilterRequest? preFilter = null,
+            CancellationToken cancellationToken = default)
         {
             var driver = Driver;
             string? baseHandle = null;
@@ -1005,7 +1083,7 @@ namespace HorseRacingML.Scraping
             {
                 var bankroll = GetEffectiveBankroll();
                 var scraper = CreateScraper(repo, trainer, bankroll, bhaSnapshots, preFilter);
-                var races = scraper.ScrapeOpenRaceTabsForReport(driver);
+                var races = scraper.ScrapeOpenRaceTabsForReport(driver, cancellationToken);
                 return new DayReportViewModel
                 {
                     GeneratedAt = DateTime.UtcNow,
@@ -1036,13 +1114,17 @@ namespace HorseRacingML.Scraping
             // Current tab is the meetings landing page after login; discard any
             // stale race tabs left by a previous failed run.
             CloseAllTabsExcept(Driver, Driver.CurrentWindowHandle);
-            var wait = new WebDriverWait(Driver, TimeSpan.FromSeconds(20)); wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState").ToString() == "complete"); wait.Until(d => d.FindElements(By.CssSelector("a,button")).Count > 0); bool Is24HourTime(string s) { if (string.IsNullOrWhiteSpace(s)) return false; var t = s.Trim(); return DateTime.TryParseExact(t, new[] { "H:mm", "HH:mm" }, CultureInfo.InvariantCulture, DateTimeStyles.None, out _); } // filter by 24h times
+            var wait = new WebDriverWait(Driver, TimeSpan.FromSeconds(20)); wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return document.readyState")?.ToString() == "complete"); wait.Until(d => d.FindElements(By.CssSelector("a,button")).Count > 0); bool Is24HourTime(string s) { if (string.IsNullOrWhiteSpace(s)) return false; var t = s.Trim(); return DateTime.TryParseExact(t, new[] { "H:mm", "HH:mm" }, CultureInfo.InvariantCulture, DateTimeStyles.None, out _); } // filter by 24h times
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // dedupe hrefs
-            var scrollRoot = (IWebElement)((IJavaScriptExecutor)Driver).ExecuteScript("return document.scrollingElement||document.body"); // scrollable root
+            var scrollRoot = ((IJavaScriptExecutor)Driver).ExecuteScript("return document.scrollingElement||document.body") as IWebElement; // scrollable root
             for (int pass = 0; pass < 6; pass++)
             {
-                var candidates = Driver.FindElements(By.CssSelector("a,button")); foreach (var el in candidates) { try { if (!el.Displayed) continue; string txt = el.Text; if (string.IsNullOrWhiteSpace(txt)) txt = el.GetAttribute("innerText"); txt = txt?.Trim() ?? string.Empty; if (!Is24HourTime(txt)) continue; var href = (string)((IJavaScriptExecutor)Driver).ExecuteScript("const n=arguments[0];return (n.closest&&n.closest('a')&&n.closest('a').href)||n.href||null;", el); if (string.IsNullOrWhiteSpace(href)) continue; if (!href.Contains("/horse-racing/", StringComparison.OrdinalIgnoreCase)) continue; seen.Add(href); } catch (StaleElementReferenceException) { continue; } } // collect time links on page
-            ((IJavaScriptExecutor)Driver).ExecuteScript("arguments[0].scrollTop=arguments[0].scrollTop+Math.min(1200,window.innerHeight);", scrollRoot); await Task.Delay(150);
+                var candidates = Driver.FindElements(By.CssSelector("a,button")); foreach (var el in candidates) { try { if (!el.Displayed) continue; string? txt = el.Text; if (string.IsNullOrWhiteSpace(txt)) txt = el.GetAttribute("innerText"); txt = txt?.Trim() ?? string.Empty; if (!Is24HourTime(txt)) continue; var href = ((IJavaScriptExecutor)Driver).ExecuteScript("const n=arguments[0];return (n.closest&&n.closest('a')&&n.closest('a').href)||n.href||null;", el) as string; if (string.IsNullOrWhiteSpace(href)) continue; if (!href.Contains("/horse-racing/", StringComparison.OrdinalIgnoreCase)) continue; seen.Add(href); } catch (StaleElementReferenceException) { continue; } } // collect time links on page
+            if (scrollRoot is not null)
+            {
+                ((IJavaScriptExecutor)Driver).ExecuteScript("arguments[0].scrollTop=arguments[0].scrollTop+Math.min(1200,window.innerHeight);", scrollRoot);
+            }
+            await Task.Delay(150);
             } // light scroll to load lazy content
             if (seen.Count == 0)
             { // fallback to any horse-racing links if no time-labelled buttons found

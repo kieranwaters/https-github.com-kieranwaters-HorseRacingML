@@ -6,7 +6,10 @@ namespace HorseRacingML.Jobs
 {
     public sealed class BackgroundJobQueue
     {
-        private readonly Channel<BackgroundJobRequest> _channel =
+        private readonly Channel<BackgroundJobRequest> _generalChannel =
+            Channel.CreateUnbounded<BackgroundJobRequest>(
+                new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        private readonly Channel<BackgroundJobRequest> _trainingChannel =
             Channel.CreateUnbounded<BackgroundJobRequest>(
                 new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
         private readonly BackgroundJobStore _store;
@@ -15,6 +18,18 @@ namespace HorseRacingML.Jobs
         {
             _store = store;
         }
+
+        /// <summary>
+        /// TensorFlow training jobs are CPU/GPU heavy and serialised by
+        /// HyperparameterTrainer's process-wide gate, so they run on their own
+        /// lane. Everything else (weather/BHA/racing backfills, scraping,
+        /// market scans) runs on the general lane and is not blocked behind a
+        /// multi-hour training run.
+        /// </summary>
+        internal static bool UsesTrainingLane(BackgroundJobKind kind)
+            => kind is BackgroundJobKind.TrainAI
+                or BackgroundJobKind.CustomTraining
+                or BackgroundJobKind.SimulatorPrepare;
 
         public bool TryEnqueue(
             BackgroundJobKind kind,
@@ -28,7 +43,10 @@ namespace HorseRacingML.Jobs
             }
 
             var request = new BackgroundJobRequest(record.Id, kind, displayName, payload);
-            if (!_channel.Writer.TryWrite(request))
+            var writer = UsesTrainingLane(kind)
+                ? _trainingChannel.Writer
+                : _generalChannel.Writer;
+            if (!writer.TryWrite(request))
             {
                 _store.MarkFailed(record.Id, "The background job queue is unavailable.");
                 _store.Release(record.Id);
@@ -38,6 +56,10 @@ namespace HorseRacingML.Jobs
             return true;
         }
 
-        public ChannelReader<BackgroundJobRequest> Reader => _channel.Reader;
+        public ChannelReader<BackgroundJobRequest> Reader => _generalChannel.Reader;
+
+        public ChannelReader<BackgroundJobRequest> GeneralReader => _generalChannel.Reader;
+
+        public ChannelReader<BackgroundJobRequest> TrainingReader => _trainingChannel.Reader;
     }
 }

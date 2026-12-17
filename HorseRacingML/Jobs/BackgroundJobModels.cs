@@ -14,7 +14,9 @@ namespace HorseRacingML.Jobs
         TrainAI,
         CustomTraining,
         SimulatorPrepare,
-        AutomateBets
+        AutomateBets,
+        MarketSnapshot,
+        DayReport
     }
 
     public enum BackgroundJobStatus

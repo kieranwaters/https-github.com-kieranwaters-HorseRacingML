@@ -374,7 +374,9 @@ namespace HorseRacingML.ML
                                       AND ne.FixtureYear = rc.FixtureYear
                                       AND ne.FixtureId = rc.FixtureId
                                       AND ne.SourceRaceId = rc.SourceRaceId
-                                      AND ne.DivisionSequence = rc.DivisionSequence) AS RacecardNonRunnerCount";
+                                      AND ne.DivisionSequence = rc.DivisionSequence
+                                      AND rc.CapturedUtc IS NOT NULL
+                                      AND ne.FirstObservedUtc <= rc.CapturedUtc) AS RacecardNonRunnerCount";
         }
 
         private static string BuildRacecardJoins(SqlConnection conn)
@@ -388,6 +390,13 @@ namespace HorseRacingML.ML
                 SELECT TOP 1 rc0.*
                 FROM dbo.RacecardSnapshot rc0
                 WHERE rc0.RaceId = r.RaceId
+                  AND rc0.RaceTime IS NOT NULL
+                  AND rc0.CapturedUtc < CAST(
+                        CAST(
+                            CAST(rc0.FixtureDate AS DATETIME) + CAST(rc0.RaceTime AS DATETIME)
+                            AS DATETIME2(0))
+                        AT TIME ZONE 'GMT Standard Time' AT TIME ZONE 'UTC'
+                        AS DATETIME2(0))
                 ORDER BY rc0.CapturedUtc DESC, rc0.RacecardSnapshotId DESC
             ) rc
             OUTER APPLY (
@@ -483,144 +492,6 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
             return connection.ExecuteScalar<int>(
                 "SELECT CASE WHEN OBJECT_ID(@Name, N'U') IS NULL THEN 0 ELSE 1 END;",
                 new { Name = qualifiedName }) == 1;
-        }
-
-        private RaceWeatherFeatures? TryBuildUpcomingWeatherFeatures(
-            SqlConnection connection,
-            int courseId,
-            DateTime raceDate,
-            TimeSpan? offTime,
-            string? surface)
-        {
-            if (!_weatherEnabled ||
-                _weatherRepository is null ||
-                _weatherClient is null ||
-                courseId <= 0 ||
-                courseId > short.MaxValue)
-            {
-                return null;
-            }
-
-            try
-            {
-                var date = raceDate.Date;
-                var startDate = date.AddDays(-_weatherLookbackDays);
-                var weather = _weatherRepository
-                    .GetWeather((short)courseId, startDate, date)
-                    .ToList();
-
-                var today = DateTime.Today;
-                var hasFreshRaceDay = weather.Any(day =>
-                    day.WeatherDate.Date == date &&
-                    (date < today ||
-                     (day.Source == "forecast" &&
-                      day.FetchedUtc.HasValue &&
-                      day.FetchedUtc.Value >= DateTime.UtcNow.AddHours(-2))));
-                var needsFetch = weather.Count == 0 ||
-                                 !hasFreshRaceDay ||
-                                 weather.All(day => !day.PrecipitationMm.HasValue && !day.TempMaxC.HasValue);
-                if (needsFetch && !IsWeatherFetchBlocked() && date <= today.AddDays(16))
-                {
-                    var course = connection.QuerySingleOrDefault<Course>(
-                        @"SELECT TOP (1) CourseId, Name, Latitude, Longitude, TimeZoneId
-                          FROM dbo.Course WHERE CourseId = @CourseId",
-                        new { CourseId = (short)courseId });
-                    if (course?.Latitude is null || course.Longitude is null)
-                    {
-                        // Unmatched tracks keep null weather features rather than
-                        // guessing a location; rerunning the backfill applies any
-                        // new catalogue entries.
-                        return null;
-                    }
-
-                    var fetched = new List<CourseWeatherDay>();
-                    if (startDate <= today.AddDays(-5))
-                    {
-                        var archiveEnd = date < today.AddDays(-5) ? date : today.AddDays(-5);
-                        fetched.AddRange(_weatherClient.GetArchive(
-                            (short)courseId,
-                            course.Latitude.Value,
-                            course.Longitude.Value,
-                            course.TimeZoneId,
-                            startDate,
-                            archiveEnd));
-                    }
-
-                    if (date >= today.AddDays(-14))
-                    {
-                        fetched.AddRange(_weatherClient.GetForecast(
-                            (short)courseId,
-                            course.Latitude.Value,
-                            course.Longitude.Value,
-                            course.TimeZoneId));
-                    }
-
-                    var refreshed = fetched
-                        .Where(day => day.WeatherDate.Date >= startDate && day.WeatherDate.Date <= date)
-                        .GroupBy(day => day.WeatherDate.Date)
-                        .Select(group => group.First())
-                        .OrderBy(day => day.WeatherDate)
-                        .ToList();
-
-                    if (refreshed.Count > 0)
-                    {
-                        weather = refreshed;
-                        _weatherRepository.UpsertWeather(weather);
-                    }
-                }
-
-                var dayMap = weather
-                    .GroupBy(day => day.WeatherDate.Date)
-                    .ToDictionary(group => group.Key, group => group.First());
-                var lastRace = _weatherRepository.GetLastRaceOnOrBefore(
-                    (short)courseId,
-                    date,
-                    offTime);
-                var daysSinceLastMeeting = lastRace is null
-                    ? (int?)null
-                    : Math.Max(0, (date - lastRace.RaceDate.Date).Days);
-                var (rainNormal14d, soilMoistureNormal) =
-                    _weatherRepository.GetWeatherNormals((short)courseId, date);
-
-                return WeatherFeatureCalculator.Compute(
-                    0,
-                    (short)courseId,
-                    date,
-                    offTime,
-                    surface,
-                    lastRace?.Going,
-                    daysSinceLastMeeting,
-                    dayMap,
-                    includeRaceDayRain: date >= today,
-                    source: weather.Any(day => day.Source == "archive") ? "archive" : "forecast",
-                    rainNormal14d: rainNormal14d,
-                    soilMoistureNormal: soilMoistureNormal);
-            }
-            catch (Exception ex)
-            {
-                // A network outage must not add a 20-second timeout to every
-                // live market. Keep serving cached features and retry later.
-                BlockWeatherFetch();
-                Console.Error.WriteLine(
-                    $"\tWeather features unavailable for course {courseId} on {raceDate:yyyy-MM-dd}: {ex.Message}");
-                return null;
-            }
-        }
-
-        private bool IsWeatherFetchBlocked()
-        {
-            lock (_weatherFetchLock)
-            {
-                return DateTime.UtcNow < _weatherFetchDisabledUntilUtc;
-            }
-        }
-
-        private void BlockWeatherFetch()
-        {
-            lock (_weatherFetchLock)
-            {
-                _weatherFetchDisabledUntilUtc = DateTime.UtcNow.AddMinutes(10);
-            }
         }
 
         private static void ApplyWeatherFeatures(
@@ -967,6 +838,9 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
             string scheduledOffColumn = raceColumns.Contains("ScheduledOff")
             ? "r.ScheduledOff AS ScheduledOff"
             : "CAST(NULL AS time(0)) AS ScheduledOff";
+            string scheduledOffOrderExpression = raceColumns.Contains("ScheduledOff")
+                ? "r.ScheduledOff"
+                : "CAST(NULL AS time(0))";
             string actualOffColumn = raceColumns.Contains("ActualOff")
                 ? "r.ActualOff AS ActualOff"
                 : "CAST(NULL AS time(0)) AS ActualOff";
@@ -1116,7 +990,11 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                             {raceWeatherJoin}
                             {racecardJoins}
                             WHERE (@MinDate IS NULL OR r.RaceDate >= @MinDate)
-                            ORDER BY r.RaceDate, ScheduledOff, r.RaceId, rr.RunnerResultId
+                            ORDER BY r.RaceDate,
+                                     CASE WHEN {scheduledOffOrderExpression} IS NULL THEN 1 ELSE 0 END,
+                                     {scheduledOffOrderExpression},
+                                     r.RaceId,
+                                     rr.RunnerResultId
                             OPTION (FORCE ORDER)";
 
             ISet<string>? identifierKeys = null;
@@ -1172,6 +1050,100 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                 }
             }
 
+            var pendingCommits = new List<Action>();
+            DateTime? pendingGroupDate = null;
+            TimeSpan? pendingGroupOff = null;
+            bool hasPendingGroup = false;
+
+            static bool TryGetRaceTimestamp(
+                List<Dictionary<string, object?>> rows,
+                out DateTime raceDate,
+                out TimeSpan? scheduledOff)
+            {
+                raceDate = default;
+                scheduledOff = null;
+                if (rows.Count == 0)
+                {
+                    return false;
+                }
+
+                var first = rows[0];
+                if (first.TryGetValue("RaceDate", out var dateObject))
+                {
+                    if (dateObject is DateTime dateValue)
+                    {
+                        raceDate = dateValue.Date;
+                    }
+                    else if (dateObject is DateTimeOffset dateOffset)
+                    {
+                        raceDate = dateOffset.Date;
+                    }
+                }
+
+                if (first.TryGetValue("ScheduledOff", out var offObject) &&
+                    offObject is not null &&
+                    FeatureEngineeringState.TryReadTimeValue(first, "ScheduledOff", out var parsedOff))
+                {
+                    scheduledOff = parsedOff;
+                }
+
+                return raceDate != default;
+            }
+
+            void CommitPendingGroup()
+            {
+                foreach (var commit in pendingCommits)
+                {
+                    commit();
+                }
+
+                pendingCommits.Clear();
+                hasPendingGroup = false;
+                pendingGroupDate = null;
+                pendingGroupOff = null;
+            }
+
+            void FinishRace(int raceId, List<Dictionary<string, object?>> rows)
+            {
+                bool include = ShouldInclude(raceId);
+                bool update = ShouldUpdate(raceId);
+                if (!(include || update) || !HasUsableResult(rows))
+                {
+                    return;
+                }
+
+                TryGetRaceTimestamp(rows, out var raceDate, out var raceOff);
+
+                // Races at the same scheduled off time must all be featurised
+                // before any of their results advance the shared rolling state.
+                // NULL ScheduledOff rows are ordered last within the day by the
+                // query and grouped together, so they cannot contaminate timed
+                // races on the same day and do not see each other's results.
+                if (hasPendingGroup &&
+                    (raceDate != pendingGroupDate || raceOff != pendingGroupOff))
+                {
+                    CommitPendingGroup();
+                }
+
+                if (!hasPendingGroup)
+                {
+                    hasPendingGroup = true;
+                    pendingGroupDate = raceDate;
+                    pendingGroupOff = raceOff;
+                }
+
+                var commit = featureState.ProcessRaceDeferred(rows, include, update);
+                if (commit is not null)
+                {
+                    pendingCommits.Add(commit);
+                }
+
+                if (include)
+                {
+                    EmitIncludedRace(raceId, rows);
+                }
+            }
+
             foreach (var record in conn.Query(sql, new { MinDate = minimumRaceDate }, commandTimeout: 6000, buffered: false))
             {
                 var source = (IDictionary<string, object?>)record;
@@ -1189,17 +1161,7 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                 if (currentRaceId.HasValue && raceId != currentRaceId.Value)
                 {
                     Shuffle(currentRows, rnd);
-                    int previousRaceId = currentRaceId.Value;
-                    bool include = ShouldInclude(previousRaceId);
-                    bool update = ShouldUpdate(previousRaceId);
-                    if ((include || update) && HasUsableResult(currentRows))
-                    {
-                        featureState.ProcessRace(currentRows, include, update);
-                        if (include)
-                        {
-                            EmitIncludedRace(previousRaceId, currentRows);
-                        }
-                    }
+                    FinishRace(currentRaceId.Value, currentRows);
                     currentRows = new List<Dictionary<string, object?>>();
                 }
 
@@ -1210,18 +1172,10 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
             if (currentRaceId.HasValue && currentRows.Count > 0)
             {
                 Shuffle(currentRows, rnd);
-                int finalRaceId = currentRaceId.Value;
-                bool include = ShouldInclude(finalRaceId);
-                bool update = ShouldUpdate(finalRaceId);
-                if ((include || update) && HasUsableResult(currentRows))
-                {
-                    featureState.ProcessRace(currentRows, include, update);
-                    if (include)
-                    {
-                        EmitIncludedRace(finalRaceId, currentRows);
-                    }
-                }
+                FinishRace(currentRaceId.Value, currentRows);
             }
+
+            CommitPendingGroup();
         }
 
         public virtual PreparedDataset PrepareDataset(
@@ -1479,7 +1433,7 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
         {
             var rows = new List<Dictionary<string, object?>>(flows.Count);
             var (courseId, courseName, courseCountry, courseTimeZoneId) = ResolveCourse(conn, upcoming);
-            var weatherFeatures = TryBuildUpcomingWeatherFeatures(
+            var weatherFeatures = _liveWeatherFeatures.TryBuildUpcomingWeatherFeatures(
                 conn,
                 courseId,
                 upcoming.RaceDate,

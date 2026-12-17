@@ -103,6 +103,89 @@ namespace HorseRacingML.Scraping
                 "search/horse?query=" + Uri.EscapeDataString(name ?? string.Empty),
                 cancellationToken);
 
+        /// <summary>
+        /// Synchronous lookup used by the synchronous live feature-engineering
+        /// path. Uses <see cref="HttpClient.Send"/> instead of blocking on async
+        /// tasks.
+        /// </summary>
+        public RacingTvHorseSearch? SearchHorses(
+            string name,
+            CancellationToken cancellationToken = default)
+            => GetJson<RacingTvHorseSearch>(
+                "search/horse?query=" + Uri.EscapeDataString(name ?? string.Empty),
+                cancellationToken);
+
+        public RacingTvHorseProfile? GetHorseProfile(
+            string slug,
+            CancellationToken cancellationToken = default)
+            => GetJson<RacingTvHorseProfile>(
+                $"racing/horses/{NormalizeSlug(slug)}",
+                cancellationToken);
+
+        private T? GetJson<T>(string path, CancellationToken cancellationToken)
+            where T : class
+        {
+            _requestGate.Wait(cancellationToken);
+            try
+            {
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+                        using var response = _http.Send(
+                            request,
+                            HttpCompletionOption.ResponseContentRead,
+                            cancellationToken);
+                        if (response.StatusCode == HttpStatusCode.NotFound)
+                        {
+                            return null;
+                        }
+
+                        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                        {
+                            var wait = ReadRetryAfter(response) ?? TimeSpan.FromSeconds(5 * (attempt + 1));
+                            Thread.Sleep(wait);
+                            continue;
+                        }
+
+                        if ((int)response.StatusCode >= 500 && attempt < 2)
+                        {
+                            Thread.Sleep(TimeSpan.FromSeconds(attempt + 1));
+                            continue;
+                        }
+
+                        response.EnsureSuccessStatusCode();
+                        using var stream = response.Content.ReadAsStream(cancellationToken);
+                        return JsonSerializer.Deserialize<T>(stream, JsonOptions);
+                    }
+                    catch (HttpRequestException) when (attempt < 2)
+                    {
+                        Thread.Sleep(TimeSpan.FromSeconds(attempt + 1));
+                    }
+                    catch (TaskCanceledException) when (
+                        !cancellationToken.IsCancellationRequested && attempt < 2)
+                    {
+                        Thread.Sleep(TimeSpan.FromSeconds(attempt + 1));
+                    }
+                    finally
+                    {
+                        if (_requestDelayMs > 0)
+                        {
+                            Thread.Sleep(_requestDelayMs);
+                        }
+                    }
+                }
+
+                return null;
+            }
+            finally
+            {
+                _requestGate.Release();
+            }
+        }
+
         private async Task<T?> GetJsonAsync<T>(
             string path,
             CancellationToken cancellationToken)

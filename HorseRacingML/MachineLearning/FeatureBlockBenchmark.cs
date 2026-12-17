@@ -595,7 +595,11 @@ namespace HorseRacingML.ML
                             runner.MarketProbability,
                             runner.MarketLogProbability,
                             runner.FinishPosition,
-                            runner.FieldSize));
+                            runner.FieldSize,
+                            runner.BetfairSp,
+                            runner.BetfairLastTradedPrice,
+                            runner.HasPriorOverseasForm,
+                            runner.DomesticCareerStarts));
                     }
 
                     converted.Add(new RaceExample(race.RaceId, race.RaceDate, runners));

@@ -1,8 +1,8 @@
 using System;
 using System.Text.Json;
 using System.Threading.Tasks;
-using HorseRacingML.Controllers;
 using HorseRacingML.Models;
+using HorseRacingML.Services;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HorseRacingML.Jobs
@@ -18,11 +18,11 @@ namespace HorseRacingML.Jobs
                 ? new MLParameterBatch()
                 : (JsonSerializer.Deserialize<MLParameterBatch>(batchJson) ?? new MLParameterBatch());
 
-            var controller = ActivatorUtilities.CreateInstance<HyperparameterController>(context.Services);
-            controller.ProgressSink = context.Report;
+            var service = context.Services.GetRequiredService<TrainingOrchestrationService>();
+            service.ProgressSink = context.Report;
             context.Report("Custom training started", 0);
-            await controller.RunCustomTraining(batch, context.CancellationToken);
-            if (!controller.LastTrainingRunSucceeded)
+            await service.RunCustomTrainingAsync(batch, context.CancellationToken);
+            if (!service.LastTrainingRunSucceeded)
             {
                 throw new InvalidOperationException(
                     "Training finished without producing a model; see the application log for the reason.");

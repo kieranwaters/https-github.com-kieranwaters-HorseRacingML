@@ -574,7 +574,14 @@ namespace HorseRacingML.Scraping
             {
                 try
                 {
-                    return _http.GetStringAsync(url).GetAwaiter().GetResult();
+                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                    using var response = _http.Send(
+                        request,
+                        HttpCompletionOption.ResponseContentRead);
+                    response.EnsureSuccessStatusCode();
+                    using var stream = response.Content.ReadAsStream();
+                    using var reader = new StreamReader(stream);
+                    return reader.ReadToEnd();
                 }
                 catch (HttpRequestException ex) when (attempt < 2)
                 {

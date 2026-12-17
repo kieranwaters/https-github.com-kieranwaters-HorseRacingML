@@ -772,7 +772,10 @@ WHEN NOT MATCHED THEN
             {
                 try
                 {
-                    using var response = _http.GetAsync(url).GetAwaiter().GetResult();
+                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                    using var response = _http.Send(
+                        request,
+                        HttpCompletionOption.ResponseContentRead);
                     if ((int)response.StatusCode is 429 or >= 500)
                     {
                         Thread.Sleep(TimeSpan.FromSeconds(2 * (attempt + 1)));
@@ -780,7 +783,9 @@ WHEN NOT MATCHED THEN
                     }
 
                     response.EnsureSuccessStatusCode();
-                    var html = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                    using var stream = response.Content.ReadAsStream();
+                    using var reader = new StreamReader(stream);
+                    var html = reader.ReadToEnd();
                     if (_delayMs > 0)
                     {
                         Thread.Sleep(_delayMs);

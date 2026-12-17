@@ -142,6 +142,13 @@ T-SQL specifics such as `IDENTITY`/`SCOPE_IDENTITY()`, `DATE`/`TIME(0)`, `sys.in
 
 ## Notes
 
+* `Program.cs` only wires the web host and database bootstrapper. Each one-off
+  command-line flag is a class under `HorseRacingML/Cli/Commands` discovered by
+  `CliCommandDispatcher`; shared command context and argument parsing live in
+  `Cli/`. Training orchestration lives in `TrainingOrchestrationService` (shared
+  by the controller, job handlers and `--train-ensemble` CLI), and live weather,
+  pedigree lookup and race-softmax calibration are separate collaborators of
+  `HyperparameterTrainer`.
 * The old Betfair username/password are still present in the git history of this
   repository. Removing them from the working tree does not remove them from past
   commits, so rotate the Betfair password and, if the repo is public, consider purging
@@ -171,17 +178,16 @@ live pipeline match the backtest:
   top-1/top-3 accuracy alongside runner-level log loss/Brier. Model selection is gated
   against the raw no-vig market: a model whose dev race log loss does not beat that
   baseline is recorded as `MarketRejected` and is not eligible for activation.
-* Training and evaluation use every race from `Training:MinimumRaceDate` (default
-  `1988-01-01`, the start of the stored history). `Training:RequirePreOffPrice` is
-  `false` by default, so races from before the market-data era are included even though
-  they have no opening prices. Every runner in those races is kept: an unpriced runner
-  has `MarketProbMissing = 1`, zero market features and a zero market offset, so its
-  form/pace/draw information still contributes and the race-softmax group matches the
-  real field. Set `Training:KeepUnpricedRunners = false` to drop unpriced runners, or
-  set `MinimumRaceDate` back to `2017-01-01` with `RequirePreOffPrice` set to `true` to
-  restrict training to the priced market era. The full history is also replayed to
-  build the rolling feature state, so `minimumRaceDate` must stay `null` when loading
-  the dataset.
+* Training and evaluation use races from `Training:MinimumRaceDate` (default
+  `2017-01-01`, matching `appsettings.json`). `Training:RequirePreOffPrice` defaults to
+  `true` and `Training:KeepUnpricedRunners` to `false`, so the shipped configuration
+  trains on the priced market era and drops runners without a pre-off price. Setting
+  `RequirePreOffPrice = false` includes pre-market-era races; setting
+  `KeepUnpricedRunners = true` keeps unpriced runners with `MarketProbMissing = 1`,
+  zero market features and a zero market offset so their form/pace/draw information
+  still contributes and the race-softmax group matches the real field. The full history
+  is still replayed to build the rolling feature state, so `minimumRaceDate` must stay
+  `null` when loading the dataset.
 * `Custom` uses walk-forward folds by default. Set **Validate only from** on the
   page to run a single split instead: each row is trained on every race before that
   date and validated once on races from that date onward (for example `2024-11-21`
@@ -192,34 +198,46 @@ live pipeline match the backtest:
 * Live betting skips races within five minutes of the off, US races, markets with a
   placed-bet record, partial/degenerate predictions and near-uniform probability
   vectors. `PlacedBet` provides idempotency and an audit record.
+* `Training:FeatureBlocks`, `TrainingOptions` and `BettingOptions` defaults are
+  pinned to `appsettings.json` by a unit test. `all` includes every block
+  (including `MarketMovementDetail`) and unknown block names are rejected instead
+  of silently disabling features.
 * Relevant configuration:
 
   ```json
   "Betting": {
+    "Bankroll": 100.0,
     "MaxKellyFraction": 0.10,
-    "CommissionRate": 0.02
+    "CommissionRate": 0.02,
+    "AllowAutomatedBetExecution": false,
+    "EnableSnapshotScheduler": false
   },
   "Training": {
     "ValidationFraction": 0.10,
     "DevFraction": 0.10,
     "TestFraction": 0.10,
-    "MinimumRaceDate": "1988-01-01",
-    "RequirePreOffPrice": false,
-    "KeepUnpricedRunners": true,
+    "MinimumRaceDate": "2017-01-01",
+    "RequirePreOffPrice": true,
+    "KeepUnpricedRunners": false,
     "Objective": "RaceSoftmax",
-    "AuxiliaryWinLossWeight": 0.2,
-    "AuxiliaryFinishLossWeight": 0.2,
-    "PairwiseLossWeight": 0.1,
+    "AuxiliaryWinLossWeight": 0.1,
+    "AuxiliaryFinishLossWeight": 0.1,
+    "AuxiliaryPlaceLossWeight": 0.1,
+    "PairwiseLossWeight": 0,
+    "SmoothMaxLossWeight": 0.005,
+    "FeatureBlocks": "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding",
     "UseMarketOffset": true,
     "MarketAnchorMinutes": 5,
     "UseFullDayMarketMovement": false,
+    "AllowFullDayMarketMovementAblation": false,
     "RecencyHalfLifeDays": 0,
-    "RaceBatchSize": 64,
+    "RaceBatchSize": 128,
     "Seed": 42,
-    "SeedCount": 3,
+    "SeedCount": 4,
     "EnsembleSize": 3,
-    "MarketBlindEnsembleMembers": 1,
-    "LightGbmEnsembleMember": true,
+    "EnsembleCombination": "Arithmetic",
+    "MarketBlindEnsembleMembers": 0,
+    "LightGbmEnsembleMember": false,
     "LightGbmIterations": 200,
     "RequireMarketEdge": true,
     "EnablePaceFeatures": true
@@ -301,9 +319,18 @@ runs those two strategies without the value cut-offs for comparison.
 
 Snapshot preparation runs as a background job. The simulator page polls it every
 two seconds and shows the current stage, elapsed time and, while queued, the job
-that is occupying the single background worker. Jobs of different kinds run one
-at a time, so a long backfill or training run delays preparation; cancel the
-blocking job from the Jobs page if it is not needed.
+that is occupying the training lane. The worker has two lanes: training jobs
+(`TrainAI`, `CustomTraining`, `SimulatorPrepare`) run one at a time on the
+training lane because TensorFlow shares a process-wide graph, while backfills,
+scrapes, Day Reports and market scans run on the general lane. A multi-hour
+training run therefore no longer blocks ingestion, and each lane still runs one
+job at a time; completed job history is capped at the most recent 200 entries.
+
+The Day Report also runs as a background job: the POST returns a waiting page
+that polls the Jobs status endpoint and opens the finished report automatically,
+so a slow Selenium scan no longer holds the HTTP request open. Rejecting or
+cancelling the job from the Jobs page aborts the scan at the next cancellation
+checkpoint.
 
 Snapshot preparation is bounded to avoid the full-history memory spike when a
 replica has to be retrained. It trains from the saved model's
@@ -335,7 +362,7 @@ cheapest speed-ups are:
 * Use the **Launch HorseRacingML (Release)** configuration in VS Code (or
   `dotnet run --configuration Release`). Debug builds make the feature-engineering and
   batch-building code in `HyperparameterTrainer` noticeably slower.
-* Raise `Training:RaceBatchSize` (default `64`) to `128` or `256`. The **Batch Size**
+* Raise `Training:RaceBatchSize` (default `128`) to `256`. The **Batch Size**
   column on the Custom page does not affect race-softmax training; `RaceBatchSize` does.
   Larger batches mean fewer TensorFlow calls per epoch.
 * Reduce the number of epochs or narrow the hyperparameter grid. Changing `Units` or
@@ -465,8 +492,8 @@ inference and the model-file contract are unchanged.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `Training:AuxiliaryWinLossWeight` | `0.2` | Pointwise sigmoid cross-entropy on the winner label. This complements the listwise race softmax with a per-runner signal and is used by `RaceSoftmax`. Set to `0` to disable. |
-| `Training:AuxiliaryFinishLossWeight` | `0.2` | Soft-label sigmoid cross-entropy against the normalised finishing position. The target is `(fieldSize - finishPos) / (fieldSize - 1)`, so the winner is `1` and the last finisher is `0`. Rows without a valid `FinishPos` are masked. Used by both objectives. Set to `0` to disable. |
+| `Training:AuxiliaryWinLossWeight` | `0.1` | Pointwise sigmoid cross-entropy on the winner label. This complements the listwise race softmax with a per-runner signal and is used by `RaceSoftmax`. Set to `0` to disable. |
+| `Training:AuxiliaryFinishLossWeight` | `0.1` | Soft-label sigmoid cross-entropy against the normalised finishing position. The target is `(fieldSize - finishPos) / (fieldSize - 1)`, so the winner is `1` and the last finisher is `0`. Rows without a valid `FinishPos` are masked. Used by both objectives. Set to `0` to disable. |
 
 Both weights are recorded in new model artifacts for provenance. They only affect
 training, so changing them requires a retrain but not a new feature schema. The finish
@@ -530,23 +557,23 @@ combined by averaging log probabilities and renormalising within each race, and
 persist a single seed. Set `Training:SeedCount` to at least `EnsembleSize` when you want
 the ensemble to average different seeds rather than different hyperparameter rows.
 
-`Training:MarketBlindEnsembleMembers` (default `1`) adds one form-only member per
-ensemble. The member shares the encoded feature matrix, but the trainer zeroes every
-market-derived column and disables the market offset; at inference the same mask is
-applied. It is skipped if its dev race log loss is more than 0.05 behind the best
-market-aware member.
+`Training:MarketBlindEnsembleMembers` (default `0`) adds one form-only member per
+ensemble for each configured member count. The member shares the encoded feature matrix,
+but the trainer zeroes every market-derived column and disables the market offset; at
+inference the same mask is applied. It is skipped if its dev race log loss is more than
+0.05 behind the best market-aware member.
 
-`Training:PairwiseLossWeight` (default `0.1`) adds a training-only winner-versus-field
+`Training:PairwiseLossWeight` (default `0`) adds a training-only winner-versus-field
 ranking term: the winner's logit is pushed above the mean loser logit. This targets top-1
-accuracy, which calibration alone cannot improve. Set it to `0` to reproduce the pure
-race-softmax objective.
+accuracy, which calibration alone cannot improve. Set it above `0` (for example `0.1`)
+to enable it; `0` reproduces the pure race-softmax objective.
 
 `Training:RecencyHalfLifeDays` (default `0` = all races equal) applies an exponential
-decay to older races. For a 2017+ market window, values around `1095` (3 years) or
-`1825` (5 years) are worth benchmarking; use the existing benchmark commands with the
-same split and seed before enabling it.
+decay to older races. Values around `1095` (3 years) or `1825` (5 years) are worth
+benchmarking; use the existing benchmark commands with the same split and seed before
+enabling it.
 
-`Training:LightGbmEnsembleMember` (default `true`) and `Training:LightGbmIterations`
+`Training:LightGbmEnsembleMember` (default `false`) and `Training:LightGbmIterations`
 (default `200`) train an optional ML.NET LightGBM LambdaRank member on the same feature
 matrix. The member is saved as a `.zip` next to the JSON artifact and is loaded by
 `TrainedModelRuntime` alongside the TensorFlow members; it is skipped if its dev race
@@ -613,8 +640,18 @@ expecting the default to change anything.
 Historical `MarketMove*` features now use opening -> anchor rather than the full-day
 `TouchedLowFraction`/`TouchedHighFraction`, because those touched prices can include
 observations from after the live decision time. `Training:UseFullDayMarketMovement`
-(default `false`) restores the old full-day series for a deliberate ablation; leave it
+(default `false`) restores the old full-day series for a deliberate ablation, but it is
+ignored unless `Training:AllowFullDayMarketMovementAblation` is also `true`; leave both
 off for a live-equivalent model.
+
+Rolling feature state is committed per `(RaceDate, ScheduledOff)` group, so races at the
+same scheduled off time cannot see each other's results. Untimed races are ordered after
+timed races on the same day and also only advance the state after the group finishes,
+matching the live state builder's strict `ScheduledOff < target off` cutoff. The BHA
+`Racecard` feature block filters snapshots and non-runner events to captures before the
+scheduled off and is rejected by the live runtime until a live capture path exists. The
+Betfair historical importer now evaluates range, traded volume and projected SP at the
+same T-N anchor cutoff as the market price.
 
 ## Run-style / pace features
 
@@ -765,17 +802,20 @@ retraining against the existing chronological split is a separate step.
 
 ## Feature blocks
 
-`Training:FeatureBlocks` selects the feature schema. The default schema is:
+`Training:FeatureBlocks` selects the feature schema. The default schema matches
+`appsettings.json`:
 
 ```json
 "Training": {
-  "FeatureBlocks": "Pace,TrainerForm,MarketMovement,WeatherBalance,RaceContext,FormContext,PriceData,TrackGeometry,DeepForm,Sectionals,Breeding,BeatenLengths"
+  "FeatureBlocks": "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding"
 }
 ```
 
 Set a comma-separated list to add or remove blocks. `None` disables every block and
-`all` enables every available block. Omitting the setting entirely uses the same default
-schema in code (`FeatureBlocks.Default`).
+`all` enables every available block (including `MarketMovementDetail`,
+`MarketLiquidity`, `Racecard` and `OverseasForm`). Unknown block names are rejected with
+an error instead of being silently ignored. Omitting the setting entirely uses the same
+default schema in code (`FeatureBlocks.Default`).
 
 The table lists every block; the default set is the JSON above.
 
@@ -1013,7 +1053,7 @@ dotnet run --project HorseRacingML -c Release -- --benchmark-lightgbm `
 ```
 
 The same LightGBM trainer is also available as an optional member of the persisted
-ensemble (`Training:LightGbmEnsembleMember`, default `true`). It is trained on the same
+ensemble (`Training:LightGbmEnsembleMember`, default `false`). It is trained on the same
 encoded matrix, added only when its dev race log loss is within 0.10 of the best MLP
 member, and its `.zip` model is stored beside the JSON artifact. The command above
 remains the isolated benchmark. `--max-races` is a fast smoke test: it starts the rolling
@@ -1344,7 +1384,13 @@ same data is needed before live `MarketMovement` drift features can be evaluated
 
 ### Market snapshot scheduler
 
-`Betting:EnableSnapshotScheduler` (default `false`) starts a background timer that runs
-the existing market scan every `SnapshotIntervalMinutes` between `SnapshotStartHour` and
-`SnapshotEndHour`. The scan records `RunnerFlow` snapshots but does not place bets. Enable
-it only when Betfair credentials and Chrome are configured.
+`Betting:EnableSnapshotScheduler` (default `false`) starts a background timer that
+queues the dedicated report-only `MarketSnapshot` job every `SnapshotIntervalMinutes`
+between `SnapshotStartHour` and `SnapshotEndHour`. The scan records `RunnerFlow`
+snapshots and reports value candidates but never clicks Betfair bet buttons.
+
+Real bet placement is a separate `AutomateBets` job path and additionally requires the
+explicit `Betting:AllowAutomatedBetExecution=true` opt-in (default `false`). Without it
+the job fails before opening the browser with a message explaining how to enable it.
+Enable bet execution only when you intend the app to place real money bets; enabling
+the snapshot scheduler alone never places bets.

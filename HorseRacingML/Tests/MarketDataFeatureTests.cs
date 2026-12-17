@@ -124,6 +124,42 @@ namespace HorseRacingML.Tests
             Assert.False(Convert.ToBoolean(runners[0]["BetfairProjectedSPMissing"]));
         }
 
+        [Fact]
+        public void FullDayMarketMovementRequiresExplicitAblationOptIn()
+        {
+            var blockedConfiguration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:HorseRacingDb"] =
+                        "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;",
+                    ["Training:UseFullDayMarketMovement"] = "true"
+                })
+                .Build();
+            Assert.False(new HyperparameterTrainer(blockedConfiguration).UseFullDayMarketMovement);
+
+            var allowedConfiguration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:HorseRacingDb"] =
+                        "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;",
+                    ["Training:UseFullDayMarketMovement"] = "true",
+                    ["Training:AllowFullDayMarketMovementAblation"] = "true"
+                })
+                .Build();
+            Assert.True(new HyperparameterTrainer(allowedConfiguration).UseFullDayMarketMovement);
+        }
+
+        [Fact]
+        public void RacecardBlockIsTrainingOnlyUntilLiveCaptureExists()
+        {
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled(
+                "RacecardWeightLbs",
+                FeatureBlocks.Racecard));
+            Assert.False(HyperparameterTrainer.IsLiveAvailableFeature("RacecardWeightLbs"));
+            Assert.False(HyperparameterTrainer.IsLiveAvailableFeature("RacecardHasSnapshot"));
+            Assert.False(HyperparameterTrainer.IsLiveAvailableFeature("RacecardGoingStick"));
+        }
+
         private static (object State, MethodInfo ProcessRace) CreateState(
             FeatureBlocks blocks,
             bool useFullDayMarketMovement = true)
@@ -137,6 +173,8 @@ namespace HorseRacingML.Tests
                     // full-day series. Live-equivalent training uses the T-N
                     // anchor instead.
                     ["Training:UseFullDayMarketMovement"] =
+                        useFullDayMarketMovement ? "true" : "false",
+                    ["Training:AllowFullDayMarketMovementAblation"] =
                         useFullDayMarketMovement ? "true" : "false",
                     ["Training:FeatureBlocks"] = FeatureBlockNames.Format(blocks)
                 })

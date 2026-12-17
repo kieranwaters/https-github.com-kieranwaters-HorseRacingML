@@ -51,9 +51,15 @@ namespace HorseRacingML.Scraping
             _preFilter = preFilter;
             _modelDirectory = ModelArtifactStore.ResolveDirectory(modelDirectory);
         }
-        public IReadOnlyList<RaceDayReport> ScrapeOpenRaceTabsForReport(IWebDriver driver)
+        public IReadOnlyList<RaceDayReport> ScrapeOpenRaceTabsForReport(
+            IWebDriver driver,
+            CancellationToken cancellationToken = default)
         {
-            var result = ScrapeOpenRaceTabsInternal(driver, executeBets: false, captureReport: true);
+            var result = ScrapeOpenRaceTabsInternal(
+                driver,
+                executeBets: false,
+                captureReport: true,
+                cancellationToken);
             PopulateWinnerProbabilities(result.Races);
             return result.Races;
         }
@@ -463,7 +469,11 @@ namespace HorseRacingML.Scraping
                 return null;
             }
         }
-        private BetfairScrapeResult ScrapeOpenRaceTabsInternal(IWebDriver driver, bool executeBets, bool captureReport)
+        private BetfairScrapeResult ScrapeOpenRaceTabsInternal(
+            IWebDriver driver,
+            bool executeBets,
+            bool captureReport,
+            CancellationToken cancellationToken = default)
         {
             var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(10)); // short explicit wait
             var handles = driver.WindowHandles.ToList(); // collect tab handles
@@ -489,6 +499,7 @@ namespace HorseRacingML.Scraping
 
             foreach (var handle in handles)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 driver.SwitchTo().Window(handle); // switch tab
                 Console.WriteLine($"Processing tab: {driver.Url}"); // log url
 
@@ -809,8 +820,10 @@ namespace HorseRacingML.Scraping
         return result;
     ";
 
-                    var elementData = (IDictionary<string, object>)js.ExecuteScript(runnerExtractionScript, row); // execute script
-                    string Get(string key) => elementData.TryGetValue(key, out var v) ? v?.ToString() ?? string.Empty : string.Empty; // helper
+                    var elementData = js.ExecuteScript(runnerExtractionScript, row) as IDictionary<string, object>; // execute script
+                    string Get(string key) => elementData is not null && elementData.TryGetValue(key, out var v)
+                        ? v?.ToString() ?? string.Empty
+                        : string.Empty; // helper
 
                     var runnerFlow = new RunnerFlow // create flow
                     {
@@ -1403,9 +1416,35 @@ namespace HorseRacingML.Scraping
             public List<RaceDayReport> Races { get; } = new();
         }
 
-        public IReadOnlyList<BetRecommendation> ScrapeOpenRaceTabs(IWebDriver driver)
+        /// <summary>
+        /// Report-only market scan: reads runners/prices, records RunnerFlow
+        /// snapshots and returns value recommendations without clicking any
+        /// Betfair bet buttons.
+        /// </summary>
+        public IReadOnlyList<BetRecommendation> ScanOpenRaceTabs(
+            IWebDriver driver,
+            CancellationToken cancellationToken = default)
         {
-            return ScrapeOpenRaceTabsInternal(driver, executeBets: true, captureReport: false).Recommendations;
+            return ScrapeOpenRaceTabsInternal(
+                driver,
+                executeBets: false,
+                captureReport: false,
+                cancellationToken).Recommendations;
+        }
+
+        /// <summary>
+        /// Destructive path: clicks Back-All on qualifying runners and records
+        /// placed bets. Callers must explicitly opt in before invoking this.
+        /// </summary>
+        public IReadOnlyList<BetRecommendation> PlaceBackBets(
+            IWebDriver driver,
+            CancellationToken cancellationToken = default)
+        {
+            return ScrapeOpenRaceTabsInternal(
+                driver,
+                executeBets: true,
+                captureReport: false,
+                cancellationToken).Recommendations;
         }
         private sealed class FeatureLookup
         {

@@ -56,7 +56,8 @@ namespace HorseRacingML.Configuration
 
         public float SmoothMaxScale { get; set; } = 1.0f;
 
-        public string? FeatureBlocks { get; set; }
+        public string? FeatureBlocks { get; set; } =
+            "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding";
 
         public bool UseMarketOffset { get; set; } = true;
 
@@ -72,13 +73,19 @@ namespace HorseRacingML.Configuration
 
         public bool UseFullDayMarketMovement { get; set; }
 
-        public double RecencyHalfLifeDays { get; set; } = 1825;
+        /// <summary>
+        /// Explicit opt-in for the leaky full-day touched-range ablation.
+        /// UseFullDayMarketMovement is ignored unless this is also true.
+        /// </summary>
+        public bool AllowFullDayMarketMovementAblation { get; set; }
 
-        public int RaceBatchSize { get; set; } = 64;
+        public double RecencyHalfLifeDays { get; set; }
+
+        public int RaceBatchSize { get; set; } = 128;
 
         public int Seed { get; set; } = 42;
 
-        public int SeedCount { get; set; } = 3;
+        public int SeedCount { get; set; } = 4;
 
         public int EnsembleSize { get; set; } = 3;
 
@@ -97,9 +104,9 @@ namespace HorseRacingML.Configuration
 
         public bool RequireMarketEdge { get; set; } = true;
 
-        public float L2WeightDecay { get; set; } = 0.0005f;
+        public float L2WeightDecay { get; set; } = 0.0015f;
 
-        public int EarlyStoppingPatience { get; set; } = 5;
+        public int EarlyStoppingPatience { get; set; } = 8;
 
         public int EvaluationFrequency { get; set; } = 1;
 
@@ -111,9 +118,9 @@ namespace HorseRacingML.Configuration
 
         public int MaxParallelTrials { get; set; } = 1;
 
-        public bool? EnablePaceFeatures { get; set; }
+        public bool? EnablePaceFeatures { get; set; } = true;
 
-        public string? ModelDirectory { get; set; }
+        public string? ModelDirectory { get; set; } = string.Empty;
 
         // Top-level (non-section) keys read by trainer/controller/simulator.
         public double WinRateAlpha { get; set; } = 1.0;
@@ -147,12 +154,19 @@ namespace HorseRacingML.Configuration
     {
         public decimal Bankroll { get; set; } = 100m;
 
-        public decimal? MaxKellyFraction { get; set; }
+        public decimal? MaxKellyFraction { get; set; } = 0.10m;
 
         [Range(0, 1)]
         public decimal CommissionRate { get; set; } = 0.02m;
 
         public bool EnableSnapshotScheduler { get; set; }
+
+        /// <summary>
+        /// Explicit opt-in required before any job may click Betfair back
+        /// buttons. Market snapshot scans never place bets regardless of this
+        /// setting.
+        /// </summary>
+        public bool AllowAutomatedBetExecution { get; set; }
 
         public int SnapshotIntervalMinutes { get; set; } = 10;
 

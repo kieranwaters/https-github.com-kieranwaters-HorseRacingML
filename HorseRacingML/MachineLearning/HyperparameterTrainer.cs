@@ -1,4 +1,4 @@
-﻿using HorseRacingML.Data;
+using HorseRacingML.Data;
 using HorseRacingML.Configuration;
 using HorseRacingML.Models;
 using HorseRacingML.Scraping;
@@ -81,19 +81,12 @@ namespace HorseRacingML.ML
         private readonly FeatureBlocks _featureBlocks;
         private readonly bool _enablePaceFeatures;
         private readonly string _modelDirectory;
-        private readonly bool _weatherEnabled;
-        private readonly int _weatherLookbackDays;
-        private readonly WeatherRepository? _weatherRepository;
-        private readonly OpenMeteoWeatherClient? _weatherClient;
-        private readonly RacingTvClient? _racingTvClient;
-        private readonly RacingTvRepository? _racingTvRepository;
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, DateTime> _pedigreeFetchAttempts = new();
+        private readonly LiveWeatherFeatureService _liveWeatherFeatures;
+        private readonly PedigreeLookupService _pedigreeLookups;
 
         private readonly object _liveStateLock = new();
         private FeatureEngineeringState? _liveState;
         private DateTime _liveStateBuiltUtc;
-        private readonly object _weatherFetchLock = new();
-        private DateTime _weatherFetchDisabledUntilUtc;
 
         public HyperparameterTrainer(
             IConfiguration configuration,
@@ -101,14 +94,9 @@ namespace HorseRacingML.ML
         {
             _connectionString = configuration.GetConnectionString("HorseRacingDb")
                 ?? throw new InvalidOperationException("Connection string 'HorseRacingDb' not found.");
-            _racingTvClient = racingTvClient;
-            _racingTvRepository = racingTvClient is null
-                ? null
-                : new RacingTvRepository(_connectionString);
             // Single source of defaults (see TrainingOptions): present keys
             // win, missing keys use the shipped appsettings.json values.
             var training = TrainingOptions.Bind(configuration);
-            var weather = WeatherOptions.Bind(configuration);
             _winRateAlpha = (float)training.WinRateAlpha;
             // A prior of alpha/beta = 1/9 is close to the base win rate. The
             // previous 1/2 prior made an unraced horse look like a 50% winner
@@ -136,7 +124,16 @@ namespace HorseRacingML.ML
             _seed = training.Seed;
             _recencyHalfLifeDays = Math.Max(0d, training.RecencyHalfLifeDays);
             _marketAnchorMinutes = Math.Clamp(training.MarketAnchorMinutes, 0, 24 * 60);
-            _useFullDayMarketMovement = training.UseFullDayMarketMovement;
+            _useFullDayMarketMovement = training.UseFullDayMarketMovement &&
+                                        training.AllowFullDayMarketMovementAblation;
+            if (training.UseFullDayMarketMovement &&
+                !training.AllowFullDayMarketMovementAblation)
+            {
+                Console.Error.WriteLine(
+                    "[training] Training:UseFullDayMarketMovement is an explicitly leaky ablation " +
+                    "and was ignored. Set Training:AllowFullDayMarketMovementAblation=true only " +
+                    "for a deliberate ablation.");
+            }
             // Controlled ablation switches. The default schema contains the
             // basic, movement, price, context, geometry, sectional and
             // breeding blocks; the remaining blocks can still be enabled
@@ -152,13 +149,8 @@ namespace HorseRacingML.ML
             _featureBlocks = featureBlocks;
             _enablePaceFeatures = featureBlocks.HasFlag(FeatureBlocks.Pace);
             _modelDirectory = ModelArtifactStore.ResolveDirectory(training.ModelDirectory);
-            _weatherEnabled = weather.Enabled;
-            _weatherLookbackDays = Math.Clamp(weather.LookbackDays, 15, 30);
-            if (_weatherEnabled)
-            {
-                _weatherRepository = new WeatherRepository(_connectionString);
-                _weatherClient = new OpenMeteoWeatherClient(configuration);
-            }
+            _liveWeatherFeatures = new LiveWeatherFeatureService(_connectionString, configuration);
+            _pedigreeLookups = new PedigreeLookupService(_connectionString, featureBlocks, racingTvClient);
         }
 
         internal string ModelDirectory => _modelDirectory;
@@ -179,106 +171,13 @@ namespace HorseRacingML.ML
 
         /// <summary>
         /// Last-resort pedigree lookup for a live runner that has no row in
-        /// HorsePedigree yet (typically a first-time starter). The Racing TV
-        /// horse search and profile endpoints are used, then the result is
-        /// persisted so the next prediction is a database hit. Failures are
-        /// non-fatal: the Breeding block falls back to neutral values.
+        /// HorsePedigree yet (typically a first-time starter). Delegates to
+        /// PedigreeLookupService so the live lookup/cache is a separate
+        /// collaborator.
         /// </summary>
         internal HorsePedigree? TryFetchPedigreeFromRacingTv(int horseId, string horseName)
-        {
-            if (!_featureBlocks.HasFlag(FeatureBlocks.Breeding) ||
-                _racingTvClient is null ||
-                _racingTvRepository is null ||
-                horseId <= 0 ||
-                string.IsNullOrWhiteSpace(horseName))
-            {
-                return null;
-            }
+            => _pedigreeLookups.TryFetchPedigreeFromRacingTv(horseId, horseName);
 
-            string normalizedName = FeatureText.NormalizeHorseName(horseName);
-            if (normalizedName.Length == 0)
-            {
-                return null;
-            }
-
-            // Do not hammer the source for the same unknown horse on every
-            // market scan. A missing profile is retried after a day.
-            if (_pedigreeFetchAttempts.TryGetValue(horseId, out var lastAttempt) &&
-                (DateTime.UtcNow - lastAttempt).TotalHours < 24)
-            {
-                return null;
-            }
-            _pedigreeFetchAttempts[horseId] = DateTime.UtcNow;
-
-            try
-            {
-                var search = _racingTvClient.SearchHorsesAsync(horseName).GetAwaiter().GetResult();
-                var hit = search?.Hits?
-                    .Where(candidate => candidate.Horse is not null)
-                    .FirstOrDefault(candidate =>
-                        FeatureText.NormalizeHorseName(candidate.Horse!.Name) == normalizedName);
-                if (hit?.Horse?.Slug is null)
-                {
-                    return null;
-                }
-
-                var profile = _racingTvClient
-                    .GetHorseProfileAsync(hit.Horse.Slug)
-                    .GetAwaiter()
-                    .GetResult();
-                var sourceHorse = profile?.Horse ?? hit.Horse;
-                if (sourceHorse is null ||
-                    (string.IsNullOrWhiteSpace(sourceHorse.SireName) &&
-                     string.IsNullOrWhiteSpace(sourceHorse.DamName)))
-                {
-                    return null;
-                }
-
-                var row = new HorsePedigree
-                {
-                    HorseId = horseId,
-                    SireName = CleanPedigreeName(sourceHorse.SireName),
-                    DamName = CleanPedigreeName(sourceHorse.DamName),
-                    DamSireName = CleanPedigreeName(sourceHorse.DamSireName),
-                    Sex = sourceHorse.Gender,
-                    Colour = sourceHorse.Colors is { Count: > 0 }
-                        ? string.Join("/", sourceHorse.Colors)
-                        : null,
-                    FoalingDate = sourceHorse.FoalingDate,
-                    SourceHorseId = sourceHorse.Id.HasValue &&
-                                    sourceHorse.Id.Value > 0 &&
-                                    sourceHorse.Id.Value <= int.MaxValue
-                        ? (int?)sourceHorse.Id.Value
-                        : null,
-                    SourceSlug = sourceHorse.Slug,
-                    Source = "RacingTV",
-                    FetchedUtc = DateTime.UtcNow
-                };
-                _racingTvRepository.UpsertHorsePedigree(new[] { row });
-                return row;
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"[breeding] Racing TV pedigree lookup failed for '{horseName}': {ex.Message}");
-                return null;
-            }
-        }
-
-        private static string? CleanPedigreeName(string? value)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                return null;
-            }
-
-            string cleaned = value.Trim();
-            int bracket = cleaned.IndexOf('(');
-            if (bracket > 0)
-            {
-                cleaned = cleaned[..bracket].Trim();
-            }
-            return cleaned.Length == 0 ? null : cleaned;
-        }
 
         internal static string NormalizeOffsetMode(string? mode)
         {
@@ -1173,77 +1072,6 @@ namespace HorseRacingML.ML
                 return totalExamples > 0 ? weightedLoss / totalExamples : 0;
             }
 
-            double ComputeBrier(float[] preds, float[] labels)
-            {
-                if (preds.Length == 0)
-                    return 0;
-
-                double sum = 0;
-                for (int i = 0; i < preds.Length; i++)
-                {
-                    double diff = preds[i] - labels[i];
-                    sum += diff * diff;
-                }
-                return sum / preds.Length;
-            }
-
-            double ComputeLogLoss(float[] preds, float[] labels)
-            {
-                if (preds.Length == 0)
-                {
-                    return 0;
-                }
-
-                double sum = 0;
-                for (int i = 0; i < preds.Length; i++)
-                {
-                    double p = Math.Clamp((double)preds[i], 1e-7, 1 - 1e-7);
-                    double y = labels[i];
-                    sum -= y * Math.Log(p) + (1 - y) * Math.Log(1 - p);
-                }
-
-                return sum / preds.Length;
-            }
-
-            static double FitTemperature(IReadOnlyList<float> predictions, IReadOnlyList<float> labels)
-            {
-                if (predictions.Count == 0 || predictions.Count != labels.Count)
-                {
-                    return 1.0;
-                }
-
-                double bestTemperature = 1.0;
-                double bestLoss = double.MaxValue;
-                for (double temperature = 0.25; temperature <= 4.0; temperature += 0.05)
-                {
-                    double loss = 0;
-                    for (int i = 0; i < predictions.Count; i++)
-                    {
-                        double p = Math.Clamp((double)predictions[i], 1e-7, 1 - 1e-7);
-                        double logit = Math.Log(p / (1 - p));
-                        double calibrated = Sigmoid(logit / temperature);
-                        calibrated = Math.Clamp(calibrated, 1e-7, 1 - 1e-7);
-                        double y = labels[i];
-                        loss -= y * Math.Log(calibrated) + (1 - y) * Math.Log(1 - calibrated);
-                    }
-
-                    if (loss < bestLoss)
-                    {
-                        bestLoss = loss;
-                        bestTemperature = temperature;
-                    }
-                }
-
-                return bestTemperature;
-            }
-
-            static double ApplyTemperature(float probability, double temperature)
-            {
-                double p = Math.Clamp((double)probability, 1e-7, 1 - 1e-7);
-                double logit = Math.Log(p / (1 - p));
-                return Sigmoid(logit / temperature);
-            }
-
             double trainLoss = 0;
             double valLoss = 0;
             double trainBrier = 0;
@@ -1335,7 +1163,7 @@ namespace HorseRacingML.ML
                     {
                         _ = ComputeDatasetMetrics(trainExamples, epochPredBuffer);
                         NormalizePerRace(epochPredBuffer, trainRaceIds);
-                        var epochLoss = ComputeLogLossScore(epochPredBuffer, trainLabels);
+                        var epochLoss = RaceSoftmaxCalibration.ComputeLogLossScore(epochPredBuffer, trainLabels);
                         var epochAcc = trainLabels.Length > 0 ? ComputeWinnerAccuracy(trainRaceIds, epochPredBuffer, trainLabels) : 0;
                         Console.WriteLine($"Epoch {epoch + 1}/{param.Epochs} - per-race loss: {epochLoss:F4} - winner acc: {epochAcc:F4}");
                     }
@@ -1344,7 +1172,7 @@ namespace HorseRacingML.ML
                     {
                         _ = ComputeDatasetMetrics(valExamples, valEpochPredBuffer);
                         NormalizePerRace(valEpochPredBuffer, valRaceIds);
-                        double epochValidationLoss = ComputeLogLossScore(valEpochPredBuffer, valLabels);
+                        double epochValidationLoss = RaceSoftmaxCalibration.ComputeLogLossScore(valEpochPredBuffer, valLabels);
 
                         if (double.IsFinite(epochValidationLoss) &&
                             (bestVariableValues is null || epochValidationLoss < bestValidationLoss - 1e-6))
@@ -1389,16 +1217,16 @@ namespace HorseRacingML.ML
                 validationTemperature = temperatureOverride.HasValue
                     ? temperatureOverride.Value
                     : (valPreds.Length > 0 && valLabels.Length == valPreds.Length
-                        ? FitTemperaturePerRace(valPreds, valLabels, valRaceIds)
+                        ? RaceSoftmaxCalibration.FitTemperaturePerRace(valPreds, valLabels, valRaceIds)
                         : 1.0);
 
-                ApplyTemperaturePerRace(valPreds, valRaceIds, validationTemperature);
-                ApplyTemperaturePerRace(trainPreds, trainRaceIds, validationTemperature);
+                RaceSoftmaxCalibration.ApplyTemperaturePerRace(valPreds, valRaceIds, validationTemperature);
+                RaceSoftmaxCalibration.ApplyTemperaturePerRace(trainPreds, trainRaceIds, validationTemperature);
 
-                trainLoss = ComputeLogLossScore(trainPreds, trainLabels);
-                trainBrier = ComputeBrierScore(trainPreds, trainLabels);
-                valLoss = ComputeLogLossScore(valPreds, valLabels);
-                valBrier = ComputeBrierScore(valPreds, valLabels);
+                trainLoss = RaceSoftmaxCalibration.ComputeLogLossScore(trainPreds, trainLabels);
+                trainBrier = RaceSoftmaxCalibration.ComputeBrierScore(trainPreds, trainLabels);
+                valLoss = RaceSoftmaxCalibration.ComputeLogLossScore(valPreds, valLabels);
+                valBrier = RaceSoftmaxCalibration.ComputeBrierScore(valPreds, valLabels);
 
                 trainAcc = trainPreds.Length > 0 ? ComputeWinnerAccuracy(trainRaceIds, trainPreds, trainLabels) : 0;
                 valAcc = valPreds.Length > 0 ? ComputeWinnerAccuracy(valRaceIds, valPreds, valLabels) : 0;

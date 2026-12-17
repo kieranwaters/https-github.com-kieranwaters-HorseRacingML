@@ -147,7 +147,7 @@ namespace HorseRacingML.ML
                         case byte b:
                             result = b;
                             return true;
-                        case ushort us when us <= int.MaxValue:
+                        case ushort us:
                             result = us;
                             return true;
                         case uint ui when ui <= int.MaxValue:
@@ -337,7 +337,9 @@ namespace HorseRacingML.ML
                 int? finishPosition = null,
                 int fieldSize = 0,
                 decimal? betfairSp = null,
-                decimal? betfairLastTradedPrice = null)
+                decimal? betfairLastTradedPrice = null,
+                bool hasPriorOverseasForm = false,
+                int domesticCareerStarts = 0)
             {
                 RaceId = raceId;
                 Features = features;
@@ -347,6 +349,8 @@ namespace HorseRacingML.ML
                 StartingPriceDecimal = startingPriceDecimal;
                 BetfairSp = betfairSp;
                 BetfairLastTradedPrice = betfairLastTradedPrice;
+                HasPriorOverseasForm = hasPriorOverseasForm;
+                DomesticCareerStarts = domesticCareerStarts;
                 MarketLogit = marketLogit;
                 HasMarketPrice = hasMarketPrice;
                 MarketProbability = marketProbability;
@@ -432,6 +436,17 @@ namespace HorseRacingML.ML
             /// full-field metrics that include missing-market runners.
             /// </summary>
             public bool HasMarketPrice { get; }
+            /// <summary>
+            /// True when at least one imported overseas past-performance run
+            /// existed strictly before this race. Used only for subset
+            /// evaluation, never as a model feature by itself.
+            /// </summary>
+            public bool HasPriorOverseasForm { get; }
+            /// <summary>
+            /// Number of prior UK/Irish starts in the rolling feature history
+            /// before this race. Used to evaluate sparse-history subsets.
+            /// </summary>
+            public int DomesticCareerStarts { get; }
         }
 
         private sealed class DatasetFeatureMetadata
@@ -1267,6 +1282,15 @@ namespace HorseRacingML.ML
                 return false;
             }
 
+            // BHA racecard snapshots are only point-in-time safe when captured
+            // before the off; the live upcoming-row builder does not consume
+            // RacecardSnapshot columns yet. Keep models trained with the
+            // Racecard block out of live scoring until that live path exists.
+            if (key.StartsWith("Racecard", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             // Overseas form is loaded from the imported OverseasRunnerResult
             // history for both historical and live UK/Irish races.
             if (key.StartsWith("Overseas", StringComparison.OrdinalIgnoreCase))
@@ -1514,6 +1538,18 @@ namespace HorseRacingML.ML
                 float marketLogit = marketProbabilities[i] > 0f
                     ? (float)Math.Log(marketProbabilities[i] / (1f - marketProbabilities[i]))
                     : 0f;
+                bool hasPriorOverseasForm = row.TryGetValue("OverseasHasHistory", out var overseasFlag) &&
+                    overseasFlag is not null &&
+                    (overseasFlag is bool overseasBool
+                        ? overseasBool
+                        : PreparedDataset.TryConvertToInt32(overseasFlag, out var overseasInt) && overseasInt != 0);
+                int domesticCareerStarts = 0;
+                if (row.TryGetValue("CareerStarts", out var careerStartsValue) &&
+                    careerStartsValue is not null &&
+                    PreparedDataset.TryConvertToInt32(careerStartsValue, out var parsedCareerStarts))
+                {
+                    domesticCareerStarts = Math.Max(0, parsedCareerStarts);
+                }
 
                 runners.Add(new RunnerExample(
                     preparedRace.RaceId,
@@ -1529,7 +1565,9 @@ namespace HorseRacingML.ML
                     finishPosition,
                     fieldSize,
                     betfairSp,
-                    betfairLastTraded));
+                    betfairLastTraded,
+                    hasPriorOverseasForm,
+                    domesticCareerStarts));
             }
 
             DateTime raceDate = preparedRace.Rows.Count > 0 &&
