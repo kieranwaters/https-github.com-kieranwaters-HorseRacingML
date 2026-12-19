@@ -55,12 +55,21 @@ BEGIN
         HeldUp        BIT          NOT NULL,
         Keen          BIT          NOT NULL,
         SlowStart     BIT          NOT NULL,
+        TroubleInRunning BIT       NOT NULL CONSTRAINT DF_RunnerRunStyle_TroubleInRunning DEFAULT 0,
+        JumpError     BIT          NOT NULL CONSTRAINT DF_RunnerRunStyle_JumpError DEFAULT 0,
         Version       TINYINT      NOT NULL,
         ClassifiedUtc DATETIME2(0) NOT NULL CONSTRAINT DF_RunnerRunStyle_ClassifiedUtc DEFAULT SYSUTCDATETIME(),
         CONSTRAINT PK_RunnerRunStyle PRIMARY KEY (RaceId, HorseId),
         CONSTRAINT CK_RunnerRunStyle_EarlyPosition CHECK (EarlyPosition BETWEEN 0 AND 5)
     );
-END;", null, transaction, 120);
+END;
+
+IF COL_LENGTH(N'dbo.RunnerRunStyle', N'TroubleInRunning') IS NULL
+    ALTER TABLE dbo.RunnerRunStyle ADD TroubleInRunning BIT NOT NULL
+        CONSTRAINT DF_RunnerRunStyle_TroubleInRunning DEFAULT 0;
+IF COL_LENGTH(N'dbo.RunnerRunStyle', N'JumpError') IS NULL
+    ALTER TABLE dbo.RunnerRunStyle ADD JumpError BIT NOT NULL
+        CONSTRAINT DF_RunnerRunStyle_JumpError DEFAULT 0;", null, transaction, 120);
 
             // Only cache outside a transaction: if the caller's transaction
             // rolls back, the CREATE TABLE rolls back with it and a cached
@@ -105,6 +114,8 @@ END;", null, transaction, 120);
             table.Columns.Add("HeldUp", typeof(bool));
             table.Columns.Add("Keen", typeof(bool));
             table.Columns.Add("SlowStart", typeof(bool));
+            table.Columns.Add("TroubleInRunning", typeof(bool));
+            table.Columns.Add("JumpError", typeof(bool));
             table.Columns.Add("Version", typeof(byte));
 
             foreach (var record in records)
@@ -117,6 +128,8 @@ END;", null, transaction, 120);
                     info.HeldUp,
                     info.Keen,
                     info.SlowStart,
+                    info.TroubleInRunning,
+                    info.JumpError,
                     RunStyleParser.Version);
             }
 
@@ -132,6 +145,8 @@ CREATE TABLE #RunStyleStage
     HeldUp        BIT     NOT NULL,
     Keen          BIT     NOT NULL,
     SlowStart     BIT     NOT NULL,
+    TroubleInRunning BIT  NOT NULL,
+    JumpError     BIT     NOT NULL,
     Version       TINYINT NOT NULL
 );", null, transaction, 600);
 
@@ -152,7 +167,7 @@ CREATE TABLE #RunStyleStage
 
             connection.Execute(@"
 MERGE dbo.RunnerRunStyle AS target
-USING (SELECT RaceId, HorseId, EarlyPosition, HeldUp, Keen, SlowStart, Version
+USING (SELECT RaceId, HorseId, EarlyPosition, HeldUp, Keen, SlowStart, TroubleInRunning, JumpError, Version
        FROM #RunStyleStage) AS source
 ON target.RaceId = source.RaceId AND target.HorseId = source.HorseId
 WHEN MATCHED AND target.Version < source.Version THEN
@@ -161,12 +176,14 @@ WHEN MATCHED AND target.Version < source.Version THEN
         HeldUp = source.HeldUp,
         Keen = source.Keen,
         SlowStart = source.SlowStart,
+        TroubleInRunning = source.TroubleInRunning,
+        JumpError = source.JumpError,
         Version = source.Version,
         ClassifiedUtc = SYSUTCDATETIME()
 WHEN NOT MATCHED THEN
-    INSERT (RaceId, HorseId, EarlyPosition, HeldUp, Keen, SlowStart, Version)
+    INSERT (RaceId, HorseId, EarlyPosition, HeldUp, Keen, SlowStart, TroubleInRunning, JumpError, Version)
     VALUES (source.RaceId, source.HorseId, source.EarlyPosition, source.HeldUp,
-            source.Keen, source.SlowStart, source.Version);
+            source.Keen, source.SlowStart, source.TroubleInRunning, source.JumpError, source.Version);
 
 DROP TABLE #RunStyleStage;", null, transaction, 600);
 

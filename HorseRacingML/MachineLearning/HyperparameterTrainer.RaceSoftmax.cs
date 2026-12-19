@@ -82,6 +82,13 @@ namespace HorseRacingML.ML
             bool useLogProbOffset = string.Equals(marketOffsetMode, "LogProb", StringComparison.OrdinalIgnoreCase);
 
             int featureCount = dataset.FeatureCount;
+            int fmDimension = _fmDimension;
+            if (persistWeights && fmDimension > 0)
+            {
+                throw new NotSupportedException(
+                    "Training:FmDimension > 0 is benchmark-only until the FM embedding " +
+                    "table is persisted and scored by TrainedModelRuntime.");
+            }
             int[]? featureIndices = dataset.FeatureIndices;
             bool[]? marketFeatureMask = null;
             if (marketBlind)
@@ -206,6 +213,55 @@ namespace HorseRacingML.ML
             var bOut = tf.Variable(tf.zeros(1), name: "bOut");
             var marketOffsetScale = tf.Variable(tf.constant(1f), name: "marketOffsetScale");
 
+            // Factorization-machine second-order interaction term (DeepFM-style
+            // cross component). Each encoded feature dimension gets a k-wide
+            // latent vector V; the pairwise interaction sum is computed in O(n*k)
+            // as 0.5 * sum_k [(xV)^2 - (x^2)(V^2)]. Anti-overfitting controls:
+            //  - optional categorical/one-hot-only input mask (dense standardised
+            //    fields otherwise create ~900x900 noise products per row);
+            //  - zero-initialised learnable gate so epoch 0 equals the baseline
+            //    and the FM term only grows if it reduces the loss;
+            //  - feature dropout on the training branch only;
+            //  - dedicated L2 penalty on the embedding table and a reduced
+            //    gradient scale for the embedding update.
+            ResourceVariable? fmEmbedding = null;
+            Tensor? fmTrainInteraction = null;
+            Tensor? fmInferenceInteraction = null;
+            if (fmDimension > 0)
+            {
+                var embeddingVar = tf.Variable(
+                    tf.random.normal((featureCount, fmDimension), stddev: 0.01f),
+                    name: "fmEmbedding");
+                var gateVar = tf.Variable(tf.zeros(1), name: "fmGate");
+                fmEmbedding = embeddingVar;
+                Tensor fmInput = x;
+                int fmActiveDims = featureCount;
+                if (_fmCategoricalOnly)
+                {
+                    var categoricalMask = BuildFmCategoricalMask(dataset);
+                    fmActiveDims = categoricalMask.Count(value => value > 0f);
+                    fmInput = x * tf.constant(categoricalMask, dtype: tf.float32);
+                }
+                Tensor fmTrainInput = fmInput;
+                if (_fmDropout > 0f)
+                {
+                    fmTrainInput = tf.nn.dropout(fmInput, rate: _fmDropout);
+                }
+                Tensor FmInteraction(Tensor input)
+                {
+                    var fmSum = tf.matmul(input, embeddingVar);
+                    var fmSumSq = tf.matmul(tf.square(input), tf.square(embeddingVar));
+                    return gateVar * (tf.constant(0.5f) *
+                        tf.reduce_sum(tf.square(fmSum) - fmSumSq, axis: new[] { 1 }));
+                }
+                fmTrainInteraction = FmInteraction(fmTrainInput);
+                fmInferenceInteraction = FmInteraction(fmInput);
+                Console.WriteLine(
+                    $"[fm] factorization-machine interaction layer enabled: dimension {fmDimension}, " +
+                    $"categorical-only {_fmCategoricalOnly} ({fmActiveDims}/{featureCount} active dims), " +
+                    $"gate init 0, L2 {_fmL2WeightDecay}, dropout {_fmDropout}, lr scale {_fmLearningRateScale}");
+            }
+
             // Auxiliary multi-task heads. They share the trunk but have their
             // own scalar output weights, so the main softmax head keeps its
             // inference contract (one logit per runner). Both heads are
@@ -265,6 +321,11 @@ namespace HorseRacingML.ML
 
             var flatLogits = tf.reshape(tf.matmul(hidden, wOut) + bOut, new object[] { -1 });
             var inferenceFlatLogits = tf.reshape(tf.matmul(inferenceHidden, wOut) + bOut, new object[] { -1 });
+            if (fmTrainInteraction is not null)
+            {
+                flatLogits = flatLogits + fmTrainInteraction;
+                inferenceFlatLogits = inferenceFlatLogits + fmInferenceInteraction!;
+            }
             if (useMarketOffset)
             {
                 flatLogits = flatLogits + marketOffsetScale * market;
@@ -446,7 +507,35 @@ namespace HorseRacingML.ML
             {
                 totalLoss = totalLoss + (_smoothMaxLossWeight * smoothMaxLoss);
             }
-            var optimizer = tf.train.AdamOptimizer((float)param.LearningRate).minimize(totalLoss);
+            if (fmEmbedding is not null && _fmL2WeightDecay > 0f)
+            {
+                totalLoss = totalLoss +
+                    (tf.reduce_sum(tf.square(fmEmbedding)) * tf.constant(_fmL2WeightDecay));
+            }
+
+            var optimizer = tf.train.AdamOptimizer((float)param.LearningRate);
+            Operation trainOperation;
+            if (fmEmbedding is not null && Math.Abs(_fmLearningRateScale - 1f) > 1e-6f)
+            {
+                var gradsAndVars = optimizer.compute_gradients(totalLoss).ToList();
+                var scaledGrads = new List<Tuple<Tensor, Tensorflow.IVariableV1>>(gradsAndVars.Count);
+                foreach (var pair in gradsAndVars)
+                {
+                    Tensor gradient = pair.Item1;
+                    var variable = pair.Item2;
+                    if (variable is ResourceVariable resource &&
+                        ReferenceEquals(resource, fmEmbedding))
+                    {
+                        gradient = gradient * tf.constant(_fmLearningRateScale);
+                    }
+                    scaledGrads.Add(Tuple.Create(gradient, variable));
+                }
+                trainOperation = optimizer.apply_gradients(scaledGrads.ToArray());
+            }
+            else
+            {
+                trainOperation = optimizer.minimize(totalLoss);
+            }
 
             var trainableVariables = tf.trainable_variables();
             using var sess = tf.Session(graph);
@@ -600,7 +689,7 @@ namespace HorseRacingML.ML
 
                         var runStarted = Stopwatch.StartNew();
                         sess.run(
-                            optimizer,
+                            trainOperation,
                             new FeedItem(x, np.array(batch.Features, dtype: tf.float32)),
                             new FeedItem(y, np.array(batch.Labels, dtype: tf.float32)),
                             new FeedItem(market, np.array(batch.MarketOffsets, dtype: tf.float32)),
@@ -888,6 +977,30 @@ namespace HorseRacingML.ML
                 EpochCheckpoints = checkpoints.AsReadOnly(),
                 Model = model
             };
+        }
+
+        /// <summary>
+        /// Float mask selecting the categorical/one-hot dimensions of the
+        /// encoded schema (feature keys that have a StringMaps entry), so the
+        /// FM layer only forms interactions among sparse categorical fields.
+        /// </summary>
+        private static float[] BuildFmCategoricalMask(TrainingDataset dataset)
+        {
+            var mask = new float[dataset.FeatureCount];
+            int offset = 0;
+            foreach (var key in dataset.FeatureKeys)
+            {
+                int dimension = dataset.FeatureDimensions.TryGetValue(key, out var dim) ? dim : 0;
+                if (dataset.StringMaps.ContainsKey(key))
+                {
+                    for (int j = 0; j < dimension && offset + j < mask.Length; j++)
+                    {
+                        mask[offset + j] = 1f;
+                    }
+                }
+                offset += dimension;
+            }
+            return mask;
         }
 
         private static void ComputeNormalization(

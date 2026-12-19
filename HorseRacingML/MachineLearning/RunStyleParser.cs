@@ -23,15 +23,22 @@ namespace HorseRacingML.ML
     /// Parsed run-style information for one past run. Position and the
     /// hold-up/keen/slow-start flags are kept separate because "held up in
     /// touch" and "held up in rear" are different positions but the same
-    /// tactical style.
+    /// tactical style. Trouble/jump-error flags record in-running interference
+    /// or jumping mistakes from the same comment, and <see cref="HasComment"/>
+    /// distinguishes a classified comment from a missing one so trouble rates
+    /// can use a real denominator.
     /// </summary>
     public readonly record struct RunStyleInfo(
         EarlyPosition Position,
         bool HeldUp,
         bool Keen,
-        bool SlowStart)
+        bool SlowStart,
+        bool TroubleInRunning = false,
+        bool JumpError = false,
+        bool HasComment = false)
     {
-        public static RunStyleInfo Unknown => new(EarlyPosition.Unknown, false, false, false);
+        public static RunStyleInfo Unknown =>
+            new(EarlyPosition.Unknown, false, false, false, false, false, false);
 
         public bool HasPosition => Position != EarlyPosition.Unknown;
 
@@ -56,13 +63,15 @@ namespace HorseRacingML.ML
     /// and formulaic, so a rule set is more auditable than a model and can be
     /// versioned with <see cref="Version"/> when the rules change.
     ///
-    /// The parser only reads the early-position clause. It deliberately ignores
-    /// outcome words such as "weakened", "headway", "ran on" or "no extra"; those
-    /// describe what happened later in the same race and would leak the result.
+    /// The parser reads the comment for early position, running-style flags and
+    /// in-running trouble / jumping errors. Outcome assessments such as
+    /// "weakened", "no extra" or "outpaced" are deliberately ignored; trouble
+    /// flags are post-race information and only enter the model through prior
+    /// runs in the rolling history, never the runner's own race.
     /// </summary>
     public static class RunStyleParser
     {
-        public const byte Version = 1;
+        public const byte Version = 2;
 
         private const RegexOptions Options =
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
@@ -124,6 +133,18 @@ namespace HorseRacingML.ML
         private static readonly Regex SlowStart =
             new(@"\b(?:slowly\s+away|dwelt|missed\s+break|awkwardly\s+away|steadied\s+start|reared|left\s+at\s+start|very\s+slowly|slowly\s+into\s+stride)\b", Options);
 
+        private static readonly Regex NoTroublePhrase =
+            new(@"\b(?:no|without)\s+(?:any\s+)?trouble\b", Options);
+
+        private static readonly Regex TroubleInRunningPattern =
+            new(@"\b(?:hampered|short\s+of\s+room|no\s+room|not\s+much\s+room|denied\s+(?:a\s+)?(?:clear\s+)?run|checked(?:\s+up)?|blocked(?:\s+off)?|boxed\s+in|impeded|interfered\s+with|squeezed\s+(?:up|out|for\s+room)|tightened(?:\s+up)?|jostled|shuffled\s+back|stumbled|bumped|carried\s+(?:left|right|wide)|met\s+(?:some\s+|minor\s+|bad\s+)?trouble|trouble\s+in\s+running)\b", Options);
+
+        private static readonly Regex NoMistakePhrase =
+            new(@"\b(?:no|without)\s+(?:a\s+|any\s+)?mistakes?\b", Options);
+
+        private static readonly Regex JumpErrorPattern =
+            new(@"\b(?:blundered|pecked(?:\s+on\s+landing)?|mistakes?|bad\s+jump|poor\s+jump|awkward\s+jump|not\s+fluent|jumped\s+(?:left|right|slowly|awkwardly|wildly)|hit\s+(?:the\s+)?(?:\d+(?:st|nd|rd|th)?|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|final|penultimate)|(?:hurdle|fence)))\b", Options);
+
         public static RunStyleInfo Parse(string? comment)
         {
             if (string.IsNullOrWhiteSpace(comment))
@@ -144,6 +165,13 @@ namespace HorseRacingML.ML
             bool heldUp = HeldUp.IsMatch(text);
             bool keen = Keen.IsMatch(keenText);
             bool slowStart = SlowStart.IsMatch(text);
+            var troubleText = NoTroublePhrase.Replace(text, " ");
+            bool trouble = TroubleInRunningPattern.IsMatch(troubleText);
+            var jumpText = NoMistakePhrase.Replace(text, " ");
+            bool jumpError = JumpErrorPattern.IsMatch(jumpText);
+
+            RunStyleInfo Classified(EarlyPosition position) =>
+                new(position, heldUp, keen, slowStart, trouble, jumpError, HasComment: true);
 
             // "Led in start" / "had to be led" describe the preliminaries, not
             // the race. Remove them before looking for a front-running clause.
@@ -164,7 +192,7 @@ namespace HorseRacingML.ML
                     // but this guards against the occasional exception.
                     if (!LateLed.IsMatch(clause))
                     {
-                        return new RunStyleInfo(EarlyPosition.Led, heldUp, keen, slowStart);
+                        return Classified(EarlyPosition.Led);
                     }
 
                     continue;
@@ -172,36 +200,36 @@ namespace HorseRacingML.ML
 
                 if (Pressed.IsMatch(clause))
                 {
-                    return new RunStyleInfo(EarlyPosition.Pressed, heldUp, keen, slowStart);
+                    return Classified(EarlyPosition.Pressed);
                 }
 
                 if (Chased.IsMatch(clause))
                 {
-                    return new RunStyleInfo(EarlyPosition.Chased, heldUp, keen, slowStart);
+                    return Classified(EarlyPosition.Chased);
                 }
 
                 if (RearStrong.IsMatch(clause))
                 {
-                    return new RunStyleInfo(EarlyPosition.Rear, heldUp, keen, slowStart);
+                    return Classified(EarlyPosition.Rear);
                 }
 
                 if (Midfield.IsMatch(clause))
                 {
-                    return new RunStyleInfo(EarlyPosition.Midfield, heldUp, keen, slowStart);
+                    return Classified(EarlyPosition.Midfield);
                 }
 
                 if (HeldUp.IsMatch(clause))
                 {
-                    return new RunStyleInfo(EarlyPosition.Rear, heldUp, keen, slowStart);
+                    return Classified(EarlyPosition.Rear);
                 }
 
                 if (Rear.IsMatch(clause))
                 {
-                    return new RunStyleInfo(EarlyPosition.Rear, heldUp, keen, slowStart);
+                    return Classified(EarlyPosition.Rear);
                 }
             }
 
-            return new RunStyleInfo(EarlyPosition.Unknown, heldUp, keen, slowStart);
+            return Classified(EarlyPosition.Unknown);
         }
 
         private static string Normalize(string comment)

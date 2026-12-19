@@ -38,6 +38,11 @@ namespace HorseRacingML.ML
         private const float RearPrior = 0.16f;
         private const float KeenPrior = 0.06f;
         private const float SlowStartPrior = 0.05f;
+        private const float TroublePriorRate = 0.05f;
+        private const float JumpErrorPriorRate = 0.03f;
+        private const float HardLuckPriorRate = 0.02f;
+        private const int TroublePriorStarts = 3;
+        private static readonly int[] TroubleWindows = { 5, 10 };
         private const float FrontRunnerThreshold = 0.40f;
         private const float ProminentRunnerThreshold = 0.50f;
         // Normalised finish position runs from 0 (last) to 1 (winner), so 0.5
@@ -773,6 +778,8 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                 "HeldUp",
                 "Keen",
                 "SlowStart",
+                "RunStyleTroubleInRunning",
+                "RunStyleJumpError",
                 "CurrentSectionalCount",
                 "CurrentSectionalLast1FSeconds",
                 "CurrentSectionalLast2FSeconds",
@@ -976,6 +983,8 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                                    rs.HeldUp,
                                    rs.Keen,
                                    rs.SlowStart,
+                                   rs.TroubleInRunning AS RunStyleTroubleInRunning,
+                                   rs.JumpError AS RunStyleJumpError,
                                    {sectionalSelect},
                                    {pedigreeSelect},
                                    {raceWeatherSelect},
@@ -1348,6 +1357,8 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                                    rs.HeldUp,
                                    rs.Keen,
                                    rs.SlowStart,
+                                   rs.TroubleInRunning AS RunStyleTroubleInRunning,
+                                   rs.JumpError AS RunStyleJumpError,
                                    {sectionalSelect},
                                    {pedigreeSelect},
                                    {raceWeatherSelect},

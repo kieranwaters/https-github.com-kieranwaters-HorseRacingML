@@ -604,7 +604,8 @@ namespace HorseRacingML.ML
             "CurrentSectionalPaceStyle", "CurrentSectionalFinishSpeedPct",
             "CurrentSectionalTimeIndexScore", "CurrentSectionalMeetingAverageTimeIndex",
             "CurrentSectionalWinTimeVsPar", "SireName", "DamName", "DamSireName",
-            "SourceHorseId", "SourceSlug"
+            "SourceHorseId", "SourceSlug",
+            "RunStyleTroubleInRunning", "RunStyleJumpError"
         };
 
         private sealed class FeatureAccumulator
@@ -735,7 +736,8 @@ namespace HorseRacingML.ML
             bool marketBlind,
             FeatureBlocks featureBlocks)
         {
-            bool enablePaceFeatures = featureBlocks.HasFlag(FeatureBlocks.Pace);
+            bool enablePaceFeatures = featureBlocks.HasFlag(FeatureBlocks.Pace) ||
+                                      featureBlocks.HasFlag(FeatureBlocks.PaceScenario);
             featureDims["HasLastWin"] = 1;
 
             featureDims["TimeOfDaySin"] = 1;
@@ -965,6 +967,14 @@ namespace HorseRacingML.ML
             {
                 AddFixedDimensions(featureDims, FeatureBlockCatalog.OverseasForm);
             }
+            if (featureBlocks.HasFlag(FeatureBlocks.PaceScenario))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.PaceScenario);
+            }
+            if (featureBlocks.HasFlag(FeatureBlocks.TroubleInRunning))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.TroubleInRunning);
+            }
         }
 
         private static void AddFixedDimensions(
@@ -1110,6 +1120,16 @@ namespace HorseRacingML.ML
                 return featureBlocks.HasFlag(FeatureBlocks.OverseasForm);
             }
 
+            if (key.StartsWith("PaceScenario", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.PaceScenario);
+            }
+
+            if (key.StartsWith("Trouble", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.TroubleInRunning);
+            }
+
             return IsLiveAvailableFeature(key);
         }
 
@@ -1186,6 +1206,8 @@ namespace HorseRacingML.ML
                 FeatureBlocks.BeatenLengths => key.StartsWith("BeatenLengths", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.Racecard => key.StartsWith("Racecard", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.OverseasForm => key.StartsWith("Overseas", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.PaceScenario => key.StartsWith("PaceScenario", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.TroubleInRunning => key.StartsWith("Trouble", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.MarketMovementDetail => false,
                 _ => false
             };

@@ -857,9 +857,7 @@ namespace HorseRacingML.ML
                         }
                         int horseId = PreparedDataset.GetRequiredInt32(row, "HorseId");
                         DateTime date = row["RaceDate"] is DateTime raceDateValue ? raceDateValue : default;
-                        var paceInfo = _trainer.EnablePaceFeatures
-                            ? ReadRunStyleInfo(row)
-                            : RunStyleInfo.Unknown;
+                        var paceInfo = ReadRunStyleInfo(row);
                         if (TryGetTimeOfDay(row, out var timeOfDay))
                         {
                             float minutes = (float)timeOfDay.TotalMinutes;
@@ -1218,6 +1216,7 @@ namespace HorseRacingML.ML
                                 row["LastRunStyleKnown"] = history.Count > 0 &&
                                                            history[^1].RunStyle.HasPosition;
                             }
+                            AddRollingTroubleFeatures(row, history);
 
                             bool marketMissingForDisagreement = row.TryGetValue("MarketProbMissing", out var marketMissingValue) &&
                                                                 marketMissingValue is bool marketMissingFlag &&
@@ -1930,6 +1929,7 @@ namespace HorseRacingML.ML
                 {
                     AddFieldFormFeatures(rows);
                     AddPaceFieldFeatures(rows);
+                    AddPaceScenarioFeatures(rows);
                 }
 
                 AddRankRelative(rows, "WinRateLast5", "WinRateLast5RankRelative");
@@ -2089,6 +2089,70 @@ namespace HorseRacingML.ML
                     rows[i]["IsLoneFrontRunner"] = ownKnown &&
                                                    ownFront >= FrontRunnerThreshold &&
                                                    frontCount == 1;
+                }
+            }
+
+            /// <summary>
+            /// Explicit interactions between a runner's own pace profile and
+            /// the projected race shape. An MLP can represent products of its
+            /// inputs only indirectly; giving it the pace-fit products directly
+            /// makes lone-speed, contested-lead and closer-in-a-fast-race
+            /// scenarios easier to learn. All inputs come from prior runs plus
+            /// pre-race field/draw/distance context, and runners with no pace
+            /// history receive the neutral zero vector.
+            /// </summary>
+            private static void AddPaceScenarioFeatures(List<Dictionary<string, object?>> rows)
+            {
+                foreach (var row in rows)
+                {
+                    bool ownKnown = RowFloat(row, "PaceStartsLast5") > 0f;
+                    if (!ownKnown)
+                    {
+                        row["PaceScenarioFrontRunLoneSpeed"] = 0f;
+                        row["PaceScenarioFrontRunContested"] = 0f;
+                        row["PaceScenarioFrontRunPressure"] = 0f;
+                        row["PaceScenarioFrontRunDrawBias"] = 0f;
+                        row["PaceScenarioFrontRunDistanceChange"] = 0f;
+                        row["PaceScenarioFrontRunKeen"] = 0f;
+                        row["PaceScenarioProminentPressure"] = 0f;
+                        row["PaceScenarioProminentContested"] = 0f;
+                        row["PaceScenarioHeldUpPressure"] = 0f;
+                        row["PaceScenarioHeldUpContested"] = 0f;
+                        row["PaceScenarioHeldUpLoneSpeed"] = 0f;
+                        continue;
+                    }
+
+                    float ownFront = RowFloat(row, "FrontRunRateLast5", FrontRunPrior);
+                    float ownProminent = RowFloat(row, "ProminentRateLast5", ProminentPrior);
+                    float ownHeldUp = RowFloat(row, "HeldUpRateLast5", HeldUpPrior);
+                    float ownKeen = RowFloat(row, "KeenRateLast5", KeenPrior);
+                    float frontCount = RowFloat(row, "FrontRunnerCount");
+                    float otherFrontCount = Math.Max(0f, frontCount - 1f);
+                    bool loneFrontExists = Math.Abs(frontCount - 1f) < 0.001f;
+                    float pacePressure = RowFloat(row, "PacePressure");
+                    float drawBias = RowFloat(row, "DrawBias");
+                    float distanceChangeFurlongs = RowFloat(row, "DistanceChangeFromLast") / YardsPerFurlong;
+                    bool isFrontRunner = ownFront >= FrontRunnerThreshold;
+
+                    row["PaceScenarioFrontRunLoneSpeed"] =
+                        isFrontRunner && loneFrontExists ? ownFront : 0f;
+                    row["PaceScenarioFrontRunContested"] =
+                        isFrontRunner ? ownFront * otherFrontCount : 0f;
+                    row["PaceScenarioFrontRunPressure"] =
+                        isFrontRunner ? ownFront * pacePressure : 0f;
+                    row["PaceScenarioFrontRunDrawBias"] =
+                        isFrontRunner ? ownFront * drawBias : 0f;
+                    row["PaceScenarioFrontRunDistanceChange"] =
+                        isFrontRunner ? ownFront * distanceChangeFurlongs : 0f;
+                    row["PaceScenarioFrontRunKeen"] =
+                        isFrontRunner ? ownFront * ownKeen : 0f;
+                    row["PaceScenarioProminentPressure"] =
+                        isFrontRunner ? 0f : ownProminent * pacePressure;
+                    row["PaceScenarioProminentContested"] =
+                        isFrontRunner ? 0f : ownProminent * otherFrontCount;
+                    row["PaceScenarioHeldUpPressure"] = ownHeldUp * pacePressure;
+                    row["PaceScenarioHeldUpContested"] = ownHeldUp * otherFrontCount;
+                    row["PaceScenarioHeldUpLoneSpeed"] = ownHeldUp * (loneFrontExists ? 1f : 0f);
                 }
             }
 
@@ -2754,6 +2818,61 @@ namespace HorseRacingML.ML
             private static float PaceRate(int successes, int starts, float prior)
                 => (successes + prior * PacePriorStarts) / (starts + PacePriorStarts);
 
+            /// <summary>
+            /// Rolling trouble / jumping-error rates from prior classified
+            /// comments. A horse's current race comment is only committed to
+            /// state after features are written, so it cannot leak into its own
+            /// feature vector. Only runs with a classified comment enter the
+            /// denominator; commentless runs are not counted as trouble-free.
+            /// </summary>
+            private static void AddRollingTroubleFeatures(
+                Dictionary<string, object?> row,
+                List<HistoryEntry> history)
+            {
+                bool hasHistory = history.Any(h => h.RunStyle.HasComment);
+                row["TroubleHasHistory"] = hasHistory;
+
+                bool lastClassified = history.Count > 0 && history[^1].RunStyle.HasComment;
+                bool lastTrouble = lastClassified && history[^1].RunStyle.TroubleInRunning;
+                bool lastJumpError = lastClassified && history[^1].RunStyle.JumpError;
+                row["TroubleLastRun"] = lastTrouble;
+                row["TroubleJumpErrorLastRun"] = lastJumpError;
+                row["TroubleHardLuckLastRun"] =
+                    lastTrouble && IsHardLuck(history[^1]);
+
+                foreach (var window in TroubleWindows)
+                {
+                    int count = Math.Min(window, history.Count);
+                    var recent = count > 0
+                        ? history.GetRange(history.Count - count, count)
+                        : new List<HistoryEntry>();
+                    var classified = recent.Where(h => h.RunStyle.HasComment).ToList();
+                    int starts = classified.Count;
+                    int trouble = classified.Count(h => h.RunStyle.TroubleInRunning);
+                    int jumpErrors = classified.Count(h => h.RunStyle.JumpError);
+                    int hardLuck = classified.Count(h =>
+                        h.RunStyle.TroubleInRunning && IsHardLuck(h));
+
+                    row[$"TroubleStartsLast{window}"] = starts;
+                    row[$"TroubleRateLast{window}"] =
+                        SmoothedTroubleRate(trouble, starts, TroublePriorRate);
+                    row[$"TroubleJumpErrorRateLast{window}"] =
+                        SmoothedTroubleRate(jumpErrors, starts, JumpErrorPriorRate);
+                    if (window == 5)
+                    {
+                        row["TroubleHardLuckRateLast5"] =
+                            SmoothedTroubleRate(hardLuck, starts, HardLuckPriorRate);
+                    }
+                }
+            }
+
+            private static bool IsHardLuck(HistoryEntry entry)
+                => !entry.Won && entry.Finish.HasValue &&
+                   entry.Finish.Value > 1 && entry.Finish.Value <= 3;
+
+            private static float SmoothedTroubleRate(int events, int starts, float priorRate)
+                => (events + priorRate * TroublePriorStarts) / (starts + TroublePriorStarts);
+
             private static RunStyleInfo ReadRunStyleInfo(Dictionary<string, object?> row)
             {
                 if (row.TryGetValue("EarlyPosition", out var positionValue) &&
@@ -2766,7 +2885,10 @@ namespace HorseRacingML.ML
                         (EarlyPosition)position,
                         RowBool(row, "HeldUp"),
                         RowBool(row, "Keen"),
-                        RowBool(row, "SlowStart"));
+                        RowBool(row, "SlowStart"),
+                        RowBool(row, "RunStyleTroubleInRunning"),
+                        RowBool(row, "RunStyleJumpError"),
+                        HasComment: true);
                 }
 
                 if (row.TryGetValue("Comment", out var commentValue) && commentValue is string comment)

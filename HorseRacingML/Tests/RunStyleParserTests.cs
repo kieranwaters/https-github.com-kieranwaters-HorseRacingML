@@ -61,6 +61,68 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void ParsesTroubleInRunningAndJumpErrorFlags()
+        {
+            var troubleComments = new[]
+            {
+                "Hampered approaching 2f out, stayed on well",
+                "Short of room and switched right, ran on",
+                "No room and eased inside final furlong",
+                "Checked approaching 2f out, kept on",
+                "Blocked off when coming with a run",
+                "Squeezed up leaving stalls, never a factor",
+                "Met trouble in running, flew home late",
+                "Stumbled leaving stalls, ran on",
+                "Carried wide throughout, kept on"
+            };
+            foreach (var comment in troubleComments)
+            {
+                var info = RunStyleParser.Parse(comment);
+                Assert.True(info.HasComment, comment);
+                Assert.True(info.TroubleInRunning, comment);
+                Assert.False(info.JumpError, comment);
+            }
+
+            var jumpComments = new[]
+            {
+                "Blundered 3 out, weakened",
+                "Mistake 2 out, kept on",
+                "Pecked on landing 5th",
+                "Not fluent 4 out, plugged on",
+                "Hit 3 out, weakened",
+                "Jumped left at 2nd"
+            };
+            foreach (var comment in jumpComments)
+            {
+                var info = RunStyleParser.Parse(comment);
+                Assert.True(info.HasComment, comment);
+                Assert.True(info.JumpError, comment);
+                Assert.False(info.TroubleInRunning, comment);
+            }
+
+            var cleanComments = new[]
+            {
+                "Led, ridden out",
+                "Held up in rear, headway 2f out, ran on well",
+                "Squeezed through gap to lead inside final furlong",
+                "In trouble 3f out, weakened",
+                "Jumped well, no mistakes",
+                "Won with no trouble",
+                "Outpaced"
+            };
+            foreach (var comment in cleanComments)
+            {
+                var info = RunStyleParser.Parse(comment);
+                Assert.True(info.HasComment, comment);
+                Assert.False(info.TroubleInRunning, comment);
+                Assert.False(info.JumpError, comment);
+            }
+
+            Assert.False(RunStyleParser.Parse(null).HasComment);
+            Assert.False(RunStyleParser.Parse("   ").HasComment);
+        }
+
+        [Fact]
         public void UnknownCommentsReturnNeutralUnknown()
         {
             var empty = RunStyleParser.Parse(null);
@@ -71,6 +133,7 @@ namespace HorseRacingML.Tests
             var uninformative = RunStyleParser.Parse("Outpaced");
             Assert.Equal(EarlyPosition.Unknown, uninformative.Position);
             Assert.False(uninformative.HasPosition);
+            Assert.True(uninformative.HasComment);
         }
     }
 }

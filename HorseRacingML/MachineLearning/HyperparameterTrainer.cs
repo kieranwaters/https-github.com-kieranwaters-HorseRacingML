@@ -64,6 +64,11 @@ namespace HorseRacingML.ML
         private readonly float _pairwiseLossWeight;
         private readonly float _smoothMaxLossWeight;
         private readonly float _smoothMaxScale;
+        private readonly int _fmDimension;
+        private readonly bool _fmCategoricalOnly;
+        private readonly float _fmL2WeightDecay;
+        private readonly float _fmDropout;
+        private readonly float _fmLearningRateScale;
         private readonly int _earlyStoppingPatience;
         private readonly int _evaluationFrequency;
         private readonly int _liveStateCacheMinutes;
@@ -111,6 +116,11 @@ namespace HorseRacingML.ML
             _smoothMaxScale = float.IsFinite(training.SmoothMaxScale)
                 ? Math.Max(0.05f, training.SmoothMaxScale)
                 : 1f;
+            _fmDimension = Math.Clamp(training.FmDimension, 0, 64);
+            _fmCategoricalOnly = training.FmCategoricalOnly;
+            _fmL2WeightDecay = Math.Max(0f, training.FmL2WeightDecay);
+            _fmDropout = Math.Clamp(training.FmDropout, 0f, 0.9f);
+            _fmLearningRateScale = Math.Clamp(training.FmLearningRateScale, 0.01f, 1f);
             _earlyStoppingPatience = Math.Max(0, training.EarlyStoppingPatience);
             _evaluationFrequency = Math.Max(1, training.EvaluationFrequency);
             _liveStateCacheMinutes = Math.Max(1, training.LiveStateCacheMinutes);
@@ -144,10 +154,14 @@ namespace HorseRacingML.ML
             // Keep the original >= pace-features switch working.
             if (training.EnablePaceFeatures == false)
             {
-                featureBlocks &= ~FeatureBlocks.Pace;
+                featureBlocks &= ~(FeatureBlocks.Pace | FeatureBlocks.PaceScenario);
             }
             _featureBlocks = featureBlocks;
-            _enablePaceFeatures = featureBlocks.HasFlag(FeatureBlocks.Pace);
+            // Pace-scenario interactions are derived from the same rolling
+            // pace rates as the Pace block, so enabling either needs the pace
+            // feature pass to run.
+            _enablePaceFeatures = featureBlocks.HasFlag(FeatureBlocks.Pace) ||
+                                  featureBlocks.HasFlag(FeatureBlocks.PaceScenario);
             _modelDirectory = ModelArtifactStore.ResolveDirectory(training.ModelDirectory);
             _liveWeatherFeatures = new LiveWeatherFeatureService(_connectionString, configuration);
             _pedigreeLookups = new PedigreeLookupService(_connectionString, featureBlocks, racingTvClient);

@@ -166,6 +166,7 @@ builder.Services.AddSingleton<ICliCommand, BenchmarkFeatureBlocksDevCommand>();
 builder.Services.AddSingleton<ICliCommand, StoreFeatureBlockReportCommand>();
 builder.Services.AddSingleton<ICliCommand, BenchmarkPairwiseCommand>();
 builder.Services.AddSingleton<ICliCommand, BenchmarkSuggestionsCommand>();
+builder.Services.AddSingleton<ICliCommand, BenchmarkDeepFmCommand>();
 builder.Services.AddSingleton<ICliCommand, BlendEvaluateCommand>();
 builder.Services.AddSingleton<ICliCommand, BenchmarkTailRiskCommand>();
 builder.Services.AddSingleton<ICliCommand, TrainEnsembleCommand>();

@@ -56,8 +56,34 @@ namespace HorseRacingML.Configuration
 
         public float SmoothMaxScale { get; set; } = 1.0f;
 
+        /// <summary>
+        /// Width of the factorization-machine second-order interaction layer
+        /// (DeepFM-style cross term) over the encoded feature vector. 0 disables
+        /// it. Benchmark-only for now: the persisted artifact/runtime does not
+        /// yet carry the FM embedding table.
+        /// </summary>
+        [Range(0, 64)]
+        public int FmDimension { get; set; }
+
+        /// <summary>
+        /// Restrict FM interactions to categorical/one-hot feature fields
+        /// (StringMaps keys). Continuous standardised fields are left out.
+        /// </summary>
+        public bool FmCategoricalOnly { get; set; } = true;
+
+        /// <summary>Dedicated L2 penalty for the FM embedding table.</summary>
+        public float FmL2WeightDecay { get; set; } = 0.05f;
+
+        /// <summary>Feature dropout applied to the FM input during training only.</summary>
+        [Range(0, 0.9)]
+        public float FmDropout { get; set; }
+
+        /// <summary>Gradient multiplier applied to the FM embedding update.</summary>
+        [Range(0.01, 1)]
+        public float FmLearningRateScale { get; set; } = 0.1f;
+
         public string? FeatureBlocks { get; set; } =
-            "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding";
+            "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,PaceScenario";
 
         public bool UseMarketOffset { get; set; } = true;
 

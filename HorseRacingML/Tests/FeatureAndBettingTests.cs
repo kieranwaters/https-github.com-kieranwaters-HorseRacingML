@@ -152,6 +152,9 @@ namespace HorseRacingML.Tests
         [InlineData("AgeRelative")]
         [InlineData("BeatenLengthsAvgLast5")]
         [InlineData("BeatenLengthsHasHistory")]
+        [InlineData("PaceScenarioFrontRunLoneSpeed")]
+        [InlineData("TroubleRateLast5")]
+        [InlineData("TroubleJumpErrorLastRun")]
         public void LiveAvailableFeaturesAreKept(string key)
         {
             Assert.True(HyperparameterTrainer.IsLiveAvailableFeature(key));
@@ -224,6 +227,37 @@ namespace HorseRacingML.Tests
 
             Assert.False(HyperparameterTrainer.IsFeatureEnabled("BeatenLengthsAvgLast5", FeatureBlocks.Pace));
             Assert.True(HyperparameterTrainer.IsFeatureEnabled("BeatenLengthsAvgLast5", FeatureBlocks.BeatenLengths));
+
+            Assert.True(FeatureBlockNames.Parse("pacescenario").HasFlag(FeatureBlocks.PaceScenario));
+            Assert.Equal("PaceScenario", FeatureBlockNames.Format(FeatureBlocks.PaceScenario));
+            Assert.True(FeatureBlocks.Default.HasFlag(FeatureBlocks.PaceScenario));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled(
+                "PaceScenarioFrontRunLoneSpeed",
+                FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled(
+                "PaceScenarioFrontRunLoneSpeed",
+                FeatureBlocks.PaceScenario));
+            Assert.True(HyperparameterTrainer.IsFeatureInBlock(
+                "PaceScenarioFrontRunLoneSpeed",
+                FeatureBlocks.PaceScenario));
+            Assert.False(HyperparameterTrainer.IsFeatureInBlock(
+                "PaceScenarioFrontRunLoneSpeed",
+                FeatureBlocks.Pace));
+
+            Assert.True(FeatureBlockNames.Parse("trouble").HasFlag(FeatureBlocks.TroubleInRunning));
+            Assert.Equal("TroubleInRunning", FeatureBlockNames.Format(FeatureBlocks.TroubleInRunning));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled(
+                "TroubleRateLast5",
+                FeatureBlocks.Pace));
+            Assert.True(HyperparameterTrainer.IsFeatureEnabled(
+                "TroubleRateLast5",
+                FeatureBlocks.TroubleInRunning));
+            Assert.True(HyperparameterTrainer.IsFeatureInBlock(
+                "TroubleRateLast5",
+                FeatureBlocks.TroubleInRunning));
+            Assert.False(HyperparameterTrainer.IsFeatureInBlock(
+                "TroubleRateLast5",
+                FeatureBlocks.Pace));
 
             // LastTrainer* was already in the pre-block schema and must stay
             // there when only Pace is selected.
@@ -729,6 +763,214 @@ namespace HorseRacingML.Tests
             Assert.Equal(0.472f, Convert.ToSingle(frontRunner["FieldMaxHeldUpRate"]), 3);
             Assert.True(frontRunner.ContainsKey("FrontRunRateRankRelative"));
             Assert.True(frontRunner.ContainsKey("MarketRankMinusFrontRunRank"));
+
+            // Pace-scenario interactions: lone front-runner, no contested
+            // pace pressure, and neutral zeroes for the unknown-history horse.
+            Assert.Equal(0.46f, Convert.ToSingle(frontRunner["PaceScenarioFrontRunLoneSpeed"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(frontRunner["PaceScenarioFrontRunContested"]), 3);
+            Assert.Equal(0.0276f, Convert.ToSingle(frontRunner["PaceScenarioFrontRunPressure"]), 4);
+            Assert.Equal(
+                Convert.ToSingle(frontRunner["FrontRunRateLast5"]) * Convert.ToSingle(frontRunner["DrawBias"]),
+                Convert.ToSingle(frontRunner["PaceScenarioFrontRunDrawBias"]),
+                5);
+            Assert.Equal(0f, Convert.ToSingle(frontRunner["PaceScenarioFrontRunDistanceChange"]), 3);
+            Assert.Equal(
+                Convert.ToSingle(frontRunner["FrontRunRateLast5"]) * Convert.ToSingle(frontRunner["KeenRateLast5"]),
+                Convert.ToSingle(frontRunner["PaceScenarioFrontRunKeen"]),
+                5);
+            Assert.Equal(0f, Convert.ToSingle(frontRunner["PaceScenarioProminentPressure"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(frontRunner["PaceScenarioProminentContested"]), 3);
+
+            Assert.Equal(0f, Convert.ToSingle(heldUpRunner["PaceScenarioFrontRunLoneSpeed"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(heldUpRunner["PaceScenarioFrontRunContested"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(heldUpRunner["PaceScenarioFrontRunPressure"]), 3);
+            Assert.Equal(0.069f, Convert.ToSingle(heldUpRunner["PaceScenarioProminentPressure"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(heldUpRunner["PaceScenarioProminentContested"]), 3);
+            Assert.Equal(0.2171f, Convert.ToSingle(heldUpRunner["PaceScenarioHeldUpPressure"]), 4);
+            Assert.Equal(0f, Convert.ToSingle(heldUpRunner["PaceScenarioHeldUpContested"]), 3);
+            Assert.Equal(0.472f, Convert.ToSingle(heldUpRunner["PaceScenarioHeldUpLoneSpeed"]), 3);
+
+            foreach (var key in FeatureBlockCatalog.PaceScenario)
+            {
+                Assert.Equal(0f, Convert.ToSingle(unknownRunner[key]), 3);
+            }
+        }
+
+        [Fact]
+        public void PaceScenarioFeaturesCaptureContestedLeads()
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;"
+                })
+                .Build();
+
+            var trainer = new HyperparameterTrainer(configuration);
+            var stateType = typeof(HyperparameterTrainer).GetNestedType("FeatureEngineeringState", BindingFlags.NonPublic);
+            Assert.NotNull(stateType);
+
+            var state = Activator.CreateInstance(
+                stateType!,
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null,
+                args: new object?[] { trainer, null },
+                culture: null);
+            Assert.NotNull(state);
+
+            var processRace = stateType!.GetMethod("ProcessRace", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.NotNull(processRace);
+
+            for (int day = 1; day <= 2; day++)
+            {
+                var priorRace = new List<Dictionary<string, object?>>
+                {
+                    CreateRunner(raceId: day, horseId: 1, finishPos: 1, beatenText: null, day: day),
+                    CreateRunner(raceId: day, horseId: 2, finishPos: 2, beatenText: "1", day: day),
+                    CreateRunner(raceId: day, horseId: 3, finishPos: 3, beatenText: "2", day: day)
+                };
+                priorRace[0]["Comment"] = "Led, ridden out";
+                priorRace[1]["Comment"] = "Led, ridden out";
+                priorRace[2]["Comment"] = "Held up in rear, ran on";
+                foreach (var row in priorRace) row["RunnerCount"] = priorRace.Count;
+                processRace.Invoke(state, new object?[] { priorRace, true, true });
+            }
+
+            var target = new List<Dictionary<string, object?>>
+            {
+                CreateRunner(raceId: 3, horseId: 1, finishPos: 1, beatenText: null, day: 3),
+                CreateRunner(raceId: 3, horseId: 2, finishPos: 2, beatenText: "1", day: 3),
+                CreateRunner(raceId: 3, horseId: 3, finishPos: 3, beatenText: "2", day: 3),
+                CreateRunner(raceId: 3, horseId: 4, finishPos: 4, beatenText: "3", day: 3)
+            };
+            foreach (var row in target) row["RunnerCount"] = target.Count;
+
+            processRace.Invoke(state, new object?[] { target, true, true });
+
+            var leaderOne = target[0];
+            var leaderTwo = target[1];
+            var closer = target[2];
+            var unknown = target[3];
+
+            Assert.Equal(2, Convert.ToInt32(leaderOne["FrontRunnerCount"]));
+            Assert.Equal(0.52f, Convert.ToSingle(leaderOne["PacePressure"]), 3);
+            Assert.Equal(0.52f, Convert.ToSingle(leaderTwo["PacePressure"]), 3);
+            Assert.Equal(0.92f, Convert.ToSingle(closer["PacePressure"]), 3);
+
+            Assert.Equal(0f, Convert.ToSingle(leaderOne["PaceScenarioFrontRunLoneSpeed"]), 3);
+            Assert.Equal(0.46f, Convert.ToSingle(leaderOne["PaceScenarioFrontRunContested"]), 3);
+            Assert.Equal(0.2392f, Convert.ToSingle(leaderOne["PaceScenarioFrontRunPressure"]), 4);
+            Assert.Equal(0f, Convert.ToSingle(leaderOne["PaceScenarioProminentPressure"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(leaderOne["PaceScenarioProminentContested"]), 3);
+
+            Assert.Equal(0.46f, Convert.ToSingle(leaderTwo["PaceScenarioFrontRunContested"]), 3);
+
+            Assert.Equal(0f, Convert.ToSingle(closer["PaceScenarioFrontRunLoneSpeed"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(closer["PaceScenarioFrontRunContested"]), 3);
+            Assert.Equal(0.138f, Convert.ToSingle(closer["PaceScenarioProminentPressure"]), 3);
+            Assert.Equal(0.15f, Convert.ToSingle(closer["PaceScenarioProminentContested"]), 3);
+            Assert.Equal(0.4342f, Convert.ToSingle(closer["PaceScenarioHeldUpPressure"]), 4);
+            Assert.Equal(0.472f, Convert.ToSingle(closer["PaceScenarioHeldUpContested"]), 3);
+            Assert.Equal(0f, Convert.ToSingle(closer["PaceScenarioHeldUpLoneSpeed"]), 3);
+
+            foreach (var key in FeatureBlockCatalog.PaceScenario)
+            {
+                Assert.Equal(0f, Convert.ToSingle(unknown[key]), 3);
+            }
+        }
+
+        [Fact]
+        public void TroubleFeaturesUseOnlyPriorCommentsAndSeparateJumpErrors()
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;"
+                })
+                .Build();
+
+            var trainer = new HyperparameterTrainer(configuration);
+            var stateType = typeof(HyperparameterTrainer).GetNestedType("FeatureEngineeringState", BindingFlags.NonPublic);
+            Assert.NotNull(stateType);
+
+            var state = Activator.CreateInstance(
+                stateType!,
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null,
+                args: new object?[] { trainer, null },
+                culture: null);
+            Assert.NotNull(state);
+
+            var processRace = stateType!.GetMethod("ProcessRace", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.NotNull(processRace);
+
+            var raceOne = new List<Dictionary<string, object?>>
+            {
+                CreateRunner(raceId: 1, horseId: 1, finishPos: 2, beatenText: "1", day: 1),
+                CreateRunner(raceId: 1, horseId: 2, finishPos: 3, beatenText: "4", day: 1),
+                CreateRunner(raceId: 1, horseId: 3, finishPos: 1, beatenText: null, day: 1)
+            };
+            // The current race's own comment must never enter its features.
+            raceOne[0]["Comment"] = "Hampered approaching 2f out, stayed on well";
+            raceOne[1]["Comment"] = "Blundered 3 out, weakened";
+            raceOne[2]["Comment"] = "Led, ridden out";
+            foreach (var row in raceOne) row["RunnerCount"] = raceOne.Count;
+            processRace.Invoke(state, new object?[] { raceOne, true, true });
+
+            Assert.False(Convert.ToBoolean(raceOne[0]["TroubleHasHistory"]));
+            Assert.False(Convert.ToBoolean(raceOne[0]["TroubleLastRun"]));
+            Assert.False(Convert.ToBoolean(raceOne[0]["TroubleHardLuckLastRun"]));
+            Assert.Equal(0.05f, Convert.ToSingle(raceOne[0]["TroubleRateLast5"]), 4);
+            Assert.Equal(0.03f, Convert.ToSingle(raceOne[0]["TroubleJumpErrorRateLast5"]), 4);
+            Assert.Equal(0, Convert.ToInt32(raceOne[0]["TroubleStartsLast5"]));
+
+            var raceTwo = new List<Dictionary<string, object?>>
+            {
+                CreateRunner(raceId: 2, horseId: 1, finishPos: 2, beatenText: "1", day: 2),
+                CreateRunner(raceId: 2, horseId: 2, finishPos: 3, beatenText: "4", day: 2),
+                CreateRunner(raceId: 2, horseId: 3, finishPos: 1, beatenText: null, day: 2),
+                CreateRunner(raceId: 2, horseId: 4, finishPos: 4, beatenText: "8", day: 2)
+            };
+            // Race-two comments are only applied after these features are built.
+            raceTwo[0]["Comment"] = "Hampered again, ran on";
+            raceTwo[1]["Comment"] = "Blundered 2 out";
+            raceTwo[2]["Comment"] = "Led, ridden out";
+            foreach (var row in raceTwo) row["RunnerCount"] = raceTwo.Count;
+            processRace.Invoke(state, new object?[] { raceTwo, true, true });
+
+            var hardLuck = raceTwo[0];
+            Assert.True(Convert.ToBoolean(hardLuck["TroubleHasHistory"]));
+            Assert.True(Convert.ToBoolean(hardLuck["TroubleLastRun"]));
+            Assert.True(Convert.ToBoolean(hardLuck["TroubleHardLuckLastRun"]));
+            Assert.False(Convert.ToBoolean(hardLuck["TroubleJumpErrorLastRun"]));
+            Assert.Equal(1, Convert.ToInt32(hardLuck["TroubleStartsLast5"]));
+            Assert.Equal(1, Convert.ToInt32(hardLuck["TroubleStartsLast10"]));
+            Assert.Equal(0.2875f, Convert.ToSingle(hardLuck["TroubleRateLast5"]), 4);
+            Assert.Equal(0.2875f, Convert.ToSingle(hardLuck["TroubleRateLast10"]), 4);
+            Assert.Equal(0.265f, Convert.ToSingle(hardLuck["TroubleHardLuckRateLast5"]), 4);
+            Assert.Equal(0.0225f, Convert.ToSingle(hardLuck["TroubleJumpErrorRateLast5"]), 4);
+
+            var jumpError = raceTwo[1];
+            Assert.True(Convert.ToBoolean(jumpError["TroubleHasHistory"]));
+            Assert.False(Convert.ToBoolean(jumpError["TroubleLastRun"]));
+            Assert.True(Convert.ToBoolean(jumpError["TroubleJumpErrorLastRun"]));
+            Assert.False(Convert.ToBoolean(jumpError["TroubleHardLuckLastRun"]));
+            Assert.Equal(0.0375f, Convert.ToSingle(jumpError["TroubleRateLast5"]), 4);
+            Assert.Equal(0.2725f, Convert.ToSingle(jumpError["TroubleJumpErrorRateLast5"]), 4);
+            Assert.Equal(0.2725f, Convert.ToSingle(jumpError["TroubleJumpErrorRateLast10"]), 4);
+
+            var clean = raceTwo[2];
+            Assert.True(Convert.ToBoolean(clean["TroubleHasHistory"]));
+            Assert.False(Convert.ToBoolean(clean["TroubleLastRun"]));
+            Assert.Equal(0.0375f, Convert.ToSingle(clean["TroubleRateLast5"]), 4);
+            Assert.Equal(0.0225f, Convert.ToSingle(clean["TroubleJumpErrorRateLast5"]), 4);
+            Assert.Equal(0.015f, Convert.ToSingle(clean["TroubleHardLuckRateLast5"]), 4);
+
+            var debutant = raceTwo[3];
+            Assert.False(Convert.ToBoolean(debutant["TroubleHasHistory"]));
+            Assert.Equal(0, Convert.ToInt32(debutant["TroubleStartsLast5"]));
+            Assert.Equal(0.05f, Convert.ToSingle(debutant["TroubleRateLast5"]), 4);
+            Assert.Equal(0.03f, Convert.ToSingle(debutant["TroubleJumpErrorRateLast10"]), 4);
         }
 
         [Fact]

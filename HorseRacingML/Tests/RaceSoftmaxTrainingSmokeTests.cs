@@ -60,6 +60,100 @@ namespace HorseRacingML.Tests
             Assert.NotNull(result.Model);
         }
 
+        [Fact]
+        public void TrainRaceSoftmax_WithRegularizedFmLayer_RunsAndProducesFiniteMetrics()
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:HorseRacingDb"] = "Data Source=.\\SQLEXPRESS;Initial Catalog=HorseRacingML;Integrated Security=True;TrustServerCertificate=True",
+                    ["Training:Objective"] = "RaceSoftmax",
+                    ["Training:UseMarketOffset"] = "false",
+                    ["Training:MarketBlind"] = "false",
+                    ["Training:RaceBatchSize"] = "2",
+                    ["Training:UseMarketBlend"] = "false",
+                    ["Training:FmDimension"] = "2",
+                    ["Training:FmCategoricalOnly"] = "true",
+                    ["Training:FmL2WeightDecay"] = "0.05",
+                    ["Training:FmDropout"] = "0.2",
+                    ["Training:FmLearningRateScale"] = "0.1",
+                    ["Weather:Enabled"] = "false"
+                })
+                .Build();
+
+            var trainer = new HyperparameterTrainer(config);
+            var trainingRaces = new List<HyperparameterTrainer.RaceExample>
+            {
+                BuildCategoricalRace(1, new[] { 1f, 0f, 0f, 0.2f }),
+                BuildCategoricalRace(2, new[] { 0f, 1f, 0f, 0.4f })
+            };
+            var validationRaces = new List<HyperparameterTrainer.RaceExample>
+            {
+                BuildCategoricalRace(3, new[] { 0f, 0f, 1f, 0.1f })
+            };
+            var dataset = new HyperparameterTrainer.TrainingDataset(
+                trainingRaces,
+                validationRaces,
+                new List<string> { "Cat", "X1" },
+                new Dictionary<string, int> { ["Cat"] = 3, ["X1"] = 1 },
+                new Dictionary<string, Dictionary<string, int>>
+                {
+                    ["Cat"] = new Dictionary<string, int>
+                    {
+                        ["A"] = 0, ["B"] = 1, ["__unknown__"] = 2
+                    }
+                },
+                new NormalizationParameters
+                {
+                    Mean = new[] { 0f, 0f, 0f, 0f },
+                    StdDev = new[] { 1f, 1f, 1f, 1f }
+                });
+            var parameter = new MLParameter
+            {
+                Units = 4,
+                Layers = 1,
+                Dropout = 0,
+                LearningRate = 0.01,
+                Epochs = 1,
+                BatchSize = 10,
+                RaceBatchSize = 2,
+                Folds = 1,
+                Objective = "RaceSoftmax",
+                MarketBlind = false,
+                Seed = 42,
+                FeatureBlocks = "None"
+            };
+
+            var result = trainer.Train(
+                parameter,
+                0,
+                1,
+                dataset,
+                persistWeights: false,
+                earlyStopOnValidation: true);
+
+            Assert.True(double.IsFinite(result.ValidationRaceLogLoss));
+            Assert.True(double.IsFinite(result.ValidationLoss));
+            Assert.True(double.IsFinite(result.ValidationBrier));
+        }
+
+        private static HyperparameterTrainer.RaceExample BuildCategoricalRace(
+            int raceId,
+            float[] winnerFeatures)
+        {
+            var runners = new List<HyperparameterTrainer.RunnerExample>
+            {
+                new(raceId, winnerFeatures, 1f, horseId: 1, horseName: "Winner",
+                    startingPriceDecimal: 2m, finishPosition: 1, fieldSize: 2),
+                new(raceId, new[] { 0f, 0f, 0f, 0.3f }, 0f, horseId: 2, horseName: "Loser",
+                    startingPriceDecimal: 4m, finishPosition: 2, fieldSize: 2)
+            };
+            return new HyperparameterTrainer.RaceExample(
+                raceId,
+                new DateTime(2025, 1, raceId),
+                runners);
+        }
+
         private static HyperparameterTrainer.TrainingDataset BuildDataset()
         {
             var trainingRaces = new List<HyperparameterTrainer.RaceExample>

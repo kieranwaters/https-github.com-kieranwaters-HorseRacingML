@@ -30,13 +30,27 @@ namespace HorseRacingML.ML
         Racecard = 1 << 14,
         MarketMovementDetail = 1 << 15,
         OverseasForm = 1 << 16,
+        /// <summary>
+        /// Explicit pace-scenario interactions: how a runner's own pace style
+        /// fits the projected field pace shape (lone speed, contested lead,
+        /// pace pressure, draw and distance change). Built only from prior-run
+        /// pace history and pre-race field context.
+        /// </summary>
+        PaceScenario = 1 << 17,
+        /// <summary>
+        /// Prior-run trouble-in-running and jumping-error flags parsed from
+        /// race comments, aggregated as rolling rates/last-run indicators.
+        /// The current race's own comment is only used to update history.
+        /// </summary>
+        TroubleInRunning = 1 << 18,
         Default = Pace
             | MarketMovement
             | RaceContext
             | PriceData
             | TrackGeometry
             | Sectionals
-            | Breeding,
+            | Breeding
+            | PaceScenario,
     }
 
     public static class FeatureBlockNames
@@ -63,7 +77,9 @@ namespace HorseRacingML.ML
             | FeatureBlocks.BeatenLengths
             | FeatureBlocks.Racecard
             | FeatureBlocks.OverseasForm
-            | FeatureBlocks.MarketMovementDetail;
+            | FeatureBlocks.MarketMovementDetail
+            | FeatureBlocks.PaceScenario
+            | FeatureBlocks.TroubleInRunning;
 
         public static FeatureBlocks Parse(string? value, FeatureBlocks fallback = FeatureBlocks.Default)
         {
@@ -113,6 +129,8 @@ namespace HorseRacingML.ML
                     "racecard" or "declarations" or "officialconditions" or "bha" => FeatureBlocks.Racecard,
                     "overseasform" or "overseas" or "foreignform" or "foreign" or "internationalform" => FeatureBlocks.OverseasForm,
                     "marketmovementdetail" or "marketmovementdrift" or "marketdrift" or "marketmovementextended" => FeatureBlocks.MarketMovementDetail,
+                    "pacescenario" or "pacescenarios" or "paceinteraction" or "paceinteractions" or "pacefit" => FeatureBlocks.PaceScenario,
+                    "trouble" or "troubleinrunning" or "troubleflags" or "hardluck" or "luck" => FeatureBlocks.TroubleInRunning,
                     "form" or "formcontext" => FeatureBlocks.FormContext,
                     _ => FeatureBlocks.None
                 };
@@ -164,6 +182,8 @@ namespace HorseRacingML.ML
             if (blocks.HasFlag(FeatureBlocks.Racecard)) names.Add("Racecard");
             if (blocks.HasFlag(FeatureBlocks.OverseasForm)) names.Add("OverseasForm");
             if (blocks.HasFlag(FeatureBlocks.MarketMovementDetail)) names.Add("MarketMovementDetail");
+            if (blocks.HasFlag(FeatureBlocks.PaceScenario)) names.Add("PaceScenario");
+            if (blocks.HasFlag(FeatureBlocks.TroubleInRunning)) names.Add("TroubleInRunning");
             return string.Join(",", names);
         }
 
@@ -186,6 +206,8 @@ namespace HorseRacingML.ML
             yield return FeatureBlocks.Racecard;
             yield return FeatureBlocks.OverseasForm;
             yield return FeatureBlocks.MarketMovementDetail;
+            yield return FeatureBlocks.PaceScenario;
+            yield return FeatureBlocks.TroubleInRunning;
         }
     }
 
@@ -547,6 +569,36 @@ namespace HorseRacingML.ML
         // deliberately absent because they are not comparable across
         // jurisdictions; only normalised form, surface, distance, going-band
         // and race-type summaries are exposed.
+        public static readonly string[] PaceScenario =
+        {
+            "PaceScenarioFrontRunLoneSpeed",
+            "PaceScenarioFrontRunContested",
+            "PaceScenarioFrontRunPressure",
+            "PaceScenarioFrontRunDrawBias",
+            "PaceScenarioFrontRunDistanceChange",
+            "PaceScenarioFrontRunKeen",
+            "PaceScenarioProminentPressure",
+            "PaceScenarioProminentContested",
+            "PaceScenarioHeldUpPressure",
+            "PaceScenarioHeldUpContested",
+            "PaceScenarioHeldUpLoneSpeed"
+        };
+
+        public static readonly string[] TroubleInRunning =
+        {
+            "TroubleHasHistory",
+            "TroubleLastRun",
+            "TroubleRateLast5",
+            "TroubleRateLast10",
+            "TroubleStartsLast5",
+            "TroubleStartsLast10",
+            "TroubleHardLuckLastRun",
+            "TroubleHardLuckRateLast5",
+            "TroubleJumpErrorLastRun",
+            "TroubleJumpErrorRateLast5",
+            "TroubleJumpErrorRateLast10"
+        };
+
         public static readonly string[] OverseasForm =
         {
             "OverseasHasHistory",

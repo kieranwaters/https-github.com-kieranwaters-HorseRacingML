@@ -342,12 +342,22 @@ BEGIN
         HeldUp        BIT          NOT NULL,
         Keen          BIT          NOT NULL,
         SlowStart     BIT          NOT NULL,
+        TroubleInRunning BIT       NOT NULL CONSTRAINT DF_RunnerRunStyle_TroubleInRunning DEFAULT 0,
+        JumpError     BIT          NOT NULL CONSTRAINT DF_RunnerRunStyle_JumpError DEFAULT 0,
         Version       TINYINT      NOT NULL,
         ClassifiedUtc DATETIME2(0) NOT NULL CONSTRAINT DF_RunnerRunStyle_ClassifiedUtc DEFAULT SYSUTCDATETIME(),
         CONSTRAINT PK_RunnerRunStyle PRIMARY KEY (RaceId, HorseId),
         CONSTRAINT CK_RunnerRunStyle_EarlyPosition CHECK (EarlyPosition BETWEEN 0 AND 5)
     );
 END;
+GO
+
+IF COL_LENGTH(N'dbo.RunnerRunStyle', N'TroubleInRunning') IS NULL
+    ALTER TABLE dbo.RunnerRunStyle ADD TroubleInRunning BIT NOT NULL
+        CONSTRAINT DF_RunnerRunStyle_TroubleInRunning DEFAULT 0;
+IF COL_LENGTH(N'dbo.RunnerRunStyle', N'JumpError') IS NULL
+    ALTER TABLE dbo.RunnerRunStyle ADD JumpError BIT NOT NULL
+        CONSTRAINT DF_RunnerRunStyle_JumpError DEFAULT 0;
 GO
 
 /* ------------------------------------------------------------------------- */
