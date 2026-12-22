@@ -185,6 +185,62 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void KellyMultiplierScalesStakeBeforeTheHardCap()
+        {
+            var snapshot = BuildSnapshot(
+                CreateRace(1, "Flat", 8, "2024-01-01", (0.9, 5.0m, true)));
+
+            SimulatorFilterRequest Filter(decimal multiplier) => new()
+            {
+                StartingBankroll = 100m,
+                CommissionPercent = 0m,
+                MinProbabilitySpread = 0m,
+                MinEdgePercent = 0m,
+                StakeMode = SimulatorStakeMode.Kelly,
+                MaxKellyPercent = 100m,
+                KellyMultiplier = multiplier
+            };
+
+            var fullKelly = BettingSimulationEngine.Simulate(snapshot, Filter(1m));
+            var quarterKelly = BettingSimulationEngine.Simulate(snapshot, Filter(0.25m));
+
+            // Full Kelly for p=0.9 at 5.0 decimal odds is 0.875 of bankroll.
+            Assert.Equal(87.5m, fullKelly.Bets[0].Stake);
+            Assert.Equal(21.87m, quarterKelly.Bets[0].Stake);
+        }
+
+        [Fact]
+        public void BootstrapResamplesMeetingsRatherThanIndividualRaces()
+        {
+            // Two meetings: both bets at meeting A win, both at meeting B lose.
+            // Resampling meetings gives P(profit > 0) ~= P(AA) = 0.25; treating
+            // the four races as independent would give 5/16 = 0.3125.
+            var dayA = new DateTime(2024, 1, 1);
+            var dayB = new DateTime(2024, 1, 2);
+            var snapshot = BuildSnapshot(
+                CreateRaceDetailed(1, dayA, "Flat", 8, null, null, null, null, (0.5, 2.0m, true)),
+                CreateRaceDetailed(2, dayA, "Flat", 8, null, null, null, null, (0.5, 2.0m, true)),
+                CreateRaceDetailed(3, dayB, "Flat", 8, null, null, null, null, (0.5, 2.0m, false)),
+                CreateRaceDetailed(4, dayB, "Flat", 8, null, null, null, null, (0.5, 2.0m, false)));
+
+            var result = BettingSimulationEngine.Simulate(snapshot, new SimulatorFilterRequest
+            {
+                StartingBankroll = 100m,
+                CommissionPercent = 0m,
+                MinProbabilitySpread = 0m,
+                MinEdgePercent = -100m,
+                StakeMode = SimulatorStakeMode.Flat,
+                FlatStake = 10m,
+                BootstrapSamples = 4000,
+                BootstrapSeed = 7
+            });
+
+            Assert.Equal(4, result.BetCount);
+            Assert.InRange(result.ProbabilityOfProfit, 0.22, 0.28);
+            Assert.True(result.RoiConfidenceLow <= result.RoiConfidenceHigh);
+        }
+
+        [Fact]
         public void BankrollPercentStakeUsesCurrentBankroll()
         {
             var snapshot = BuildSnapshot(

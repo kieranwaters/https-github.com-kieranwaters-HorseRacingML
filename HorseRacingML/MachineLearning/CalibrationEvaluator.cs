@@ -7,6 +7,7 @@ using System.Text.Json;
 using HorseRacingML.Data;
 using HorseRacingML.ML;
 using HorseRacingML.Models;
+using HorseRacingML.Scraping;
 using Microsoft.Extensions.Configuration;
 
 namespace HorseRacingML.ML
@@ -36,6 +37,21 @@ namespace HorseRacingML.ML
             public int TestRaces { get; set; }
             public RaceEvaluationMetrics? BaselineDev { get; set; }
             public RaceEvaluationMetrics? BaselineTest { get; set; }
+            public RaceInformationMetrics? BaselineDevInformation { get; set; }
+            public RaceInformationMetrics? BaselineTestInformation { get; set; }
+            public RaceEvaluationMetrics? StartingPriceDev { get; set; }
+            public RaceEvaluationMetrics? StartingPriceTest { get; set; }
+            /// <summary>
+            /// Model explanatory power against the industry starting price
+            /// baseline on the paired races. PseudoR2 is the model,
+            /// MarketPseudoR2 is the SP book and DeltaR2 is model minus SP.
+            /// </summary>
+            public RaceInformationMetrics? StartingPriceDevInformation { get; set; }
+            public RaceInformationMetrics? StartingPriceTestInformation { get; set; }
+            public List<MarketSourceBreakdown> DevByMarketSource { get; set; } = new();
+            public List<MarketSourceBreakdown> TestByMarketSource { get; set; } = new();
+            public ClosingLineDiagnostics? DevClosingLine { get; set; }
+            public ClosingLineDiagnostics? TestClosingLine { get; set; }
             public RaceEvaluationMetrics? GlobalPlattDev { get; set; }
             public RaceEvaluationMetrics? GlobalPlattTest { get; set; }
             public RaceEvaluationMetrics? RankBucketPlattDev { get; set; }
@@ -45,6 +61,47 @@ namespace HorseRacingML.ML
             public List<PlattParameters> GlobalParameters { get; set; } = new();
             public List<PlattParameters> RankBucketParameters { get; set; } = new();
             public List<PlattParameters> FieldBucketParameters { get; set; } = new();
+            public List<PlattParameters> MarketProbabilityBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? MarketProbabilityBucketPlattDev { get; set; }
+            public RaceEvaluationMetrics? MarketProbabilityBucketPlattTest { get; set; }
+            public List<PlattParameters> RefinedRankBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? RefinedRankBucketPlattDev { get; set; }
+            public RaceEvaluationMetrics? RefinedRankBucketPlattTest { get; set; }
+            public List<PlattParameters> RankThenMarketBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? RankThenMarketBucketPlattDev { get; set; }
+            public RaceEvaluationMetrics? RankThenMarketBucketPlattTest { get; set; }
+            public List<PlattParameters> FieldThenRankBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? FieldThenRankBucketPlattDev { get; set; }
+            public RaceEvaluationMetrics? FieldThenRankBucketPlattTest { get; set; }
+            public List<PlattParameters> FieldThenRankThenMarketBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? FieldThenRankThenMarketBucketPlattDev { get; set; }
+            public RaceEvaluationMetrics? FieldThenRankThenMarketBucketPlattTest { get; set; }
+            public List<PlattParameters> ModelRankBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? ModelRankBucketPlattDev { get; set; }
+            public RaceEvaluationMetrics? ModelRankBucketPlattTest { get; set; }
+            public double CurrentProbabilityExponent { get; set; } = 1d;
+            public List<ProbabilityExponentCandidate> ProbabilityExponents { get; set; } = new();
+            public List<SourceCalibrationReport> SourceCalibrations { get; set; } = new();
+            public List<CalibrationBin> DevReliability { get; set; } = new();
+            public List<CalibrationBin> TestReliability { get; set; } = new();
+            public List<CalibrationBin> DevModelAboveMarket { get; set; } = new();
+            public List<CalibrationBin> DevModelBelowMarket { get; set; } = new();
+            public List<CalibrationBin> TestModelAboveMarket { get; set; } = new();
+            public List<CalibrationBin> TestModelBelowMarket { get; set; } = new();
+            public ContextBlendParameters? GlobalBlendParameters { get; set; }
+            public List<ContextBlendParameters> ContextBlendParameters { get; set; } = new();
+            public RaceEvaluationMetrics? GlobalBlendDev { get; set; }
+            public RaceEvaluationMetrics? GlobalBlendTest { get; set; }
+            public RaceEvaluationMetrics? ContextBlendDev { get; set; }
+            public RaceEvaluationMetrics? ContextBlendTest { get; set; }
+        }
+
+        public sealed class ContextBlendParameters
+        {
+            public string Bucket { get; init; } = string.Empty;
+            public int Races { get; init; }
+            public double ModelWeight { get; init; }
+            public double MarketWeight { get; init; }
         }
 
         public sealed class PlattParameters
@@ -53,6 +110,87 @@ namespace HorseRacingML.ML
             public int Runners { get; set; }
             public double Intercept { get; set; }
             public double Slope { get; set; }
+        }
+
+        public sealed class ProbabilityExponentCandidate
+        {
+            public double Exponent { get; set; }
+            public RaceEvaluationMetrics? BaselineDev { get; set; }
+            public RaceEvaluationMetrics? BaselineTest { get; set; }
+            public List<PlattParameters> RankBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? RankCalibratedDev { get; set; }
+            public RaceEvaluationMetrics? RankCalibratedTest { get; set; }
+        }
+
+        public sealed class SourceCalibrationReport
+        {
+            public int SourceCode { get; set; }
+            public string Source { get; set; } = string.Empty;
+            public int DevRaces { get; set; }
+            public int TestRaces { get; set; }
+            public RaceEvaluationMetrics? BaselineDev { get; set; }
+            public RaceEvaluationMetrics? BaselineTest { get; set; }
+            public List<PlattParameters> RankBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? RankCalibratedDev { get; set; }
+            public RaceEvaluationMetrics? RankCalibratedTest { get; set; }
+            public ContextBlendParameters? BlendParameters { get; set; }
+            public RaceEvaluationMetrics? BlendDev { get; set; }
+            public RaceEvaluationMetrics? BlendTest { get; set; }
+        }
+
+        /// <summary>
+        /// One row of a Benter-style calibration table: the model's mean
+        /// predicted probability versus the observed win frequency for a
+        /// probability band. Positive Difference means the model under-bets
+        /// that band; negative means it is overconfident there.
+        /// </summary>
+        public sealed class CalibrationBin
+        {
+            public string Bucket { get; init; } = string.Empty;
+            public int Runners { get; init; }
+            public double MeanPredicted { get; init; }
+            public double ActualWinRate { get; init; }
+            public double Difference { get; init; }
+        }
+
+        /// <summary>
+        /// Model / no-vig-market / starting-price metrics split by the market
+        /// price source used to build the race's market offset and features.
+        /// Anchor/Live rows use the T-N exchange price; OpeningFallback rows
+        /// use the much weaker opening show because no complete anchor book
+        /// existed. The split shows whether an apparent edge survives on the
+        /// live-equivalent anchored subset and against closing SP.
+        /// </summary>
+        public sealed class MarketSourceBreakdown
+        {
+            public string Source { get; init; } = string.Empty;
+            public int Races { get; init; }
+            public RaceEvaluationMetrics? Model { get; init; }
+            public RaceEvaluationMetrics? Market { get; init; }
+            public RaceEvaluationMetrics? StartingPrice { get; init; }
+            public RaceInformationMetrics? InformationVsMarket { get; init; }
+            /// <summary>
+            /// PseudoR2 = model, MarketPseudoR2 = starting price,
+            /// DeltaR2 = model minus starting price.
+            /// </summary>
+            public RaceInformationMetrics? InformationVsStartingPrice { get; init; }
+        }
+
+        /// <summary>
+        /// How the model's disagreement with the decision-time market relates
+        /// to the move to closing SP. A positive ResidualVsSpMoveCorrelation and
+        /// positive top-pick move mean the model tends to favour runners whose
+        /// SP probability is higher than the current market probability (price
+        /// shortens), which is the CLV direction.
+        /// </summary>
+        public sealed class ClosingLineDiagnostics
+        {
+            public int Races { get; init; }
+            public int Runners { get; init; }
+            public double ResidualVsSpMoveCorrelation { get; init; }
+            public double ModelTopPickAverageSpMoveLogOdds { get; init; }
+            public double MarketFavouriteAverageSpMoveLogOdds { get; init; }
+            public double ModelTopPickPositiveMoveRate { get; init; }
         }
 
         public sealed class BlendCandidateMetrics
@@ -123,7 +261,7 @@ namespace HorseRacingML.ML
             public List<RerankerVariantReport> Rerankers { get; init; } = new();
         }
 
-        private sealed class Observation
+        internal sealed class Observation
         {
             public int RaceId { get; init; }
             public DateTime RaceDate { get; init; }
@@ -131,6 +269,19 @@ namespace HorseRacingML.ML
             public double[] MarketProbabilities { get; init; } = Array.Empty<double>();
             public double[] Labels { get; init; } = Array.Empty<double>();
             public int[] MarketRanks { get; init; } = Array.Empty<int>();
+            public string RaceType { get; init; } = "unknown";
+            public string Surface { get; init; } = "unknown";
+            public int RaceClass { get; init; }
+            public double MarketEntropy { get; init; }
+            /// <summary>
+            /// No-vig industry starting-price probabilities on the same runner
+            /// order as ModelProbabilities/MarketProbabilities. Zero means the
+            /// runner had no usable SP.
+            /// </summary>
+            public double[] StartingPriceProbabilities { get; init; } = Array.Empty<double>();
+            /// <summary>MarketPriceSourceCode: 1 anchor, 2 live, 3 opening, 0 none, -1 unknown.</summary>
+            public int MarketSourceCode { get; init; } = -1;
+            public double MarketAnchorCoverage { get; init; }
             public int FieldSize => ModelProbabilities.Length;
         }
 
@@ -179,7 +330,7 @@ namespace HorseRacingML.ML
             var prepared = trainer.PrepareDataset(
                 includeRaceIds: included,
                 stateRaceWhitelist: null,
-                includeIdentifiers: false,
+                includeIdentifiers: true,
                 minimumRaceDate: null);
 
             var dev = new List<Observation>();
@@ -292,10 +443,89 @@ namespace HorseRacingML.ML
                 test,
                 observation => FieldBucketParametersFor(observation, report.FieldBucketParameters));
 
+            PopulateDiagnosticsAndMarketBuckets(
+                report,
+                dev,
+                test,
+                global,
+                model.ProbabilityExponent > 0f ? model.ProbabilityExponent : 1d);
+
+            // Context-dependent model-vs-market blend: the log-linear blend
+            // exponents double as the model temperature and market weight.
+            // Fit globally on dev, then per context bucket with shrinkage
+            // toward the global fit; freeze all parameters for the out-of-time
+            // test window.
+            var globalBlend = FitBlend(dev, _ => true, "global", globalFallback: null, shrinkage: 0d);
+            report.GlobalBlendParameters = globalBlend;
+            report.GlobalBlendDev = EvaluateWithBlend(dev, _ => globalBlend);
+            report.GlobalBlendTest = EvaluateWithBlend(test, _ => globalBlend);
+            foreach (var bucket in BuildContextBuckets(dev).Keys.OrderBy(key => key, StringComparer.Ordinal))
+            {
+                var fitted = FitBlend(
+                    dev,
+                    observation => ContextBucketKey(observation) == bucket,
+                    bucket,
+                    globalFallback: globalBlend,
+                    shrinkage: 0.01d);
+                report.ContextBlendParameters.Add(fitted);
+            }
+            var contextBlendMap = report.ContextBlendParameters
+                .ToDictionary(item => item.Bucket, StringComparer.Ordinal);
+            report.ContextBlendDev = EvaluateWithBlend(
+                dev,
+                observation =>
+                {
+                    string key = ContextBucketKey(observation);
+                    return contextBlendMap.TryGetValue(key, out var parameters) ? parameters : globalBlend;
+                });
+            report.ContextBlendTest = EvaluateWithBlend(
+                test,
+                observation =>
+                {
+                    string key = ContextBucketKey(observation);
+                    return contextBlendMap.TryGetValue(key, out var parameters) ? parameters : globalBlend;
+                });
+            log($"[calibration] context blend global dev LL {report.GlobalBlendDev.RunnerLogLoss:F6}, test LL {report.GlobalBlendTest.RunnerLogLoss:F6} " +
+                $"(a={globalBlend.ModelWeight:F3}, b={globalBlend.MarketWeight:F3}); context test LL {report.ContextBlendTest.RunnerLogLoss:F6} " +
+                $"({report.ContextBlendParameters.Count} buckets)");
+
             log($"[calibration] baseline dev LL {report.BaselineDev.RunnerLogLoss:F6}, Brier {report.BaselineDev.Brier:F6}, race {report.BaselineDev.RaceLogLoss:F6}, top1 {report.BaselineDev.Top1Accuracy:P2}");
             log($"[calibration] global dev LL {report.GlobalPlattDev.RunnerLogLoss:F6}, Brier {report.GlobalPlattDev.Brier:F6}, test LL {report.GlobalPlattTest.RunnerLogLoss:F6}, Brier {report.GlobalPlattTest.Brier:F6}");
             log($"[calibration] rank-bucket dev LL {report.RankBucketPlattDev.RunnerLogLoss:F6}, Brier {report.RankBucketPlattDev.Brier:F6}, test LL {report.RankBucketPlattTest.RunnerLogLoss:F6}, Brier {report.RankBucketPlattTest.Brier:F6}");
             log($"[calibration] field-bucket dev LL {report.FieldBucketPlattDev.RunnerLogLoss:F6}, Brier {report.FieldBucketPlattDev.Brier:F6}, test LL {report.FieldBucketPlattTest.RunnerLogLoss:F6}, Brier {report.FieldBucketPlattTest.Brier:F6}");
+            log($"[calibration] market-band dev LL {report.MarketProbabilityBucketPlattDev?.RunnerLogLoss:F6}, test LL {report.MarketProbabilityBucketPlattTest?.RunnerLogLoss:F6}");
+            log($"[calibration] refined rank-bucket dev LL {report.RefinedRankBucketPlattDev?.RunnerLogLoss:F6}, test LL {report.RefinedRankBucketPlattTest?.RunnerLogLoss:F6}, test race {report.RefinedRankBucketPlattTest?.RaceLogLoss:F6}");
+            log($"[calibration] rank->market stack dev LL {report.RankThenMarketBucketPlattDev?.RunnerLogLoss:F6}, test LL {report.RankThenMarketBucketPlattTest?.RunnerLogLoss:F6}, test race {report.RankThenMarketBucketPlattTest?.RaceLogLoss:F6}");
+            log($"[calibration] field->rank stack dev LL {report.FieldThenRankBucketPlattDev?.RunnerLogLoss:F6}, test LL {report.FieldThenRankBucketPlattTest?.RunnerLogLoss:F6}, test race {report.FieldThenRankBucketPlattTest?.RaceLogLoss:F6}");
+            log($"[calibration] field->rank->market stack dev LL {report.FieldThenRankThenMarketBucketPlattDev?.RunnerLogLoss:F6}, test LL {report.FieldThenRankThenMarketBucketPlattTest?.RunnerLogLoss:F6}, test race {report.FieldThenRankThenMarketBucketPlattTest?.RaceLogLoss:F6}");
+            log($"[calibration] model-rank buckets dev LL {report.ModelRankBucketPlattDev?.RunnerLogLoss:F6}, test LL {report.ModelRankBucketPlattTest?.RunnerLogLoss:F6}, test race {report.ModelRankBucketPlattTest?.RaceLogLoss:F6}");
+            foreach (var exponent in report.ProbabilityExponents)
+            {
+                log($"[calibration] exponent {exponent.Exponent:0.00} (current {report.CurrentProbabilityExponent:0.00}): " +
+                    $"base test race {exponent.BaselineTest?.RaceLogLoss:F6}, runner {exponent.BaselineTest?.RunnerLogLoss:F6}; " +
+                    $"rank test race {exponent.RankCalibratedTest?.RaceLogLoss:F6}, runner {exponent.RankCalibratedTest?.RunnerLogLoss:F6}, " +
+                    $"dev runner {exponent.RankCalibratedDev?.RunnerLogLoss:F6}");
+            }
+
+            foreach (var source in report.SourceCalibrations)
+            {
+                log($"[calibration] source {source.Source}: dev/test races {source.DevRaces}/{source.TestRaces}; " +
+                    $"baseline test race {source.BaselineTest?.RaceLogLoss:F6}, runner {source.BaselineTest?.RunnerLogLoss:F6}; " +
+                    $"source-rank test race {source.RankCalibratedTest?.RaceLogLoss:F6}, runner {source.RankCalibratedTest?.RunnerLogLoss:F6}; " +
+                    $"source-blend test race {source.BlendTest?.RaceLogLoss:F6}, runner {source.BlendTest?.RunnerLogLoss:F6} " +
+                    $"(a={source.BlendParameters?.ModelWeight:F3}, b={source.BlendParameters?.MarketWeight:F3})");
+            }
+            log($"[calibration] explanatory power: dev model R2 {report.BaselineDevInformation?.PseudoR2:F5} vs market {report.BaselineDevInformation?.MarketPseudoR2:F5} (delta {report.BaselineDevInformation?.DeltaR2:+0.00000;-0.00000;0.00000}); " +
+                $"test model R2 {report.BaselineTestInformation?.PseudoR2:F5} vs market {report.BaselineTestInformation?.MarketPseudoR2:F5} (delta {report.BaselineTestInformation?.DeltaR2:+0.00000;-0.00000;0.00000})");
+            log($"[calibration] starting-price baseline: dev race LL {report.StartingPriceDev?.RaceLogLoss:F6}, test race LL {report.StartingPriceTest?.RaceLogLoss:F6}; " +
+                $"model-vs-SP delta R2 dev {report.StartingPriceDevInformation?.DeltaR2:+0.00000;-0.00000;0.00000}, test {report.StartingPriceTestInformation?.DeltaR2:+0.00000;-0.00000;0.00000}");
+            LogMarketSourceBreakdown(report.TestByMarketSource, "test", log);
+            log($"[calibration] closing-line: dev residual-vs-SP-move corr {report.DevClosingLine?.ResidualVsSpMoveCorrelation:F4}, " +
+                $"test corr {report.TestClosingLine?.ResidualVsSpMoveCorrelation:F4}; " +
+                $"test model top-pick mean SP log-odds move {report.TestClosingLine?.ModelTopPickAverageSpMoveLogOdds:+0.0000;-0.0000;0.0000} " +
+                $"vs market favourite {report.TestClosingLine?.MarketFavouriteAverageSpMoveLogOdds:+0.0000;-0.0000;0.0000}, " +
+                $"positive-move rate {report.TestClosingLine?.ModelTopPickPositiveMoveRate:P1}");
+            log("[calibration] note: Anchor/Live rows use the T-N decision price; OpeningFallback rows use weaker opening odds. Judge live edge on Anchor/Live rows and against starting price.");
 
             return report;
         }
@@ -510,10 +740,19 @@ namespace HorseRacingML.ML
                 test,
                 observation => FieldBucketParametersFor(observation, report.FieldBucketParameters));
 
+            PopulateDiagnosticsAndMarketBuckets(report, dev, test, global);
+
             log($"[seed-cal] baseline fit raceLL {report.BaselineDev.RaceLogLoss:F6}, top1 {report.BaselineDev.Top1Accuracy:P2}, confirm raceLL {report.BaselineTest.RaceLogLoss:F6}, top1 {report.BaselineTest.Top1Accuracy:P2}");
             log($"[seed-cal] global confirm raceLL {report.GlobalPlattTest.RaceLogLoss:F6}, top1 {report.GlobalPlattTest.Top1Accuracy:P2}");
             log($"[seed-cal] field-bucket confirm raceLL {report.FieldBucketPlattTest.RaceLogLoss:F6}, top1 {report.FieldBucketPlattTest.Top1Accuracy:P2}");
             log($"[seed-cal] rank-bucket confirm raceLL {report.RankBucketPlattTest.RaceLogLoss:F6}, top1 {report.RankBucketPlattTest.Top1Accuracy:P2}");
+            log($"[seed-cal] market-band confirm raceLL {report.MarketProbabilityBucketPlattTest?.RaceLogLoss:F6}, " +
+                $"prior-vs-actual confirm delta {report.BaselineTestInformation?.DeltaR2:+0.00000;-0.00000;0.00000}");
+            log($"[seed-cal] starting-price confirm raceLL {report.StartingPriceTest?.RaceLogLoss:F6}, " +
+                $"model-vs-SP delta R2 {report.StartingPriceTestInformation?.DeltaR2:+0.00000;-0.00000;0.00000}");
+            LogMarketSourceBreakdown(report.TestByMarketSource, "seed-cal", log);
+            log($"[seed-cal] closing-line confirm corr {report.TestClosingLine?.ResidualVsSpMoveCorrelation:F4}, " +
+                $"top-pick mean SP move {report.TestClosingLine?.ModelTopPickAverageSpMoveLogOdds:+0.0000;-0.0000;0.0000}");
             return report;
         }
 
@@ -567,13 +806,30 @@ namespace HorseRacingML.ML
 
             var modelProbabilities = new double[indices.Count];
             var marketProbabilities = new double[indices.Count];
+            var startingPriceProbabilities = new double[indices.Count];
             var labels = new double[indices.Count];
+
             for (int k = 0; k < indices.Count; k++)
             {
                 int index = indices[k];
                 modelProbabilities[k] = Math.Max(0d, probabilities[index]) / modelSum;
                 marketProbabilities[k] = market[k] / marketSum;
                 labels[k] = runners[index].FinishPosition == 1 ? 1d : 0d;
+            }
+
+            var startingPrices = new decimal?[indices.Count];
+            for (int k = 0; k < indices.Count; k++)
+            {
+                int index = indices[k];
+                startingPrices[k] = runners[index].StartingPriceDecimal is decimal sp && sp > 1m
+                    ? sp
+                    : null;
+            }
+
+            var spBook = MarketBookProbabilities.FromDecimalPrices(startingPrices);
+            for (int k = 0; k < spBook.Length; k++)
+            {
+                startingPriceProbabilities[k] = spBook[k];
             }
 
             var ranks = Enumerable.Range(0, marketProbabilities.Length)
@@ -593,7 +849,10 @@ namespace HorseRacingML.ML
                 ModelProbabilities = modelProbabilities,
                 MarketProbabilities = marketProbabilities,
                 Labels = labels,
-                MarketRanks = marketRanks
+                MarketRanks = marketRanks,
+                StartingPriceProbabilities = startingPriceProbabilities,
+                MarketSourceCode = -1,
+                MarketAnchorCoverage = 0d
             };
         }
 
@@ -1282,6 +1541,60 @@ namespace HorseRacingML.ML
                                 raceDateValue is DateTime parsedRaceDate
                 ? parsedRaceDate
                 : default;
+            int marketSourceCode = -1;
+            if (rows[0].TryGetValue("MarketPriceSourceCode", out var sourceValue) &&
+                sourceValue is not null &&
+                HyperparameterTrainer.TrainingDataset.PreparedDataset.TryConvertToInt32(
+                    sourceValue,
+                    out var parsedSource))
+            {
+                marketSourceCode = parsedSource;
+            }
+
+            double marketAnchorCoverage = 0d;
+            if (TryGetDouble(rows[0], "MarketAnchorCoverage", out var coverageValue))
+            {
+                marketAnchorCoverage = coverageValue;
+            }
+
+            var startingPriceBook = new List<decimal?>(indices.Count);
+            for (int k = 0; k < indices.Count; k++)
+            {
+                int index = indices[k];
+                startingPriceBook.Add(
+                    TryGetDouble(rows[index], "SP_Decimal", out var spValue) && spValue > 1d
+                        ? (decimal)spValue
+                        : null);
+            }
+
+            var startingPriceProbabilities = MarketBookProbabilities.FromDecimalPrices(startingPriceBook);
+            string raceType = rows[0].TryGetValue("RaceType", out var raceTypeValue)
+                ? (raceTypeValue?.ToString() ?? "unknown").Trim().ToLowerInvariant()
+                : "unknown";
+            string surfaceRaw = rows[0].TryGetValue("Surface", out var surfaceValue)
+                ? (surfaceValue?.ToString() ?? "unknown").Trim().ToLowerInvariant()
+                : "unknown";
+            string surface = surfaceRaw.Contains("all") || surfaceRaw.Contains("standard") || surfaceRaw.Contains("dirt")
+                ? "allweather"
+                : surfaceRaw.Contains("turf") ? "turf" : "unknown";
+            int raceClass = 0;
+            if (rows[0].TryGetValue("Class", out var classValue) && classValue is not null)
+            {
+                HyperparameterTrainer.TrainingDataset.PreparedDataset.TryConvertToInt32(classValue, out raceClass);
+            }
+            double entropy = 0d;
+            if (marketProbabilities.Length > 1)
+            {
+                double maxEntropy = Math.Log(marketProbabilities.Length);
+                foreach (var probability in marketProbabilities)
+                {
+                    if (probability > 0d)
+                    {
+                        entropy -= probability * Math.Log(probability);
+                    }
+                }
+                entropy = maxEntropy > 0d ? Math.Clamp(entropy / maxEntropy, 0d, 1d) : 0d;
+            }
             return new Observation
             {
                 RaceId = race.RaceId,
@@ -1289,8 +1602,231 @@ namespace HorseRacingML.ML
                 ModelProbabilities = modelProbabilities,
                 MarketProbabilities = marketProbabilities,
                 Labels = labels,
-                MarketRanks = marketRanks
+                MarketRanks = marketRanks,
+                RaceType = string.IsNullOrWhiteSpace(raceType) ? "unknown" : raceType,
+                Surface = surface,
+                RaceClass = raceClass,
+                MarketEntropy = entropy,
+                StartingPriceProbabilities = startingPriceProbabilities,
+                MarketSourceCode = marketSourceCode,
+                MarketAnchorCoverage = marketAnchorCoverage
             };
+        }
+
+        private static Dictionary<string, int> BuildContextBuckets(IReadOnlyList<Observation> observations)
+        {
+            var buckets = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var observation in observations)
+            {
+                string key = ContextBucketKey(observation);
+                buckets[key] = buckets.TryGetValue(key, out var count) ? count + 1 : 1;
+            }
+            return buckets;
+        }
+
+        private static string ContextBucketKey(Observation observation)
+        {
+            // Concatenate the transparent context families so one shrunk
+            // blend parameter can capture interactions (for example big
+            // competitive handicaps vs small-field conditions races).
+            string field = observation.FieldSize <= 6 ? "f<=6"
+                : observation.FieldSize <= 9 ? "f7-9"
+                : observation.FieldSize <= 12 ? "f10-12"
+                : "f13+";
+            string entropy = observation.MarketEntropy < 0.55 ? "eLow"
+                : observation.MarketEntropy < 0.75 ? "eMid"
+                : "eHigh";
+            string raceType = observation.RaceType switch
+            {
+                "flat" => "flat",
+                "hurdle" => "hurdle",
+                "chase" => "chase",
+                "nh flat" => "nhflat",
+                _ => "other"
+            };
+            string raceClass = observation.RaceClass switch
+            {
+                1 or 2 => "c12",
+                3 or 4 => "c34",
+                5 or 6 or 7 => "c57",
+                _ => "cOther"
+            };
+            return $"{field}|{entropy}|{raceType}|{observation.Surface}|{raceClass}";
+        }
+
+        private static ContextBlendParameters FitBlend(
+            IReadOnlyList<Observation> observations,
+            Func<Observation, bool> predicate,
+            string bucket,
+            ContextBlendParameters? globalFallback,
+            double shrinkage)
+        {
+            var selected = observations.Where(predicate).ToList();
+            if (selected.Count == 0 ||
+                (globalFallback is not null && selected.Count < 60))
+            {
+                return globalFallback is not null
+                    ? new ContextBlendParameters
+                    {
+                        Bucket = bucket,
+                        Races = selected.Count,
+                        ModelWeight = globalFallback.ModelWeight,
+                        MarketWeight = globalFallback.MarketWeight
+                    }
+                    : new ContextBlendParameters { Bucket = bucket, Races = 0, ModelWeight = 1d, MarketWeight = 1d };
+            }
+
+            double fallbackA = globalFallback?.ModelWeight ?? 1d;
+            double fallbackB = globalFallback?.MarketWeight ?? 1d;
+            double bestLoss = double.MaxValue;
+            double bestA = fallbackA;
+            double bestB = fallbackB;
+
+            double Evaluate(double a, double b)
+            {
+                double loss = BlendRaceLogLoss(selected, a, b);
+                if (!double.IsFinite(loss))
+                {
+                    return double.MaxValue;
+                }
+                if (shrinkage > 0d && globalFallback is not null)
+                {
+                    loss += shrinkage * ((a - fallbackA) * (a - fallbackA) + (b - fallbackB) * (b - fallbackB));
+                }
+                return loss;
+            }
+
+            for (double a = 0d; a <= 1.5001d; a += 0.1d)
+            {
+                for (double b = 0d; b <= 1.5001d; b += 0.1d)
+                {
+                    double loss = Evaluate(a, b);
+                    if (loss < bestLoss)
+                    {
+                        bestLoss = loss;
+                        bestA = a;
+                        bestB = b;
+                    }
+                }
+            }
+            double coarseA = bestA;
+            double coarseB = bestB;
+            for (double a = Math.Max(0d, coarseA - 0.1d); a <= coarseA + 0.1001d; a += 0.02d)
+            {
+                for (double b = Math.Max(0d, coarseB - 0.1d); b <= coarseB + 0.1001d; b += 0.02d)
+                {
+                    double loss = Evaluate(a, b);
+                    if (loss < bestLoss)
+                    {
+                        bestLoss = loss;
+                        bestA = a;
+                        bestB = b;
+                    }
+                }
+            }
+
+            return new ContextBlendParameters
+            {
+                Bucket = bucket,
+                Races = selected.Count,
+                ModelWeight = Math.Round(bestA, 4),
+                MarketWeight = Math.Round(bestB, 4)
+            };
+        }
+
+        private static double BlendRaceLogLoss(IReadOnlyList<Observation> observations, double a, double b)
+        {
+            double loss = 0d;
+            int count = 0;
+            foreach (var observation in observations)
+            {
+                int length = observation.ModelProbabilities.Length;
+                if (length == 0)
+                {
+                    continue;
+                }
+                var logits = new double[length];
+                double max = double.NegativeInfinity;
+                for (int i = 0; i < length; i++)
+                {
+                    double pModel = Math.Clamp(observation.ModelProbabilities[i], 1e-12, 1d);
+                    double pMarket = Math.Clamp(observation.MarketProbabilities[i], 1e-12, 1d);
+                    double value = a * Math.Log(pModel) + b * Math.Log(pMarket);
+                    logits[i] = value;
+                    if (value > max) max = value;
+                }
+                double sum = 0d;
+                for (int i = 0; i < length; i++)
+                {
+                    logits[i] = Math.Exp(logits[i] - max);
+                    sum += logits[i];
+                }
+                if (sum <= double.Epsilon || !double.IsFinite(sum))
+                {
+                    continue;
+                }
+                double winnerMass = 0d;
+                for (int i = 0; i < length; i++)
+                {
+                    if (observation.Labels[i] >= 0.5d)
+                    {
+                        winnerMass += logits[i] / sum;
+                    }
+                }
+                if (winnerMass <= double.Epsilon)
+                {
+                    continue;
+                }
+                loss -= Math.Log(Math.Clamp(winnerMass, 1e-12, 1d));
+                count++;
+            }
+            return count == 0 ? double.MaxValue : loss / count;
+        }
+
+        private static RaceEvaluationMetrics EvaluateWithBlend(
+            IReadOnlyList<Observation> observations,
+            Func<Observation, ContextBlendParameters> parametersFor)
+        {
+            var predictions = new List<float>();
+            var labels = new List<float>();
+            var raceIds = new List<int>();
+            foreach (var observation in observations)
+            {
+                var parameters = parametersFor(observation);
+                int length = observation.ModelProbabilities.Length;
+                if (length == 0)
+                {
+                    continue;
+                }
+                var logits = new double[length];
+                double max = double.NegativeInfinity;
+                for (int i = 0; i < length; i++)
+                {
+                    double pModel = Math.Clamp(observation.ModelProbabilities[i], 1e-12, 1d);
+                    double pMarket = Math.Clamp(observation.MarketProbabilities[i], 1e-12, 1d);
+                    double value = parameters.ModelWeight * Math.Log(pModel) +
+                                   parameters.MarketWeight * Math.Log(pMarket);
+                    logits[i] = value;
+                    if (value > max) max = value;
+                }
+                double sum = 0d;
+                for (int i = 0; i < length; i++)
+                {
+                    logits[i] = Math.Exp(logits[i] - max);
+                    sum += logits[i];
+                }
+                if (sum <= double.Epsilon || !double.IsFinite(sum))
+                {
+                    continue;
+                }
+                for (int i = 0; i < length; i++)
+                {
+                    predictions.Add((float)(logits[i] / sum));
+                    labels.Add((float)observation.Labels[i]);
+                    raceIds.Add(observation.RaceId);
+                }
+            }
+            return RaceMetrics.Compute(raceIds, predictions, labels);
         }
 
         private static RaceEvaluationMetrics Evaluate(IReadOnlyList<Observation> observations)
@@ -1315,6 +1851,713 @@ namespace HorseRacingML.ML
             }
 
             return RaceMetrics.Compute(raceIds, predictions, labels);
+        }
+
+        // Probability bands used by Benter's public-vs-actual calibration
+        // tables. The upper edge of the last band includes 1.0.
+        private static readonly double[] CalibrationBinEdges =
+        {
+            0.010, 0.025, 0.050, 0.100, 0.150, 0.200, 0.250, 0.300, 0.400, 1.000001
+        };
+
+        private static string CalibrationBinLabel(int bucket)
+        {
+            double lower = bucket == 0 ? 0d : CalibrationBinEdges[bucket - 1];
+            double upper = CalibrationBinEdges[bucket];
+            return $"{lower:0.000}-{upper:0.000}";
+        }
+
+        private static void PopulateDiagnosticsAndMarketBuckets(
+            Report report,
+            IReadOnlyList<Observation> dev,
+            IReadOnlyList<Observation> test,
+            PlattParameters global,
+            double currentProbabilityExponent = 1d)
+        {
+            report.BaselineDevInformation = EvaluateInformation(dev);
+            report.BaselineTestInformation = EvaluateInformation(test);
+            report.StartingPriceDev = EvaluateStartingPrice(dev);
+            report.StartingPriceTest = EvaluateStartingPrice(test);
+            report.StartingPriceDevInformation = EvaluateInformationVersusStartingPrice(dev);
+            report.StartingPriceTestInformation = EvaluateInformationVersusStartingPrice(test);
+            report.DevByMarketSource = BuildMarketSourceBreakdown(dev);
+            report.TestByMarketSource = BuildMarketSourceBreakdown(test);
+            report.DevClosingLine = BuildClosingLineDiagnostics(dev);
+            report.TestClosingLine = BuildClosingLineDiagnostics(test);
+
+            // Benter-style reliability tables overall and conditioned on the
+            // model disagreeing with the public odds. The conditioned tables
+            // expose raw-model overconfidence: when the model is above the
+            // market its actual win rate is usually lower than predicted.
+            report.DevReliability = BuildCalibrationBins(dev, (_, _) => true);
+            report.TestReliability = BuildCalibrationBins(test, (_, _) => true);
+            report.DevModelAboveMarket = BuildCalibrationBins(
+                dev, (observation, index) => observation.ModelProbabilities[index] > observation.MarketProbabilities[index]);
+            report.DevModelBelowMarket = BuildCalibrationBins(
+                dev, (observation, index) => observation.ModelProbabilities[index] < observation.MarketProbabilities[index]);
+            report.TestModelAboveMarket = BuildCalibrationBins(
+                test, (observation, index) => observation.ModelProbabilities[index] > observation.MarketProbabilities[index]);
+            report.TestModelBelowMarket = BuildCalibrationBins(
+                test, (observation, index) => observation.ModelProbabilities[index] < observation.MarketProbabilities[index]);
+
+            // Favourite-longshot calibration: a separate Platt slope/intercept
+            // for each no-vig market-probability band. Fitted strictly on dev
+            // and frozen for the out-of-time test window.
+            foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
+            {
+                var parameters = FitPlatt(
+                    dev,
+                    (observation, runnerIndex) =>
+                        MarketProbabilityBucketFor(observation.MarketProbabilities[runnerIndex]) == bucket,
+                    $"market-{bucket}",
+                    fallback: global);
+                report.MarketProbabilityBucketParameters.Add(parameters);
+            }
+
+            report.MarketProbabilityBucketPlattDev = EvaluateWithCalibration(
+                dev,
+                observation => MarketProbabilityBucketParametersFor(observation, report.MarketProbabilityBucketParameters));
+            report.MarketProbabilityBucketPlattTest = EvaluateWithCalibration(
+                test,
+                observation => MarketProbabilityBucketParametersFor(observation, report.MarketProbabilityBucketParameters));
+
+            // Finer Newton/IRLS fit of the rank-bucket Platt parameters.
+            foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
+            {
+                report.RefinedRankBucketParameters.Add(FitPlattRefined(
+                    dev,
+                    (observation, runnerIndex) =>
+                        RankBucketForRank(observation.MarketRanks[runnerIndex]) == bucket,
+                    $"rank-{bucket}",
+                    fallback: global));
+            }
+
+            report.RefinedRankBucketPlattDev = EvaluateWithCalibration(
+                dev,
+                observation => RankBucketParametersFor(observation, report.RefinedRankBucketParameters));
+            report.RefinedRankBucketPlattTest = EvaluateWithCalibration(
+                test,
+                observation => RankBucketParametersFor(observation, report.RefinedRankBucketParameters));
+
+            // Sequential rank -> market-band calibration. The second stage is
+            // fitted on the rank-calibrated dev probabilities, matching the
+            // runtime order (rank buckets then market-probability bands).
+            var rankDevProbabilities = BuildPipelineProbabilities(
+                dev,
+                observation => RankBucketParametersFor(observation, report.RankBucketParameters));
+            foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
+            {
+                report.RankThenMarketBucketParameters.Add(FitPlatt(
+                    dev,
+                    (observation, runnerIndex) =>
+                        MarketProbabilityBucketFor(observation.MarketProbabilities[runnerIndex]) == bucket,
+                    $"rank-then-market-{bucket}",
+                    fallback: global,
+                    probabilitySelector: (observation, runnerIndex) =>
+                        rankDevProbabilities[observation][runnerIndex]));
+            }
+
+            report.RankThenMarketBucketPlattDev = EvaluateProbabilities(
+                dev,
+                BuildPipelineProbabilities(
+                    dev,
+                    observation => RankBucketParametersFor(observation, report.RankBucketParameters),
+                    observation => MarketProbabilityBucketParametersFor(
+                        observation,
+                        report.RankThenMarketBucketParameters)));
+            report.RankThenMarketBucketPlattTest = EvaluateProbabilities(
+                test,
+                BuildPipelineProbabilities(
+                    test,
+                    observation => RankBucketParametersFor(observation, report.RankBucketParameters),
+                    observation => MarketProbabilityBucketParametersFor(
+                        observation,
+                        report.RankThenMarketBucketParameters)));
+
+            // Sequential field -> rank calibration (runtime order: field then rank).
+            var fieldDevProbabilities = BuildPipelineProbabilities(
+                dev,
+                observation => FieldBucketParametersFor(observation, report.FieldBucketParameters));
+            foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
+            {
+                report.FieldThenRankBucketParameters.Add(FitPlatt(
+                    dev,
+                    (observation, runnerIndex) =>
+                        RankBucketForRank(observation.MarketRanks[runnerIndex]) == bucket,
+                    $"field-rank-{bucket}",
+                    fallback: global,
+                    probabilitySelector: (observation, runnerIndex) =>
+                        fieldDevProbabilities[observation][runnerIndex]));
+            }
+
+            report.FieldThenRankBucketPlattDev = EvaluateProbabilities(
+                dev,
+                BuildPipelineProbabilities(
+                    dev,
+                    observation => FieldBucketParametersFor(observation, report.FieldBucketParameters),
+                    observation => RankBucketParametersFor(observation, report.FieldThenRankBucketParameters)));
+            report.FieldThenRankBucketPlattTest = EvaluateProbabilities(
+                test,
+                BuildPipelineProbabilities(
+                    test,
+                    observation => FieldBucketParametersFor(observation, report.FieldBucketParameters),
+                    observation => RankBucketParametersFor(observation, report.FieldThenRankBucketParameters)));
+
+            // Sequential field -> rank -> market calibration.
+            var fieldRankDevProbabilities = BuildPipelineProbabilities(
+                dev,
+                observation => FieldBucketParametersFor(observation, report.FieldBucketParameters),
+                observation => RankBucketParametersFor(observation, report.FieldThenRankBucketParameters));
+            foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
+            {
+                report.FieldThenRankThenMarketBucketParameters.Add(FitPlatt(
+                    dev,
+                    (observation, runnerIndex) =>
+                        MarketProbabilityBucketFor(observation.MarketProbabilities[runnerIndex]) == bucket,
+                    $"field-rank-then-market-{bucket}",
+                    fallback: global,
+                    probabilitySelector: (observation, runnerIndex) =>
+                        fieldRankDevProbabilities[observation][runnerIndex]));
+            }
+
+            report.FieldThenRankThenMarketBucketPlattDev = EvaluateProbabilities(
+                dev,
+                BuildPipelineProbabilities(
+                    dev,
+                    observation => FieldBucketParametersFor(observation, report.FieldBucketParameters),
+                    observation => RankBucketParametersFor(observation, report.FieldThenRankBucketParameters),
+                    observation => MarketProbabilityBucketParametersFor(
+                        observation,
+                        report.FieldThenRankThenMarketBucketParameters)));
+            report.FieldThenRankThenMarketBucketPlattTest = EvaluateProbabilities(
+                test,
+                BuildPipelineProbabilities(
+                    test,
+                    observation => FieldBucketParametersFor(observation, report.FieldBucketParameters),
+                    observation => RankBucketParametersFor(observation, report.FieldThenRankBucketParameters),
+                    observation => MarketProbabilityBucketParametersFor(
+                        observation,
+                        report.FieldThenRankThenMarketBucketParameters)));
+
+            // Calibration buckets selected by the model's own probability rank.
+            var modelRanksDev = BuildModelRanks(dev);
+            var modelRanksTest = BuildModelRanks(test);
+            foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
+            {
+                report.ModelRankBucketParameters.Add(FitPlattRefined(
+                    dev,
+                    (observation, runnerIndex) =>
+                        RankBucketForRank(modelRanksDev[observation][runnerIndex]) == bucket,
+                    $"model-rank-{bucket}",
+                    fallback: global));
+            }
+
+            report.ModelRankBucketPlattDev = EvaluateWithCalibration(
+                dev,
+                observation => RankBucketParametersForRanks(
+                    observation,
+                    modelRanksDev[observation],
+                    report.ModelRankBucketParameters));
+            report.ModelRankBucketPlattTest = EvaluateWithCalibration(
+                test,
+                observation => RankBucketParametersForRanks(
+                    observation,
+                    modelRanksTest[observation],
+                    report.ModelRankBucketParameters));
+
+            // Final probability-exponent grid. Observations already include the
+            // artifact's current exponent, so candidate e maps to a relative
+            // power ratio e/current before refitting rank calibration.
+            double normalizedCurrentExponent = currentProbabilityExponent > 0d
+                ? currentProbabilityExponent
+                : 1d;
+            report.CurrentProbabilityExponent = normalizedCurrentExponent;
+            var exponentCandidates = new List<double>();
+            for (double exponent = 0.86; exponent <= 1.1001; exponent += 0.02)
+            {
+                exponentCandidates.Add(Math.Round(exponent, 2));
+            }
+
+            if (!exponentCandidates.Any(exponent =>
+                    Math.Abs(exponent - normalizedCurrentExponent) < 1e-6))
+            {
+                exponentCandidates.Add(Math.Round(normalizedCurrentExponent, 4));
+            }
+
+            foreach (double exponent in exponentCandidates
+                .Distinct()
+                .OrderBy(exponent => exponent))
+            {
+                double ratio = exponent / normalizedCurrentExponent;
+                var scaledDev = RescaleModelProbabilities(dev, ratio);
+                var scaledTest = RescaleModelProbabilities(test, ratio);
+                var candidate = new ProbabilityExponentCandidate
+                {
+                    Exponent = exponent,
+                    BaselineDev = Evaluate(scaledDev),
+                    BaselineTest = Evaluate(scaledTest)
+                };
+                var candidateRankParams = FitRankBucketParameters(
+                    scaledDev,
+                    global,
+                    $"exp-{exponent:0.00}");
+                candidate.RankBucketParameters.AddRange(candidateRankParams);
+                candidate.RankCalibratedDev = EvaluateWithCalibration(
+                    scaledDev,
+                    observation => RankBucketParametersFor(observation, candidateRankParams));
+                candidate.RankCalibratedTest = EvaluateWithCalibration(
+                    scaledTest,
+                    observation => RankBucketParametersFor(observation, candidateRankParams));
+                report.ProbabilityExponents.Add(candidate);
+            }
+
+            // Per-market-source calibration and model-vs-market blend.
+            var sourceCodes = dev.Concat(test)
+                .Select(observation => observation.MarketSourceCode)
+                .Distinct()
+                .OrderBy(code => MarketSourceRank(MarketSourceLabelFor(code)))
+                .ToList();
+            foreach (int code in sourceCodes)
+            {
+                var sourceDev = dev.Where(observation => observation.MarketSourceCode == code).ToList();
+                var sourceTest = test.Where(observation => observation.MarketSourceCode == code).ToList();
+                if (sourceDev.Count == 0 && sourceTest.Count == 0)
+                {
+                    continue;
+                }
+
+                var sourceReport = new SourceCalibrationReport
+                {
+                    SourceCode = code,
+                    Source = MarketSourceLabelFor(code),
+                    DevRaces = sourceDev.Count,
+                    TestRaces = sourceTest.Count,
+                    BaselineDev = sourceDev.Count > 0 ? Evaluate(sourceDev) : null,
+                    BaselineTest = sourceTest.Count > 0 ? Evaluate(sourceTest) : null
+                };
+                if (sourceDev.Count > 0)
+                {
+                    foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
+                    {
+                        var fallback = report.RefinedRankBucketParameters.Count > bucket
+                            ? report.RefinedRankBucketParameters[bucket]
+                            : global;
+                        sourceReport.RankBucketParameters.Add(FitPlattRefined(
+                            sourceDev,
+                            (observation, runnerIndex) =>
+                                RankBucketForRank(observation.MarketRanks[runnerIndex]) == bucket,
+                            $"source-{code}-rank-{bucket}",
+                            fallback: fallback));
+                    }
+
+                    sourceReport.RankCalibratedDev = EvaluateWithCalibration(
+                        sourceDev,
+                        observation => RankBucketParametersFor(observation, sourceReport.RankBucketParameters));
+                    if (sourceTest.Count > 0)
+                    {
+                        sourceReport.RankCalibratedTest = EvaluateWithCalibration(
+                            sourceTest,
+                            observation => RankBucketParametersFor(observation, sourceReport.RankBucketParameters));
+                    }
+
+                    if (sourceDev.Count >= 20)
+                    {
+                        var blendParameters = FitBlend(
+                            sourceDev,
+                            _ => true,
+                            $"source-{code}",
+                            globalFallback: null,
+                            shrinkage: 0d);
+                        sourceReport.BlendParameters = blendParameters;
+                        sourceReport.BlendDev = EvaluateWithBlend(sourceDev, _ => blendParameters);
+                        if (sourceTest.Count > 0)
+                        {
+                            sourceReport.BlendTest = EvaluateWithBlend(sourceTest, _ => blendParameters);
+                        }
+                    }
+                }
+
+                report.SourceCalibrations.Add(sourceReport);
+            }
+        }
+
+        internal static RaceInformationMetrics EvaluateInformation(IReadOnlyList<Observation> observations)
+        {
+            return EvaluateInformationWithReference(
+                       observations,
+                       observation => observation.MarketProbabilities)
+                   ?? new RaceInformationMetrics(0d, null, null, 0d, 0);
+        }
+
+        internal static RaceInformationMetrics? EvaluateInformationVersusStartingPrice(
+            IReadOnlyList<Observation> observations)
+        {
+            return EvaluateInformationWithReference(
+                observations,
+                observation => observation.StartingPriceProbabilities);
+        }
+
+        private static RaceInformationMetrics? EvaluateInformationWithReference(
+            IReadOnlyList<Observation> observations,
+            Func<Observation, double[]> referenceSelector)
+        {
+            var raceIds = new List<int>();
+            var model = new List<float>();
+            var reference = new List<float>();
+            var labels = new List<float>();
+            foreach (var observation in observations)
+            {
+                var referenceValues = referenceSelector(observation);
+                if (referenceValues is null ||
+                    referenceValues.Length != observation.ModelProbabilities.Length ||
+                    referenceValues.Length != observation.Labels.Length ||
+                    !referenceValues.Any(value => double.IsFinite(value) && value > 0d))
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < observation.ModelProbabilities.Length; i++)
+                {
+                    raceIds.Add(observation.RaceId);
+                    model.Add((float)observation.ModelProbabilities[i]);
+                    reference.Add((float)(double.IsFinite(referenceValues[i]) && referenceValues[i] > 0d
+                        ? referenceValues[i]
+                        : 0d));
+                    labels.Add((float)observation.Labels[i]);
+                }
+            }
+
+            if (raceIds.Count == 0)
+            {
+                return null;
+            }
+
+            var result = RaceMetrics.ComputeInformationMetrics(raceIds, model, labels, reference);
+            return result.RaceCount > 0 ? result : null;
+        }
+
+        internal static RaceEvaluationMetrics? EvaluateStartingPrice(
+            IReadOnlyList<Observation> observations)
+        {
+            return EvaluateVariant(observations, observation => observation.StartingPriceProbabilities);
+        }
+
+        internal static List<MarketSourceBreakdown> BuildMarketSourceBreakdown(
+            IReadOnlyList<Observation> observations)
+        {
+            var breakdown = new List<MarketSourceBreakdown>();
+            foreach (var group in observations
+                .GroupBy(observation => MarketSourceLabelFor(observation.MarketSourceCode))
+                .OrderBy(group => MarketSourceRank(group.Key)))
+            {
+                var items = group.ToList();
+                breakdown.Add(new MarketSourceBreakdown
+                {
+                    Source = group.Key,
+                    Races = items.Count,
+                    Model = EvaluateVariant(items, observation => observation.ModelProbabilities),
+                    Market = EvaluateVariant(items, observation => observation.MarketProbabilities),
+                    StartingPrice = EvaluateVariant(items, observation => observation.StartingPriceProbabilities),
+                    InformationVsMarket = EvaluateInformationWithReference(
+                        items,
+                        observation => observation.MarketProbabilities),
+                    InformationVsStartingPrice = EvaluateInformationWithReference(
+                        items,
+                        observation => observation.StartingPriceProbabilities)
+                });
+            }
+
+            return breakdown;
+        }
+
+        internal static string MarketSourceLabelFor(int sourceCode)
+        {
+            return sourceCode switch
+            {
+                1 => "Anchor",
+                2 => "Live",
+                3 => "OpeningFallback",
+                0 => "None",
+                _ => "Unknown"
+            };
+        }
+
+        private static int MarketSourceRank(string label)
+        {
+            return label switch
+            {
+                "Anchor" => 0,
+                "Live" => 1,
+                "OpeningFallback" => 2,
+                "None" => 3,
+                _ => 4
+            };
+        }
+
+        private static RaceEvaluationMetrics? EvaluateVariant(
+            IReadOnlyList<Observation> observations,
+            Func<Observation, double[]> selector)
+        {
+            var predictions = new List<float>();
+            var labels = new List<float>();
+            var raceIds = new List<int>();
+            foreach (var observation in observations)
+            {
+                var values = selector(observation);
+                if (values is null || values.Length != observation.Labels.Length)
+                {
+                    continue;
+                }
+
+                double sum = 0d;
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if (double.IsFinite(values[i]) && values[i] > 0d)
+                    {
+                        sum += values[i];
+                    }
+                }
+
+                if (sum <= double.Epsilon || !double.IsFinite(sum))
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < values.Length; i++)
+                {
+                    predictions.Add((float)(double.IsFinite(values[i]) && values[i] > 0d
+                        ? values[i] / sum
+                        : 0d));
+                    labels.Add((float)observation.Labels[i]);
+                    raceIds.Add(observation.RaceId);
+                }
+            }
+
+            var metrics = RaceMetrics.Compute(raceIds, predictions, labels);
+            return metrics.RunnerCount > 0 ? metrics : null;
+        }
+
+        internal static ClosingLineDiagnostics BuildClosingLineDiagnostics(
+            IReadOnlyList<Observation> observations)
+        {
+            var residualValues = new List<double>();
+            var moveValues = new List<double>();
+            double modelTopMoveSum = 0d;
+            double marketFavouriteMoveSum = 0d;
+            int raceCount = 0;
+            int topPickCount = 0;
+            int positiveTopPickMoves = 0;
+
+            static double Logit(double probability)
+            {
+                double clamped = Math.Clamp(probability, 1e-9, 1d - 1e-9);
+                return Math.Log(clamped / (1d - clamped));
+            }
+
+            foreach (var observation in observations)
+            {
+                int count = observation.ModelProbabilities.Length;
+                if (count < 2 ||
+                    observation.MarketProbabilities.Length != count ||
+                    observation.StartingPriceProbabilities.Length != count)
+                {
+                    continue;
+                }
+
+                bool hasCompleteSp = true;
+                for (int i = 0; i < count; i++)
+                {
+                    double sp = observation.StartingPriceProbabilities[i];
+                    if (!(sp > 1e-9d) || !double.IsFinite(sp))
+                    {
+                        hasCompleteSp = false;
+                        break;
+                    }
+                }
+
+                if (!hasCompleteSp)
+                {
+                    continue;
+                }
+
+                raceCount++;
+                int modelPick = -1;
+                int marketFavourite = -1;
+                double bestModel = double.NegativeInfinity;
+                double bestMarket = double.NegativeInfinity;
+                for (int i = 0; i < count; i++)
+                {
+                    double pModel = Math.Clamp(observation.ModelProbabilities[i], 1e-9, 1d - 1e-9);
+                    double pMarket = Math.Clamp(observation.MarketProbabilities[i], 1e-9, 1d - 1e-9);
+                    double pSp = Math.Clamp(observation.StartingPriceProbabilities[i], 1e-9, 1d - 1e-9);
+                    double marketLogit = Logit(pMarket);
+                    double spLogit = Logit(pSp);
+                    residualValues.Add(Logit(pModel) - marketLogit);
+                    moveValues.Add(spLogit - marketLogit);
+                    if (pModel > bestModel)
+                    {
+                        bestModel = pModel;
+                        modelPick = i;
+                    }
+
+                    if (pMarket > bestMarket)
+                    {
+                        bestMarket = pMarket;
+                        marketFavourite = i;
+                    }
+                }
+
+                if (modelPick >= 0)
+                {
+                    double move = Logit(observation.StartingPriceProbabilities[modelPick]) -
+                                  Logit(observation.MarketProbabilities[modelPick]);
+                    modelTopMoveSum += move;
+                    topPickCount++;
+                    if (move > 0d)
+                    {
+                        positiveTopPickMoves++;
+                    }
+                }
+
+                if (marketFavourite >= 0)
+                {
+                    marketFavouriteMoveSum +=
+                        Logit(observation.StartingPriceProbabilities[marketFavourite]) -
+                        Logit(observation.MarketProbabilities[marketFavourite]);
+                }
+            }
+
+            double correlation = 0d;
+            if (residualValues.Count > 1 && residualValues.Count == moveValues.Count)
+            {
+                double meanResidual = residualValues.Average();
+                double meanMove = moveValues.Average();
+                double covariance = 0d;
+                double residualVariance = 0d;
+                double moveVariance = 0d;
+                for (int i = 0; i < residualValues.Count; i++)
+                {
+                    double dr = residualValues[i] - meanResidual;
+                    double dm = moveValues[i] - meanMove;
+                    covariance += dr * dm;
+                    residualVariance += dr * dr;
+                    moveVariance += dm * dm;
+                }
+
+                double denominator = Math.Sqrt(residualVariance * moveVariance);
+                if (denominator > 1e-12 && double.IsFinite(denominator))
+                {
+                    correlation = covariance / denominator;
+                }
+            }
+
+            return new ClosingLineDiagnostics
+            {
+                Races = raceCount,
+                Runners = residualValues.Count,
+                ResidualVsSpMoveCorrelation = correlation,
+                ModelTopPickAverageSpMoveLogOdds = topPickCount > 0 ? modelTopMoveSum / topPickCount : 0d,
+                MarketFavouriteAverageSpMoveLogOdds = raceCount > 0 ? marketFavouriteMoveSum / raceCount : 0d,
+                ModelTopPickPositiveMoveRate = topPickCount > 0
+                    ? (double)positiveTopPickMoves / topPickCount
+                    : 0d
+            };
+        }
+
+        private static void LogMarketSourceBreakdown(
+            IReadOnlyList<MarketSourceBreakdown> rows,
+            string label,
+            Action<string> log)
+        {
+            foreach (var row in rows)
+            {
+                log($"[calibration] {label} source {row.Source}: races {row.Races}, " +
+                    $"model raceLL {row.Model?.RaceLogLoss:F5}, market {row.Market?.RaceLogLoss:F5}, " +
+                    $"SP {row.StartingPrice?.RaceLogLoss:F5}, " +
+                    $"model-vs-market delta R2 {row.InformationVsMarket?.DeltaR2:+0.00000;-0.00000;0.00000}, " +
+                    $"model-vs-SP delta R2 {row.InformationVsStartingPrice?.DeltaR2:+0.00000;-0.00000;0.00000}");
+            }
+        }
+
+        private static List<CalibrationBin> BuildCalibrationBins(
+            IReadOnlyList<Observation> observations,
+            Func<Observation, int, bool> predicate)
+        {
+            int binCount = CalibrationBinEdges.Length;
+            var counts = new int[binCount];
+            var predictedSums = new double[binCount];
+            var wins = new int[binCount];
+            foreach (var observation in observations)
+            {
+                for (int i = 0; i < observation.ModelProbabilities.Length; i++)
+                {
+                    if (!predicate(observation, i))
+                    {
+                        continue;
+                    }
+
+                    double probability = Math.Clamp(observation.ModelProbabilities[i], 0d, 1d);
+                    int bucket = binCount - 1;
+                    for (int b = 0; b < binCount; b++)
+                    {
+                        if (probability < CalibrationBinEdges[b])
+                        {
+                            bucket = b;
+                            break;
+                        }
+                    }
+
+                    counts[bucket]++;
+                    predictedSums[bucket] += probability;
+                    if (observation.Labels[i] >= 0.5d)
+                    {
+                        wins[bucket]++;
+                    }
+                }
+            }
+
+            var rows = new List<CalibrationBin>(binCount);
+            for (int b = 0; b < binCount; b++)
+            {
+                double meanPredicted = counts[b] > 0 ? predictedSums[b] / counts[b] : 0d;
+                double actual = counts[b] > 0 ? (double)wins[b] / counts[b] : 0d;
+                rows.Add(new CalibrationBin
+                {
+                    Bucket = CalibrationBinLabel(b),
+                    Runners = counts[b],
+                    MeanPredicted = meanPredicted,
+                    ActualWinRate = actual,
+                    Difference = actual - meanPredicted
+                });
+            }
+
+            return rows;
+        }
+
+        private static int MarketProbabilityBucketFor(double marketProbability)
+        {
+            return marketProbability switch
+            {
+                <= 0.03 => 0,
+                <= 0.08 => 1,
+                <= 0.15 => 2,
+                <= 0.28 => 3,
+                _ => 4
+            };
+        }
+
+        private static IReadOnlyList<PlattParameters> MarketProbabilityBucketParametersFor(
+            Observation observation,
+            IReadOnlyList<PlattParameters> parameters)
+        {
+            var output = new PlattParameters[observation.FieldSize];
+            for (int i = 0; i < output.Length; i++)
+            {
+                int bucket = MarketProbabilityBucketFor(observation.MarketProbabilities[i]);
+                output[i] = parameters[Math.Clamp(bucket, 0, parameters.Count - 1)];
+            }
+
+            return output;
         }
 
         private static RaceEvaluationMetrics EvaluateWithCalibration(
@@ -1356,18 +2599,210 @@ namespace HorseRacingML.ML
             return RaceMetrics.Compute(raceIds, predictions, labels);
         }
 
+        private static Dictionary<Observation, double[]> BuildPipelineProbabilities(
+            IReadOnlyList<Observation> observations,
+            params Func<Observation, IReadOnlyList<PlattParameters>>[] stages)
+        {
+            var calibratedByObservation = new Dictionary<Observation, double[]>(observations.Count);
+            foreach (var observation in observations)
+            {
+                var probabilities = (double[])observation.ModelProbabilities.Clone();
+                foreach (var stage in stages)
+                {
+                    probabilities = ApplyPlattStage(probabilities, stage(observation));
+                }
+
+                calibratedByObservation[observation] = probabilities;
+            }
+
+            return calibratedByObservation;
+        }
+
+        private static double[] ApplyPlattStage(
+            double[] probabilities,
+            IReadOnlyList<PlattParameters> parameters)
+        {
+            if (probabilities.Length == 0 || parameters.Count == 0)
+            {
+                return (double[])probabilities.Clone();
+            }
+
+            var calibrated = new double[probabilities.Length];
+            double sum = 0d;
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                var bucket = parameters[Math.Min(i, parameters.Count - 1)];
+                double p = Math.Clamp(probabilities[i], 1e-6, 1d - 1e-6);
+                double logit = Math.Log(p / (1d - p));
+                double calibratedLogit = bucket.Intercept + bucket.Slope * logit;
+                double calibratedProbability = 1d / (1d + Math.Exp(-Math.Clamp(calibratedLogit, -30d, 30d)));
+                calibrated[i] = Math.Clamp(calibratedProbability, 1e-9, 1d - 1e-9);
+                sum += calibrated[i];
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                return (double[])probabilities.Clone();
+            }
+
+            for (int i = 0; i < calibrated.Length; i++)
+            {
+                calibrated[i] /= sum;
+            }
+
+            return calibrated;
+        }
+
+        private static RaceEvaluationMetrics EvaluateProbabilities(
+            IReadOnlyList<Observation> observations,
+            IReadOnlyDictionary<Observation, double[]> calibratedByObservation)
+        {
+            var predictions = new List<float>();
+            var labels = new List<float>();
+            var raceIds = new List<int>();
+            foreach (var observation in observations)
+            {
+                if (!calibratedByObservation.TryGetValue(observation, out var calibrated))
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < calibrated.Length; i++)
+                {
+                    predictions.Add((float)calibrated[i]);
+                    labels.Add((float)observation.Labels[i]);
+                    raceIds.Add(observation.RaceId);
+                }
+            }
+
+            return RaceMetrics.Compute(raceIds, predictions, labels);
+        }
+
         private static IReadOnlyList<PlattParameters> RankBucketParametersFor(
             Observation observation,
+            IReadOnlyList<PlattParameters> parameters)
+        {
+            return RankBucketParametersForRanks(observation, observation.MarketRanks, parameters);
+        }
+
+        private static IReadOnlyList<PlattParameters> RankBucketParametersForRanks(
+            Observation observation,
+            int[] ranks,
             IReadOnlyList<PlattParameters> parameters)
         {
             var output = new PlattParameters[observation.FieldSize];
             for (int i = 0; i < output.Length; i++)
             {
-                int bucket = RankBucketForRank(observation.MarketRanks[i]);
+                int bucket = RankBucketForRank(ranks[i]);
                 output[i] = parameters[Math.Clamp(bucket, 0, parameters.Count - 1)];
             }
 
             return output;
+        }
+
+        private static Dictionary<Observation, int[]> BuildModelRanks(
+            IReadOnlyList<Observation> observations)
+        {
+            var ranksByObservation = new Dictionary<Observation, int[]>(observations.Count);
+            foreach (var observation in observations)
+            {
+                var ranks = new int[observation.ModelProbabilities.Length];
+                var ordered = Enumerable.Range(0, observation.ModelProbabilities.Length)
+                    .OrderByDescending(index => observation.ModelProbabilities[index])
+                    .ThenBy(index => index)
+                    .ToList();
+                for (int position = 0; position < ordered.Count; position++)
+                {
+                    ranks[ordered[position]] = position + 1;
+                }
+
+                ranksByObservation[observation] = ranks;
+            }
+
+            return ranksByObservation;
+        }
+
+        private static Observation CloneObservationWithProbabilities(
+            Observation source,
+            double[] probabilities)
+        {
+            return new Observation
+            {
+                RaceId = source.RaceId,
+                RaceDate = source.RaceDate,
+                ModelProbabilities = probabilities,
+                MarketProbabilities = source.MarketProbabilities,
+                Labels = source.Labels,
+                MarketRanks = source.MarketRanks,
+                RaceType = source.RaceType,
+                Surface = source.Surface,
+                RaceClass = source.RaceClass,
+                MarketEntropy = source.MarketEntropy,
+                StartingPriceProbabilities = source.StartingPriceProbabilities,
+                MarketSourceCode = source.MarketSourceCode,
+                MarketAnchorCoverage = source.MarketAnchorCoverage
+            };
+        }
+
+        private static List<Observation> RescaleModelProbabilities(
+            IReadOnlyList<Observation> observations,
+            double exponentRatio)
+        {
+            if (Math.Abs(exponentRatio - 1d) < 1e-12)
+            {
+                return observations.ToList();
+            }
+
+            var scaled = new List<Observation>(observations.Count);
+            foreach (var observation in observations)
+            {
+                var probabilities = new double[observation.ModelProbabilities.Length];
+                double sum = 0d;
+                for (int i = 0; i < probabilities.Length; i++)
+                {
+                    double value = Math.Pow(
+                        Math.Max(observation.ModelProbabilities[i], 1e-12),
+                        exponentRatio);
+                    probabilities[i] = value;
+                    sum += value;
+                }
+
+                if (sum > double.Epsilon && double.IsFinite(sum))
+                {
+                    for (int i = 0; i < probabilities.Length; i++)
+                    {
+                        probabilities[i] /= sum;
+                    }
+                }
+                else
+                {
+                    probabilities = (double[])observation.ModelProbabilities.Clone();
+                }
+
+                scaled.Add(CloneObservationWithProbabilities(observation, probabilities));
+            }
+
+            return scaled;
+        }
+
+        private static List<PlattParameters> FitRankBucketParameters(
+            IReadOnlyList<Observation> observations,
+            PlattParameters globalFallback,
+            string prefix)
+        {
+            var parameters = new List<PlattParameters>();
+            for (int bucket = 0; bucket < 5; bucket++)
+            {
+                int bucketIndex = bucket;
+                parameters.Add(FitPlattRefined(
+                    observations,
+                    (observation, runnerIndex) =>
+                        RankBucketForRank(observation.MarketRanks[runnerIndex]) == bucketIndex,
+                    $"{prefix}-rank-{bucketIndex}",
+                    fallback: globalFallback));
+            }
+
+            return parameters;
         }
 
         private static IReadOnlyList<PlattParameters> FieldBucketParametersFor(
@@ -1388,7 +2823,8 @@ namespace HorseRacingML.ML
             IReadOnlyList<Observation> observations,
             Func<Observation, int, bool> bucketPredicate,
             string bucketName,
-            PlattParameters? fallback = null)
+            PlattParameters? fallback = null,
+            Func<Observation, int, double>? probabilitySelector = null)
         {
             var rows = new List<(double Logit, double Label)>();
             foreach (var observation in observations)
@@ -1400,19 +2836,22 @@ namespace HorseRacingML.ML
                         continue;
                     }
 
-                    double p = Math.Clamp(observation.ModelProbabilities[i], 1e-6, 1 - 1e-6);
+                    double rawProbability = probabilitySelector is null
+                        ? observation.ModelProbabilities[i]
+                        : probabilitySelector(observation, i);
+                    double p = Math.Clamp(rawProbability, 1e-6, 1 - 1e-6);
                     rows.Add((Math.Log(p / (1 - p)), observation.Labels[i]));
                 }
             }
 
             if (rows.Count < 200)
             {
-                return fallback ?? new PlattParameters
+                return new PlattParameters
                 {
                     Bucket = bucketName,
                     Runners = rows.Count,
-                    Intercept = 0,
-                    Slope = 1
+                    Intercept = fallback?.Intercept ?? 0,
+                    Slope = fallback?.Slope ?? 1
                 };
             }
 
@@ -1447,6 +2886,142 @@ namespace HorseRacingML.ML
                 Runners = rows.Count,
                 Intercept = Math.Round(bestA, 4),
                 Slope = Math.Round(bestB, 4)
+            };
+        }
+
+        private static PlattParameters FitPlattRefined(
+            IReadOnlyList<Observation> observations,
+            Func<Observation, int, bool> bucketPredicate,
+            string bucketName,
+            PlattParameters? fallback = null,
+            Func<Observation, int, double>? probabilitySelector = null)
+        {
+            var rows = new List<(double Logit, double Label)>();
+            foreach (var observation in observations)
+            {
+                for (int i = 0; i < observation.ModelProbabilities.Length; i++)
+                {
+                    if (!bucketPredicate(observation, i))
+                    {
+                        continue;
+                    }
+
+                    double rawProbability = probabilitySelector is null
+                        ? observation.ModelProbabilities[i]
+                        : probabilitySelector(observation, i);
+                    double p = Math.Clamp(rawProbability, 1e-6, 1 - 1e-6);
+                    rows.Add((Math.Log(p / (1 - p)), observation.Labels[i]));
+                }
+            }
+
+            if (rows.Count < 200)
+            {
+                return new PlattParameters
+                {
+                    Bucket = bucketName,
+                    Runners = rows.Count,
+                    Intercept = fallback?.Intercept ?? 0,
+                    Slope = fallback?.Slope ?? 1
+                };
+            }
+
+            static double Loss(IReadOnlyList<(double Logit, double Label)> data, double a, double b)
+            {
+                double loss = 0d;
+                foreach (var (logit, label) in data)
+                {
+                    double z = Math.Clamp(a + b * logit, -30d, 30d);
+                    loss += Math.Log(1d + Math.Exp(z)) - label * z;
+                }
+
+                return loss;
+            }
+
+            double intercept = 0d;
+            double slope = 1d;
+            double currentLoss = Loss(rows, intercept, slope);
+            for (int iteration = 0; iteration < 25; iteration++)
+            {
+                double ga = 0d;
+                double gb = 0d;
+                double haa = 1e-6;
+                double hab = 0d;
+                double hbb = 1e-6;
+                foreach (var (logit, label) in rows)
+                {
+                    double z = Math.Clamp(intercept + slope * logit, -30d, 30d);
+                    double probability = 1d / (1d + Math.Exp(-z));
+                    double difference = probability - label;
+                    double weight = Math.Max(probability * (1d - probability), 1e-9);
+                    ga += difference;
+                    gb += difference * logit;
+                    haa += weight;
+                    hab += weight * logit;
+                    hbb += weight * logit * logit;
+                }
+
+                double determinant = haa * hbb - hab * hab;
+                if (determinant <= 1e-12 || !double.IsFinite(determinant))
+                {
+                    break;
+                }
+
+                double deltaA = (hbb * ga - hab * gb) / determinant;
+                double deltaB = (-hab * ga + haa * gb) / determinant;
+                if (!double.IsFinite(deltaA) || !double.IsFinite(deltaB))
+                {
+                    break;
+                }
+
+                double step = 1d;
+                bool accepted = false;
+                for (int lineSearch = 0; lineSearch < 20; lineSearch++)
+                {
+                    double nextA = intercept - step * deltaA;
+                    double nextB = slope - step * deltaB;
+                    if (!double.IsFinite(nextA) || !double.IsFinite(nextB))
+                    {
+                        step *= 0.5d;
+                        continue;
+                    }
+
+                    double nextLoss = Loss(rows, nextA, nextB);
+                    if (nextLoss <= currentLoss)
+                    {
+                        intercept = nextA;
+                        slope = nextB;
+                        currentLoss = nextLoss;
+                        accepted = true;
+                        break;
+                    }
+
+                    step *= 0.5d;
+                }
+
+                if (!accepted || step * (Math.Abs(deltaA) + Math.Abs(deltaB)) < 1e-10)
+                {
+                    break;
+                }
+            }
+
+            if (!double.IsFinite(intercept) || !double.IsFinite(slope) ||
+                slope < 0.05d || slope > 5d)
+            {
+                return new PlattParameters
+                {
+                    Bucket = bucketName,
+                    Runners = rows.Count,
+                    Intercept = fallback?.Intercept ?? 0,
+                    Slope = fallback?.Slope ?? 1
+                };
+            }
+
+            return new PlattParameters
+            {
+                Bucket = bucketName,
+                Runners = rows.Count,
+                Intercept = Math.Round(intercept, 4),
+                Slope = Math.Round(slope, 4)
             };
         }
 

@@ -64,6 +64,8 @@ namespace HorseRacingML.ML
         private readonly float _pairwiseLossWeight;
         private readonly float _smoothMaxLossWeight;
         private readonly float _smoothMaxScale;
+        private readonly float _closingPriceDistillWeight;
+        private readonly bool _completePartialAnchorBook;
         private readonly int _fmDimension;
         private readonly bool _fmCategoricalOnly;
         private readonly float _fmL2WeightDecay;
@@ -116,6 +118,8 @@ namespace HorseRacingML.ML
             _smoothMaxScale = float.IsFinite(training.SmoothMaxScale)
                 ? Math.Max(0.05f, training.SmoothMaxScale)
                 : 1f;
+            _closingPriceDistillWeight = SanitizeLossWeight(training.ClosingPriceDistillWeight);
+            _completePartialAnchorBook = training.CompletePartialAnchorBook;
             _fmDimension = Math.Clamp(training.FmDimension, 0, 64);
             _fmCategoricalOnly = training.FmCategoricalOnly;
             _fmL2WeightDecay = Math.Max(0f, training.FmL2WeightDecay);
@@ -176,6 +180,46 @@ namespace HorseRacingML.ML
         internal float AuxiliaryFinishLossWeight => _auxiliaryFinishLossWeight;
 
         internal float AuxiliaryPlaceLossWeight => _auxiliaryPlaceLossWeight;
+
+        internal float ClosingPriceDistillWeight => _closingPriceDistillWeight;
+
+        internal bool CompletePartialAnchorBook => _completePartialAnchorBook;
+
+        internal static bool TryBuildClosingPriceTargets(
+            IReadOnlyList<RunnerExample> runners,
+            out float[] targets)
+        {
+            targets = Array.Empty<float>();
+            if (runners is null || runners.Count == 0)
+            {
+                return false;
+            }
+
+            double overround = 0d;
+            for (int i = 0; i < runners.Count; i++)
+            {
+                decimal? sp = runners[i].StartingPriceDecimal;
+                if (!sp.HasValue || sp.Value <= 1m)
+                {
+                    return false;
+                }
+
+                overround += 1d / (double)sp.Value;
+            }
+
+            if (overround <= double.Epsilon || !double.IsFinite(overround))
+            {
+                return false;
+            }
+
+            targets = new float[runners.Count];
+            for (int i = 0; i < runners.Count; i++)
+            {
+                targets[i] = (float)((1d / (double)runners[i].StartingPriceDecimal!.Value) / overround);
+            }
+
+            return true;
+        }
 
         public FeatureBlocks EnabledFeatureBlocks => _featureBlocks;
 
@@ -247,9 +291,9 @@ namespace HorseRacingML.ML
             public IReadOnlyList<float> ValidationLabels { get; init; } = Array.Empty<float>();
             public IReadOnlyList<int> ValidationRaceIds { get; init; } = Array.Empty<int>();
             public IReadOnlyList<RunnerExample> ValidationExamples { get; init; } = Array.Empty<RunnerExample>();
-            public string? ModelArtifactFileName { get; init; }
-            public string? ModelHash { get; init; }
-            public string? FeatureSchemaHash { get; init; }
+            public string? ModelArtifactFileName { get; set; }
+            public string? ModelHash { get; set; }
+            public string? FeatureSchemaHash { get; set; }
             /// <summary>
             /// Optional in-memory model snapshots captured at requested epochs.
             /// </summary>
@@ -424,7 +468,7 @@ namespace HorseRacingML.ML
                 }
 
                 var accumulator = new FeatureMetadataAccumulator(metadataBlind, _featureBlocks);
-                using var spool = new PreparedRaceSpool();
+                using var spool = new PreparedRaceSpool(_featureBlocks);
                 ProcessPreparedRaces(
                     combinedIncludeRaceIds,
                     null,

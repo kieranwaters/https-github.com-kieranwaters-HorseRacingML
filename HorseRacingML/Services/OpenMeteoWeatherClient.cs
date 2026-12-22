@@ -34,6 +34,7 @@ namespace HorseRacingML.Services
         private readonly HttpClient _http;
         private readonly string _archiveBaseUrl;
         private readonly string _forecastBaseUrl;
+        private readonly string _forecastArchiveBaseUrl;
         private readonly int _pastDays;
         private readonly int _forecastDays;
 
@@ -48,7 +49,8 @@ namespace HorseRacingML.Services
                 options.ForecastBaseUrl,
                 options.RequestTimeoutSeconds,
                 options.PastDays,
-                options.ForecastDays)
+                options.ForecastDays,
+                forecastArchiveBaseUrl: options.ForecastArchiveBaseUrl)
         {
         }
 
@@ -58,10 +60,14 @@ namespace HorseRacingML.Services
             int timeoutSeconds,
             int pastDays,
             int forecastDays,
-            HttpClient? httpClient = null)
+            HttpClient? httpClient = null,
+            string? forecastArchiveBaseUrl = null)
         {
             _archiveBaseUrl = archiveBaseUrl;
             _forecastBaseUrl = forecastBaseUrl;
+            _forecastArchiveBaseUrl = string.IsNullOrWhiteSpace(forecastArchiveBaseUrl)
+                ? "https://historical-forecast-api.open-meteo.com/v1/forecast"
+                : forecastArchiveBaseUrl;
             _pastDays = Math.Clamp(pastDays, 0, 92);
             _forecastDays = Math.Clamp(forecastDays, 1, 16);
             _http = httpClient ?? new HttpClient();
@@ -105,6 +111,42 @@ namespace HorseRacingML.Services
 
             var url = BuildArchiveUrl(latitude, longitude, timeZoneId, startDate, endDate);
             return await FetchAsync(courseId, url, "archive", cancellationToken).ConfigureAwait(false);
+        }
+
+        public IReadOnlyList<CourseWeatherDay> GetForecastArchive(
+            short courseId,
+            double latitude,
+            double longitude,
+            string? timeZoneId,
+            DateTime startDate,
+            DateTime endDate,
+            CancellationToken cancellationToken = default)
+        {
+            if (endDate < startDate)
+            {
+                return Array.Empty<CourseWeatherDay>();
+            }
+
+            var url = BuildForecastArchiveUrl(latitude, longitude, timeZoneId, startDate, endDate);
+            return Fetch(courseId, url, "forecast_archive", cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<CourseWeatherDay>> GetForecastArchiveAsync(
+            short courseId,
+            double latitude,
+            double longitude,
+            string? timeZoneId,
+            DateTime startDate,
+            DateTime endDate,
+            CancellationToken cancellationToken = default)
+        {
+            if (endDate < startDate)
+            {
+                return Array.Empty<CourseWeatherDay>();
+            }
+
+            var url = BuildForecastArchiveUrl(latitude, longitude, timeZoneId, startDate, endDate);
+            return await FetchAsync(courseId, url, "forecast_archive", cancellationToken).ConfigureAwait(false);
         }
 
         public IReadOnlyList<CourseWeatherDay> GetForecast(
@@ -157,6 +199,23 @@ namespace HorseRacingML.Services
                 Uri.EscapeDataString(string.IsNullOrWhiteSpace(timeZoneId) ? "auto" : timeZoneId!),
                 _pastDays,
                 _forecastDays);
+
+        private string BuildForecastArchiveUrl(
+            double latitude,
+            double longitude,
+            string? timeZoneId,
+            DateTime startDate,
+            DateTime endDate)
+            => string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}?latitude={1:0.####}&longitude={2:0.####}&start_date={3:yyyy-MM-dd}&end_date={4:yyyy-MM-dd}&daily={5}&timezone={6}&timeformat=iso8601",
+                _forecastArchiveBaseUrl,
+                latitude,
+                longitude,
+                startDate,
+                endDate,
+                DailyVariables,
+                Uri.EscapeDataString(string.IsNullOrWhiteSpace(timeZoneId) ? "auto" : timeZoneId!));
 
         private IReadOnlyList<CourseWeatherDay> Fetch(
             short courseId,

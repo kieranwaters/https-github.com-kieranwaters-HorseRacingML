@@ -25,9 +25,10 @@ namespace HorseRacingML.Tests
                 "MarketLiquidity",
                 FeatureBlockNames.Format(FeatureBlocks.MarketLiquidity));
 
-            // No live Betfair API capture exists yet, so a model trained with
-            // this block must not be loaded for live scoring.
-            Assert.False(HyperparameterTrainer.IsLiveAvailableFeature(
+            // Live Betfair order-book/MarketLiquidity captures now populate the
+            // same columns with explicit missing flags before any snapshot
+            // exists.
+            Assert.True(HyperparameterTrainer.IsLiveAvailableFeature(
                 "BetfairMarketMatchedLog"));
         }
 
@@ -150,14 +151,14 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
-        public void RacecardBlockIsTrainingOnlyUntilLiveCaptureExists()
+        public void RacecardBlockIsLiveAvailableAfterLiveMatching()
         {
             Assert.True(HyperparameterTrainer.IsFeatureEnabled(
                 "RacecardWeightLbs",
                 FeatureBlocks.Racecard));
-            Assert.False(HyperparameterTrainer.IsLiveAvailableFeature("RacecardWeightLbs"));
-            Assert.False(HyperparameterTrainer.IsLiveAvailableFeature("RacecardHasSnapshot"));
-            Assert.False(HyperparameterTrainer.IsLiveAvailableFeature("RacecardGoingStick"));
+            Assert.True(HyperparameterTrainer.IsLiveAvailableFeature("RacecardWeightLbs"));
+            Assert.True(HyperparameterTrainer.IsLiveAvailableFeature("RacecardHasSnapshot"));
+            Assert.True(HyperparameterTrainer.IsLiveAvailableFeature("RacecardGoingStick"));
         }
 
         private static (object State, MethodInfo ProcessRace) CreateState(

@@ -71,6 +71,12 @@ namespace HorseRacingML.Models
         public int? UpcomingRaceId { get; set; }
         /// <summary>Betfair market page URL captured during the scrape, used for per-race live reparses.</summary>
         public string? MarketUrl { get; set; }
+        /// <summary>
+        /// Feature-schema hash of the model that prepared the stored runner
+        /// feature rows. Recalculation refuses rows that were not prepared for
+        /// the currently active model.
+        /// </summary>
+        public string? ModelFeatureSchemaHash { get; set; }
         /// <summary>Non-null when AI probabilities were skipped/abstained for this race.</summary>
         public string? AiWarning { get; set; }
     }
@@ -83,6 +89,7 @@ namespace HorseRacingML.Models
         public string? HorseName { get; set; }
         public string? JockeyName { get; set; }
         public decimal? MarketDecimalOdds { get; set; }
+        public decimal? LayDecimalOdds { get; set; }
         public decimal? EffectiveMarketDecimalOdds { get; set; }
         public decimal? CommissionRate { get; set; }
         public decimal? AiDecimalOdds { get; set; }
@@ -94,6 +101,13 @@ namespace HorseRacingML.Models
         public bool IsRecommended { get; set; }
         public decimal? RecommendedStake { get; set; }
         public double? Edge { get; set; }
+        /// <summary>
+        /// True only when live feature preparation matched a prepared feature
+        /// row for this runner. A non-empty FeatureValues dictionary alone is
+        /// not sufficient because RunnerCount and live prices are added even
+        /// for unmatched runners.
+        /// </summary>
+        public bool HasPreparedFeatures { get; set; }
         public Dictionary<string, object?> FeatureValues { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

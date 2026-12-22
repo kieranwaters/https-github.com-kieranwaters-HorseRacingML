@@ -15,9 +15,9 @@ namespace HorseRacingML.Tests
     public class OverseasFormTests
     {
         [Fact]
-        public void OverseasFormBlockIsOptInAndParsedByName()
+        public void OverseasFormBlockIsBaseAndParsedByName()
         {
-            Assert.False(FeatureBlocks.Default.HasFlag(FeatureBlocks.OverseasForm));
+            Assert.True(FeatureBlocks.Default.HasFlag(FeatureBlocks.OverseasForm));
             Assert.True(FeatureBlockNames.Parse("overseas").HasFlag(FeatureBlocks.OverseasForm));
             Assert.True(FeatureBlockNames.Parse("all").HasFlag(FeatureBlocks.OverseasForm));
             Assert.Contains("OverseasForm", FeatureBlockNames.Format(FeatureBlocks.OverseasForm));

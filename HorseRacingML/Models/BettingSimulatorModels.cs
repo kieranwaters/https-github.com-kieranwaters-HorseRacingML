@@ -184,6 +184,14 @@ namespace HorseRacingML.Models
         [Range(0, 100, ErrorMessage = "Maximum Kelly must be between 0% and 100%.")]
         public decimal MaxKellyPercent { get; set; } = 10m;
 
+        /// <summary>
+        /// Fraction of full Kelly to apply when <see cref="StakeMode"/> is
+        /// Kelly. The default is quarter-Kelly because probability estimates
+        /// carry uncertainty; set to 1 for full Kelly.
+        /// </summary>
+        [Range(0, 1, ErrorMessage = "Kelly multiplier must be between 0 and 1.")]
+        public decimal KellyMultiplier { get; set; } = 0.25m;
+
         [Range(0, 1_000_000_000, ErrorMessage = "Flat stake must be zero or more.")]
         public decimal FlatStake { get; set; } = 1m;
 

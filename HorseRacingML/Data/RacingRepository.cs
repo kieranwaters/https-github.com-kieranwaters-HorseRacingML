@@ -1178,8 +1178,16 @@ VALUES(@MarketId, @RaceDate, @OffTime, @Title, @VenueName, @VenueCountry, @Event
         public void InsertRunnerFlow(RunnerFlow flow)
         {
             const string sql = @"
-INSERT INTO RunnerFlow(MarketId, SelectionId, ClothNumber, Draw, HorseName, JockeyName, BackPrice1, BackPrice2, BackPrice3, LayPrice1, LayPrice2, LayPrice3, CapturedUtc, AiOdds)
-VALUES(@MarketId, @SelectionId, @ClothNumber, @Draw, @HorseName, @JockeyName, @BackPrice1, @BackPrice2, @BackPrice3, @LayPrice1, @LayPrice2, @LayPrice3, @CapturedUtc, @AiOdds);";
+INSERT INTO RunnerFlow(MarketId, SelectionId, ClothNumber, Draw, HorseName, JockeyName,
+    BackPrice1, BackPrice2, BackPrice3, BackSize1, BackSize2, BackSize3,
+    LayPrice1, LayPrice2, LayPrice3, LaySize1, LaySize2, LaySize3,
+    TotalMatched, ProjectedSP, LastTradedPrice, BackBookPercentage, LayBookPercentage,
+    CapturedUtc, AiOdds)
+VALUES(@MarketId, @SelectionId, @ClothNumber, @Draw, @HorseName, @JockeyName,
+    @BackPrice1, @BackPrice2, @BackPrice3, @BackSize1, @BackSize2, @BackSize3,
+    @LayPrice1, @LayPrice2, @LayPrice3, @LaySize1, @LaySize2, @LaySize3,
+    @TotalMatched, @ProjectedSP, @LastTradedPrice, @BackBookPercentage, @LayBookPercentage,
+    @CapturedUtc, @AiOdds);";
             using var conn = OpenConnection();
             EnsureRunnerFlowTableExists(conn);
             conn.Execute(sql, flow);
@@ -1305,9 +1313,20 @@ BEGIN
         BackPrice1   DECIMAL(9,2)  NULL,
         BackPrice2   DECIMAL(9,2)  NULL,
         BackPrice3   DECIMAL(9,2)  NULL,
+        BackSize1    DECIMAL(18,2) NULL,
+        BackSize2    DECIMAL(18,2) NULL,
+        BackSize3    DECIMAL(18,2) NULL,
         LayPrice1    DECIMAL(9,2)  NULL,
         LayPrice2    DECIMAL(9,2)  NULL,
         LayPrice3    DECIMAL(9,2)  NULL,
+        LaySize1     DECIMAL(18,2) NULL,
+        LaySize2     DECIMAL(18,2) NULL,
+        LaySize3     DECIMAL(18,2) NULL,
+        TotalMatched DECIMAL(18,2) NULL,
+        ProjectedSP  DECIMAL(9,3)  NULL,
+        LastTradedPrice DECIMAL(9,3) NULL,
+        BackBookPercentage DECIMAL(9,3) NULL,
+        LayBookPercentage  DECIMAL(9,3) NULL,
         CapturedUtc  DATETIME2(0)  NOT NULL CONSTRAINT DF_RunnerFlow_CapturedUtc DEFAULT SYSUTCDATETIME(),
         AiOdds       FLOAT         NULL
     );
@@ -1315,6 +1334,28 @@ END
 IF COL_LENGTH(N'dbo.RunnerFlow', N'CapturedUtc') IS NULL
     ALTER TABLE dbo.RunnerFlow ADD CapturedUtc DATETIME2(0) NOT NULL
         CONSTRAINT DF_RunnerFlow_CapturedUtc DEFAULT SYSUTCDATETIME();
+IF COL_LENGTH(N'dbo.RunnerFlow', N'BackSize1') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD BackSize1 DECIMAL(18,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'BackSize2') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD BackSize2 DECIMAL(18,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'BackSize3') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD BackSize3 DECIMAL(18,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'LaySize1') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD LaySize1 DECIMAL(18,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'LaySize2') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD LaySize2 DECIMAL(18,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'LaySize3') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD LaySize3 DECIMAL(18,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'TotalMatched') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD TotalMatched DECIMAL(18,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'ProjectedSP') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD ProjectedSP DECIMAL(9,3) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'LastTradedPrice') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD LastTradedPrice DECIMAL(9,3) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'BackBookPercentage') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD BackBookPercentage DECIMAL(9,3) NULL;
+IF COL_LENGTH(N'dbo.RunnerFlow', N'LayBookPercentage') IS NULL
+    ALTER TABLE dbo.RunnerFlow ADD LayBookPercentage DECIMAL(9,3) NULL;
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_RunnerFlow_MarketSelectionPrice' AND object_id = OBJECT_ID(N'dbo.RunnerFlow', N'U'))
 BEGIN
     CREATE INDEX IX_RunnerFlow_MarketSelectionPrice

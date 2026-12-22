@@ -34,16 +34,54 @@ namespace HorseRacingML.Services
                 return false;
             }
 
-            if (race.Runners.Any(runner => runner.FeatureValues is null || runner.FeatureValues.Count == 0))
+            if (BetfairMarketScraper.IsUnitedStatesRace(race))
             {
-                warning = "AI odds were not recalculated: no prepared features were stored for this race. Use Reparse live odds to fetch and score it.";
+                warning = "AI probabilities skipped for United States race.";
                 ClearAiOdds(race);
                 return false;
             }
 
-            var weightPath = ModelArtifactStore.ResolveActivePath(trainer.ModelDirectory)
-                ?? Path.Combine(trainer.ModelDirectory, ModelArtifactStore.LegacyFileName);
+            if (race.Runners.Any(runner =>
+                    runner is null ||
+                    !runner.HasPreparedFeatures ||
+                    runner.FeatureValues is null ||
+                    runner.FeatureValues.Count == 0))
+            {
+                warning = "AI odds were not recalculated: no prepared features were stored for one or more runners. Use Reparse live odds to fetch and score it.";
+                ClearAiOdds(race);
+                return false;
+            }
+
+            string weightPath;
+            try
+            {
+                weightPath = ModelArtifactStore.ResolveActivePath(trainer.ModelDirectory)
+                    ?? Path.Combine(trainer.ModelDirectory, ModelArtifactStore.LegacyFileName);
+            }
+            catch (InvalidOperationException ex)
+            {
+                warning = $"AI odds were not recalculated: {ex.Message}";
+                ClearAiOdds(race);
+                return false;
+            }
+
             var calculator = new AIOddsCalculator(weightPath);
+            if (calculator.HasTrainedModel)
+            {
+                var activeSchemaHash = calculator.FeatureSchemaHash;
+                if (string.IsNullOrWhiteSpace(race.ModelFeatureSchemaHash) ||
+                    string.IsNullOrWhiteSpace(activeSchemaHash) ||
+                    !string.Equals(
+                        race.ModelFeatureSchemaHash,
+                        activeSchemaHash,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    warning = "AI odds were not recalculated: the stored features were prepared for a different model schema. Use Reparse live odds to rebuild the features with the active model.";
+                    ClearAiOdds(race);
+                    return false;
+                }
+            }
+
             var flows = race.Runners
                 .Select(runner => new RunnerFlow
                 {
@@ -54,10 +92,11 @@ namespace HorseRacingML.Services
                     HorseName = runner.HorseName,
                     JockeyName = runner.JockeyName,
                     BackPrice1 = runner.MarketDecimalOdds,
+                    LayPrice1 = runner.LayDecimalOdds,
                     FeatureValues = new Dictionary<string, object?>(
                         runner.FeatureValues,
                         StringComparer.OrdinalIgnoreCase),
-                    HasPreparedFeatures = runner.FeatureValues.Count > 0
+                    HasPreparedFeatures = runner.HasPreparedFeatures
                 })
                 .ToList();
 

@@ -42,6 +42,7 @@ namespace HorseRacingML.Services
 
             decimal commission = Math.Clamp(filter.CommissionPercent / 100m, 0m, 1m);
             decimal maxKelly = Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m);
+            decimal kellyMultiplier = Math.Clamp(filter.KellyMultiplier, 0m, 1m);
             decimal minEdge = filter.MinEdgePercent / 100m;
             decimal? maxEdge = filter.MaxEdgePercent.HasValue
                 ? filter.MaxEdgePercent.Value / 100m
@@ -123,6 +124,7 @@ namespace HorseRacingML.Services
                             commission,
                             slippage,
                             maxKelly,
+                            kellyMultiplier,
                             filter.PriceSource);
                         if (candidate is null)
                         {
@@ -201,7 +203,7 @@ namespace HorseRacingML.Services
                             break;
                         }
 
-                        var stake = CalculateStake(bankroll, candidate, filter, maxKelly);
+                        var stake = CalculateStake(bankroll, candidate, filter, maxKelly, kellyMultiplier);
                         if (stake <= 0m)
                         {
                             continue;
@@ -519,6 +521,7 @@ namespace HorseRacingML.Services
             decimal commission,
             decimal slippage,
             decimal maxKelly,
+            decimal kellyMultiplier,
             SimulatorPriceSource priceSource)
         {
             var selectedOdds = ResolvePrice(row, priceSource);
@@ -562,7 +565,8 @@ namespace HorseRacingML.Services
                 KellyFraction = BettingMath.CalculateKellyFraction(
                     probability,
                     (double)effectiveOdds,
-                    maxKelly)
+                    maxKelly,
+                    kellyMultiplier)
             };
         }
 
@@ -621,7 +625,8 @@ namespace HorseRacingML.Services
             decimal bankroll,
             SimulatorCandidate candidate,
             SimulatorFilterRequest filter,
-            decimal maxKelly)
+            decimal maxKelly,
+            decimal kellyMultiplier)
         {
             if (bankroll <= 0m)
             {
@@ -638,7 +643,8 @@ namespace HorseRacingML.Services
                     BettingMath.CalculateKellyFraction(
                         candidate.Probability,
                         (double)candidate.EffectiveDecimalOdds,
-                        maxKelly))
+                        maxKelly,
+                        kellyMultiplier))
             };
 
             if (stake <= 0m)
@@ -719,8 +725,11 @@ namespace HorseRacingML.Services
                 };
             }
 
-            // Resample races rather than individual bets so multiple bets in
-            // the same race keep their correlation.
+            // Resample whole race meetings (race day + course) rather than
+            // individual races or bets: results inside one meeting share
+            // going, weather and market conditions, so treating races as
+            // independent understates the confidence interval. Fall back to
+            // race groups when the snapshot has no usable meeting keys.
             var raceGroups = bets
                 .GroupBy(bet => bet.RaceId)
                 .Select(group => new
@@ -729,6 +738,25 @@ namespace HorseRacingML.Services
                     Profit = group.Sum(bet => bet.Profit)
                 })
                 .ToArray();
+            string MeetingKey(SimulatorBet bet)
+            {
+                if (bet.RaceDate.HasValue && !string.IsNullOrWhiteSpace(bet.CourseName))
+                {
+                    return $"{bet.RaceDate.Value:yyyy-MM-dd}|{bet.CourseName.Trim().ToUpperInvariant()}";
+                }
+
+                return $"race:{bet.RaceId}";
+            }
+
+            var meetingGroups = bets
+                .GroupBy(MeetingKey)
+                .Select(group => new
+                {
+                    Stake = group.Sum(bet => bet.Stake),
+                    Profit = group.Sum(bet => bet.Profit)
+                })
+                .ToArray();
+            var resampleGroups = meetingGroups.Length >= 2 ? meetingGroups : raceGroups;
 
             var random = new Random(filter.BootstrapSeed);
             var rois = new double[samples];
@@ -738,9 +766,9 @@ namespace HorseRacingML.Services
             {
                 decimal sampleStake = 0m;
                 decimal sampleProfit = 0m;
-                for (int i = 0; i < raceGroups.Length; i++)
+                for (int i = 0; i < resampleGroups.Length; i++)
                 {
-                    var group = raceGroups[random.Next(raceGroups.Length)];
+                    var group = resampleGroups[random.Next(resampleGroups.Length)];
                     sampleStake += group.Stake;
                     sampleProfit += group.Profit;
                 }

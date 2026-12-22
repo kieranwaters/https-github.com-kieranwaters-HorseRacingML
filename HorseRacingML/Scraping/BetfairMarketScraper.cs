@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Linq;
@@ -23,6 +23,7 @@ namespace HorseRacingML.Scraping
         private readonly object _repoLock = new();
         private readonly decimal _bankroll;
         private readonly decimal? _maxKellyFraction;
+        private readonly decimal _kellyMultiplier;
         private readonly decimal _commissionRate;
         private readonly IReadOnlyList<RacecardSnapshot> _bhaSnapshots;
         private readonly SimulatorFilterRequest? _preFilter;
@@ -38,13 +39,15 @@ namespace HorseRacingML.Scraping
             decimal commissionRate = 0.05m,
             string? modelDirectory = null,
             IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null,
-            SimulatorFilterRequest? preFilter = null)
+            SimulatorFilterRequest? preFilter = null,
+            decimal kellyMultiplier = 1m)
         {
             _repo = repo ?? throw new ArgumentNullException(nameof(repo));
             _trainer = trainer ?? throw new ArgumentNullException(nameof(trainer));
             _bankroll = bankroll;
             _availableBankroll = bankroll;
             _maxKellyFraction = maxKellyFraction;
+            _kellyMultiplier = Math.Clamp(kellyMultiplier, 0m, 1m);
             _commissionRate = Math.Clamp(commissionRate, 0m, 1m);
             _betSlipSelectionsFilled = 0;
             _bhaSnapshots = bhaSnapshots ?? Array.Empty<RacecardSnapshot>();
@@ -131,7 +134,10 @@ namespace HorseRacingML.Scraping
                         continue;
                     }
 
-                    if (!runner.AiProbability.HasValue || !double.IsFinite(runner.AiProbability.Value) || runner.AiProbability.Value <= 0)
+                    if (!runner.AiProbability.HasValue ||
+                        !double.IsFinite(runner.AiProbability.Value) ||
+                        runner.AiProbability.Value <= 0 ||
+                        runner.AiProbability.Value > 1)
                     {
                         runner.AiProbability = null;
                         runner.AiDecimalOdds = null;
@@ -154,7 +160,11 @@ namespace HorseRacingML.Scraping
                         runner.MarketProbability = 1.0 / (double)effectiveOdds;
                         runner.Differential = runner.AiProbability.Value - runner.MarketProbability.Value;
 
-                        var kelly = BettingMath.CalculateKellyFraction(runner.AiProbability.Value, (double)effectiveOdds, _maxKellyFraction);
+                        var kelly = BettingMath.CalculateKellyFraction(
+                            runner.AiProbability.Value,
+                            (double)effectiveOdds,
+                            _maxKellyFraction,
+                            _kellyMultiplier);
                         runner.KellyFraction = kelly;
                         runner.SuggestedStake = (kelly > 0m && _bankroll > 0m)
                             ? BettingMath.CalculateSequentialStake(_bankroll, kelly)
@@ -334,7 +344,7 @@ namespace HorseRacingML.Scraping
             "UNITED STATES OF AMERICA"
         };
 
-        private static bool IsUnitedStatesCountry(string? country)
+        internal static bool IsUnitedStatesCountry(string? country)
         {
             if (string.IsNullOrWhiteSpace(country))
             {
@@ -344,7 +354,7 @@ namespace HorseRacingML.Scraping
             return s_usVenueCountryCodes.Contains(country.Trim());
         }
 
-        private static bool IsUnitedStatesRace(RaceDayReport race)
+        internal static bool IsUnitedStatesRace(RaceDayReport race)
         {
             return race != null && IsUnitedStatesCountry(race.VenueCountry);
         }
@@ -756,69 +766,7 @@ namespace HorseRacingML.Scraping
                     if (selectionIdMissing) { selectionId = null; } // normalize
 
                     var js = (IJavaScriptExecutor)driver; // cast to JS
-                    const string runnerExtractionScript = @"
-        const row = arguments[0];
-        const textOrEmpty = el => el && el.textContent ? el.textContent.trim() : '';
-        const queryText = selector => selector ? textOrEmpty(row.querySelector(selector)) : '';
-        const extractPriceText = raw => { if (!raw) { return ''; } const text = raw.trim(); if (!text) { return ''; } if (/^[£€$]/.test(text)) { return ''; } return text; };
-        const extractPriceFromButton = raw => { if (!raw) { return ''; } const text = raw.trim(); if (!text) { return ''; } const tokens = text.split(/\s+/); for (const token of tokens) { if (!token || /^[£€$]/.test(token)) { continue; } if (/^[0-9]+(\.[0-9]+)?$/.test(token)) { return token; } } return extractPriceText(text); };
-        const indexTokens = { 1: ['1','one'], 2: ['2','two'], 3: ['3','three'] };
-        const findOursPriceButton = (type, index) => {
-            const cellIndex = type === 'back' ? 4 : 5;
-            const cell = row.querySelector(`td:nth-of-type(${cellIndex})`);
-            if (cell) {
-                const oursButtons = Array.from(cell.querySelectorAll('ours-price-button'));
-                if (oursButtons.length >= index) {
-                    const button = oursButtons[index - 1];
-                    const priceLabel = button.querySelector('button label:nth-of-type(1), button span:nth-of-type(1), .bet-button-price');
-                    if (priceLabel) { const text = extractPriceText(textOrEmpty(priceLabel)); if (text) { return text; } }
-                    const fallbackButtonText = extractPriceFromButton(textOrEmpty(button.querySelector('button')));
-                    if (fallbackButtonText) { return fallbackButtonText; }
-                }
-            }
-            const allButtons = Array.from(row.querySelectorAll('ours-price-button'));
-            const startIndex = type === 'lay' ? 3 : 0;
-            if (allButtons.length >= index + startIndex) {
-                const button = allButtons[startIndex + index - 1];
-                const priceLabel = button.querySelector('button label:nth-of-type(1), button span:nth-of-type(1), .bet-button-price');
-                if (priceLabel) { const text = extractPriceText(textOrEmpty(priceLabel)); if (text) { return text; } }
-                const fallbackButtonText = extractPriceFromButton(textOrEmpty(button.querySelector('button')));
-                if (fallbackButtonText) { return fallbackButtonText; }
-            }
-            return '';
-        };
-        const findPrice = (type, index) => {
-            const tokens = indexTokens[index] || [String(index)];
-            const selectors = [];
-            for (const token of tokens) {
-                selectors.push(`.bet-button.${type}-selection-button.${type}-${token} .bet-button-price`);
-                selectors.push(`.bet-button.price-button.${type}-${token} .bet-button-price`);
-                selectors.push(`.bet-button.${type}-cell.${type}-${token} .bet-button-price`);
-                selectors.push(`.bet-buttons-${type}-cell.${type}-${token} .bet-button-price`);
-                selectors.push(`.${type}-cell.${type}-${token} .bet-button-price`);
-                selectors.push(`.${type}-${token} .bet-button-price`);
-            }
-            const oursButtonPrice = findOursPriceButton(type, index);
-            if (oursButtonPrice) { return oursButtonPrice; }
-            const dataTestId = row.querySelector(`[data-testid='runner-${type}-${index}-price']`);
-            if (dataTestId) { const text = textOrEmpty(dataTestId); if (text) { return text; } }
-            for (const selector of selectors) {
-                const el = row.querySelector(selector);
-                if (el) { const text = textOrEmpty(el); if (text) { return text; } }
-            }
-            return '';
-        };
-        const result = { cloth: queryText('.runner-number'), draw: queryText('.draw'), horse: queryText('.name .runner-name'), jockey: queryText('.name .jockey-name') };
-        for (let i = 1; i <= 3; i++) { result[`back${i}`] = findPrice('back', i); result[`lay${i}`] = findPrice('lay', i); }
-        const fallbackButtons = Array.from(row.querySelectorAll('bet-button'));
-        const fallbackPrices = fallbackButtons.map(btn => { const label = btn.querySelector('button label:nth-of-type(1), button span:nth-of-type(1), .bet-button-price'); if (label) { const priceText = extractPriceText(textOrEmpty(label)); if (priceText) { return priceText; } } const buttonText = btn.querySelector('button'); return extractPriceFromButton(textOrEmpty(buttonText || btn)); });
-        for (let i = 1; i <= 3; i++) {
-            const backKey = `back${i}`; const layKey = `lay${i}`;
-            if (!result[backKey] && fallbackPrices.length >= i) { result[backKey] = fallbackPrices[i - 1]; }
-            if (!result[layKey] && fallbackPrices.length >= i + 3) { result[layKey] = fallbackPrices[i + 2]; }
-        }
-        return result;
-    ";
+                    const string runnerExtractionScript = BetfairBookExtraction.RunnerScript;
 
                     var elementData = js.ExecuteScript(runnerExtractionScript, row) as IDictionary<string, object>; // execute script
                     string Get(string key) => elementData is not null && elementData.TryGetValue(key, out var v)
@@ -836,9 +784,19 @@ namespace HorseRacingML.Scraping
                         BackPrice1 = ParseDecimal(Get("back1")), // b1
                         BackPrice2 = ParseDecimal(Get("back2")), // b2
                         BackPrice3 = ParseDecimal(Get("back3")), // b3
+                        BackSize1 = BetfairBookExtraction.ParseAmount(Get("backSize1")),
+                        BackSize2 = BetfairBookExtraction.ParseAmount(Get("backSize2")),
+                        BackSize3 = BetfairBookExtraction.ParseAmount(Get("backSize3")),
                         LayPrice1 = ParseDecimal(Get("lay1")), // l1
                         LayPrice2 = ParseDecimal(Get("lay2")), // l2
-                        LayPrice3 = ParseDecimal(Get("lay3")) // l3
+                        LayPrice3 = ParseDecimal(Get("lay3")), // l3
+                        LaySize1 = BetfairBookExtraction.ParseAmount(Get("laySize1")),
+                        LaySize2 = BetfairBookExtraction.ParseAmount(Get("laySize2")),
+                        LaySize3 = BetfairBookExtraction.ParseAmount(Get("laySize3")),
+                        BackBookPercentage = backBookPercentage,
+                        LayBookPercentage = layBookPercentage,
+                        TotalMatched = BetfairBookExtraction.ParseAmount(
+                            TextOrEmpty(driver, By.CssSelector(".total-matched")))
                     };
 
                     if (selectionIdMissing && string.IsNullOrWhiteSpace(runnerFlow.HorseName))
@@ -1060,6 +1018,9 @@ namespace HorseRacingML.Scraping
                         driver.Url,
                         flows
                     ); // build report
+                    report.ModelFeatureSchemaHash = string.IsNullOrWhiteSpace(aiCalculator.FeatureSchemaHash)
+                        ? null
+                        : aiCalculator.FeatureSchemaHash;
                     report.AiWarning = aiWarning;
 
                     result.Races.Add(report); // collect report
@@ -1187,6 +1148,8 @@ namespace HorseRacingML.Scraping
                 Draw = flow.Draw,
                 HorseName = flow.HorseName,
                 JockeyName = flow.JockeyName,
+                LayDecimalOdds = flow.LayPrice1 is > 0m ? flow.LayPrice1.Value : null,
+                HasPreparedFeatures = flow.HasPreparedFeatures,
                 FeatureValues = flow.FeatureValues != null
                     ? new Dictionary<string, object?>(flow.FeatureValues, StringComparer.OrdinalIgnoreCase)
                     : new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
@@ -1220,7 +1183,8 @@ namespace HorseRacingML.Scraping
                 var kelly = BettingMath.CalculateKellyFraction(
                     runner.AiProbability.Value,
                     (double)runner.EffectiveMarketDecimalOdds.Value,
-                    _maxKellyFraction);
+                    _maxKellyFraction,
+                    _kellyMultiplier);
                 runner.KellyFraction = kelly;
                 if (kelly > 0m && _bankroll > 0m)
                 {
@@ -1946,42 +1910,11 @@ namespace HorseRacingML.Scraping
         
         private decimal CalculateKellyFraction(double probability, double decimalOdds)
         {
-            if (probability <= 0 || probability >= 1 || decimalOdds <= 1)
-            {
-                return 0m;
-            }
-
-            var b = decimalOdds - 1.0;
-            if (Math.Abs(b) < double.Epsilon)
-            {
-                return 0m;
-            }
-
-            var q = 1.0 - probability;
-            var fraction = (b * probability - q) / b;
-
-            if (!double.IsFinite(fraction))
-            {
-                return 0m;
-            }
-
-            var result = (decimal)fraction;
-            if (result < 0m)
-            {
-                result = 0m;
-            }
-
-            if (_maxKellyFraction.HasValue && result > _maxKellyFraction.Value)
-            {
-                result = _maxKellyFraction.Value;
-            }
-
-            if (result > 1m)
-            {
-                result = 1m;
-            }
-
-            return result;
+            return BettingMath.CalculateKellyFraction(
+                probability,
+                decimalOdds,
+                _maxKellyFraction,
+                _kellyMultiplier);
         }
 }
 }

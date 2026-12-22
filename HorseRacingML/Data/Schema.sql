@@ -195,6 +195,10 @@ BEGIN
         MarketAnchorPrice     DECIMAL(9,2)  NULL,
         MarketAnchorCapturedUtc DATETIME2(0) NULL,
         BetfairProjectedSP    DECIMAL(9,2)  NULL,
+        BetfairLastTradedT60  DECIMAL(9,2)  NULL,
+        BetfairLastTradedT30  DECIMAL(9,2)  NULL,
+        BetfairLastTradedT15  DECIMAL(9,2)  NULL,
+        BetfairLastTradedT5   DECIMAL(9,2)  NULL,
         Comment               VARCHAR(MAX)  COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
         Source                NVARCHAR(32)  NULL,
         SourceRunnerId        VARCHAR(384)  COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
@@ -233,6 +237,14 @@ IF COL_LENGTH(N'dbo.RunnerResult', N'MarketAnchorCapturedUtc') IS NULL
     ALTER TABLE dbo.RunnerResult ADD MarketAnchorCapturedUtc DATETIME2(0) NULL;
 IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairProjectedSP') IS NULL
     ALTER TABLE dbo.RunnerResult ADD BetfairProjectedSP DECIMAL(9,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairLastTradedT60') IS NULL
+    ALTER TABLE dbo.RunnerResult ADD BetfairLastTradedT60 DECIMAL(9,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairLastTradedT30') IS NULL
+    ALTER TABLE dbo.RunnerResult ADD BetfairLastTradedT30 DECIMAL(9,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairLastTradedT15') IS NULL
+    ALTER TABLE dbo.RunnerResult ADD BetfairLastTradedT15 DECIMAL(9,2) NULL;
+IF COL_LENGTH(N'dbo.RunnerResult', N'BetfairLastTradedT5') IS NULL
+    ALTER TABLE dbo.RunnerResult ADD BetfairLastTradedT5 DECIMAL(9,2) NULL;
 GO
 
 /* Covering index for the chronological feature-building scan. It lets SQL Server

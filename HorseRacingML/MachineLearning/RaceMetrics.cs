@@ -28,6 +28,21 @@ namespace HorseRacingML.ML
         public static RaceEvaluationMetrics Empty { get; } = new(0, 0, 0, 0, 0, 0, 0);
     }
 
+    /// <summary>
+    /// Benter (1994) / Bolton-Chapman (1986) explanatory-power metrics.
+    /// Pseudo-R^2 is <c>1 - L(model) / L(uniform)</c> over the same races, so
+    /// 0 means no better than picking uniformly within each field. When a
+    /// market baseline is supplied, MarketPseudoR2 and DeltaR2 report how much
+    /// information the model adds over the public odds (<c>R2_combined -
+    /// R2_market</c>), the heuristic Benter used for expected profitability.
+    /// </summary>
+    public sealed record RaceInformationMetrics(
+        double PseudoR2,
+        double? MarketPseudoR2,
+        double? DeltaR2,
+        double MeanUniformLogLoss,
+        int RaceCount);
+
     public static class RaceMetrics
     {
         private const double MinimumProbability = 1e-7;
@@ -177,6 +192,160 @@ namespace HorseRacingML.ML
                 brier / runnerCount,
                 raceCount,
                 runnerCount);
+        }
+
+        /// <summary>
+        /// Computes Benter-style explanatory power against the uniform
+        /// within-race baseline and, when <paramref name="marketPredictions"/>
+        /// is supplied, against the no-vig market probability vector. Races
+        /// without a valid winner mass are skipped; when a market baseline is
+        /// supplied only races valid for both model and market are counted so
+        /// the DeltaR2 comparison is paired.
+        /// </summary>
+        public static RaceInformationMetrics ComputeInformationMetrics(
+            IReadOnlyList<int> raceIds,
+            IReadOnlyList<float> predictions,
+            IReadOnlyList<float> labels,
+            IReadOnlyList<float>? marketPredictions = null)
+        {
+            if (raceIds is null || predictions is null || labels is null)
+            {
+                return new RaceInformationMetrics(0d, null, null, 0d, 0);
+            }
+
+            int count = Math.Min(raceIds.Count, Math.Min(predictions.Count, labels.Count));
+            bool hasMarket = marketPredictions is not null &&
+                             marketPredictions.Count >= count;
+            if (count == 0)
+            {
+                return new RaceInformationMetrics(0d, hasMarket ? 0d : null, hasMarket ? 0d : null, 0d, 0);
+            }
+
+            var grouped = new Dictionary<int, List<int>>();
+            var raceOrder = new List<int>();
+            for (int i = 0; i < count; i++)
+            {
+                int raceId = raceIds[i];
+                if (!grouped.TryGetValue(raceId, out var indices))
+                {
+                    indices = new List<int>(8);
+                    grouped[raceId] = indices;
+                    raceOrder.Add(raceId);
+                }
+
+                indices.Add(i);
+            }
+
+            double modelNegLog = 0d;
+            double marketNegLog = 0d;
+            double uniformNegLog = 0d;
+            int raceCount = 0;
+            foreach (int raceId in raceOrder)
+            {
+                var indices = grouped[raceId];
+                if (indices.Count < 2)
+                {
+                    continue;
+                }
+
+                double modelSum = 0d;
+                double marketSum = 0d;
+                foreach (int index in indices)
+                {
+                    float model = predictions[index];
+                    if (float.IsFinite(model) && model > 0f)
+                    {
+                        modelSum += model;
+                    }
+
+                    if (hasMarket)
+                    {
+                        float market = marketPredictions![index];
+                        if (float.IsFinite(market) && market > 0f)
+                        {
+                            marketSum += market;
+                        }
+                    }
+                }
+
+                if (modelSum <= double.Epsilon || !double.IsFinite(modelSum))
+                {
+                    continue;
+                }
+
+                if (hasMarket && (marketSum <= double.Epsilon || !double.IsFinite(marketSum)))
+                {
+                    continue;
+                }
+
+                double modelWinnerMass = 0d;
+                double marketWinnerMass = 0d;
+                bool hasWinner = false;
+                foreach (int index in indices)
+                {
+                    if (labels[index] < 0.5f)
+                    {
+                        continue;
+                    }
+
+                    hasWinner = true;
+                    float model = predictions[index];
+                    if (float.IsFinite(model) && model > 0f)
+                    {
+                        modelWinnerMass += model / modelSum;
+                    }
+
+                    if (hasMarket)
+                    {
+                        float market = marketPredictions![index];
+                        if (float.IsFinite(market) && market > 0f)
+                        {
+                            marketWinnerMass += market / marketSum;
+                        }
+                    }
+                }
+
+                if (!hasWinner || modelWinnerMass <= double.Epsilon)
+                {
+                    continue;
+                }
+
+                if (hasMarket && marketWinnerMass <= double.Epsilon)
+                {
+                    continue;
+                }
+
+                modelNegLog -= Math.Log(Math.Clamp(modelWinnerMass, MinimumProbability, 1d));
+                uniformNegLog += Math.Log(indices.Count);
+                if (hasMarket)
+                {
+                    marketNegLog -= Math.Log(Math.Clamp(marketWinnerMass, MinimumProbability, 1d));
+                }
+
+                raceCount++;
+            }
+
+            if (raceCount == 0 || uniformNegLog <= double.Epsilon)
+            {
+                return new RaceInformationMetrics(0d, hasMarket ? 0d : null, hasMarket ? 0d : null, 0d, 0);
+            }
+
+            double pseudoR2 = 1d - modelNegLog / uniformNegLog;
+            double? marketPseudoR2 = null;
+            double? deltaR2 = null;
+            if (hasMarket)
+            {
+                double value = 1d - marketNegLog / uniformNegLog;
+                marketPseudoR2 = value;
+                deltaR2 = pseudoR2 - value;
+            }
+
+            return new RaceInformationMetrics(
+                pseudoR2,
+                marketPseudoR2,
+                deltaR2,
+                uniformNegLog / raceCount,
+                raceCount);
         }
 
         public static double ComputeRaceLogLoss(

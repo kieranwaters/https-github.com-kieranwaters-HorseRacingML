@@ -399,6 +399,8 @@ namespace HorseRacingML.ML
                 var single = members[0];
                 single.ProbabilityExponent = sourceModel.ProbabilityExponent;
                 single.FieldCalibration = CloneFieldCalibration(sourceModel.FieldCalibration);
+                single.MarketProbabilityCalibration =
+                    CloneMarketProbabilityCalibration(sourceModel.MarketProbabilityCalibration);
                 single.Seed = first.Seed;
                 single.FeatureSchemaHash = ModelArtifactStore.ComputeFeatureSchemaHash(single.Metadata);
                 return single;
@@ -428,6 +430,8 @@ namespace HorseRacingML.ML
                 NormalizationMode = first.NormalizationMode,
                 ProbabilityExponent = sourceModel.ProbabilityExponent,
                 FieldCalibration = CloneFieldCalibration(sourceModel.FieldCalibration),
+                MarketProbabilityCalibration =
+                    CloneMarketProbabilityCalibration(sourceModel.MarketProbabilityCalibration),
                 Metadata = first.Metadata,
                 Normalization = first.Normalization,
                 Members = members.ToList(),
@@ -450,6 +454,24 @@ namespace HorseRacingML.ML
                 .Select(bucket => new FieldCalibrationBucket
                 {
                     MaxFieldSize = bucket.MaxFieldSize,
+                    Intercept = bucket.Intercept,
+                    Slope = bucket.Slope
+                })
+                .ToList();
+        }
+
+        private static List<MarketProbabilityCalibrationBucket> CloneMarketProbabilityCalibration(
+            IReadOnlyList<MarketProbabilityCalibrationBucket>? buckets)
+        {
+            if (buckets is null || buckets.Count == 0)
+            {
+                return new List<MarketProbabilityCalibrationBucket>();
+            }
+
+            return buckets
+                .Select(bucket => new MarketProbabilityCalibrationBucket
+                {
+                    MaxMarketProbability = bucket.MaxMarketProbability,
                     Intercept = bucket.Intercept,
                     Slope = bucket.Slope
                 })

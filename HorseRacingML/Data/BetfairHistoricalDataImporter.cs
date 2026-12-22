@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using ICSharpCode.SharpZipLib.BZip2;
 using HorseRacingML.Models;
+using HorseRacingML.Scraping;
 
 namespace HorseRacingML.Data
 {
@@ -409,6 +410,10 @@ namespace HorseRacingML.Data
             {
                 var anchor = ResolveMarketAnchor(runner, anchorCutoffUtc);
                 var preOff = ResolvePreOffSummary(runner, anchorCutoffUtc);
+                var t60 = ResolveWindowPrice(runner, offTimeUtc, 60);
+                var t30 = ResolveWindowPrice(runner, offTimeUtc, 30);
+                var t15 = ResolveWindowPrice(runner, offTimeUtc, 15);
+                var t5 = ResolveWindowPrice(runner, offTimeUtc, 5);
                 market.Runners.Add(new BetfairRunnerImport
                 {
                     SelectionId = runner.SelectionId,
@@ -424,8 +429,25 @@ namespace HorseRacingML.Data
                     PreOffHigh = preOff.High,
                     PreOffLow = preOff.Low,
                     TradedVolume = preOff.TradedVolume,
-                    ProjectedSp = preOff.ProjectedSp
+                    ProjectedSp = preOff.ProjectedSp,
+                    LastTradedT60 = t60,
+                    LastTradedT30 = t30,
+                    LastTradedT15 = t15,
+                    LastTradedT5 = t5
                 });
+                var importedRunner = market.Runners[^1];
+                foreach (var observation in runner.PreOffBookObservations)
+                {
+                    importedRunner.BookSnapshots.Add(observation);
+                }
+                var latestBook = runner.PreOffBookObservations.LastOrDefault();
+                if (latestBook is not null)
+                {
+                    importedRunner.BestBackPrice = latestBook.BackPrice1;
+                    importedRunner.BestBackSize = latestBook.BackSize1;
+                    importedRunner.BestLayPrice = latestBook.LayPrice1;
+                    importedRunner.BestLaySize = latestBook.LaySize1;
+                }
             }
 
             market.TotalMatched = market.Runners
@@ -625,6 +647,104 @@ namespace HorseRacingML.Data
                 hasLtp ? ltp : null,
                 currentVolume,
                 hasProjectedSp ? projectedSp : null));
+
+            var backLevels = ReadBookSide(change, "batb");
+            if (backLevels.Count == 0) backLevels = ReadBookSide(change, "atb");
+            if (backLevels.Count > 0)
+            {
+                ApplyBookLevels(runner, backLevels, isBack: true);
+            }
+            var layLevels = ReadBookSide(change, "batl");
+            if (layLevels.Count == 0) layLevels = ReadBookSide(change, "atl");
+            if (layLevels.Count > 0)
+            {
+                ApplyBookLevels(runner, layLevels, isBack: false);
+            }
+            if (timestampUtc.HasValue &&
+                (runner.CurrentBackPrices[0].HasValue || runner.CurrentLayPrices[0].HasValue) &&
+                (hasLtp || currentVolume.HasValue || hasProjectedSp || backLevels.Count > 0 || layLevels.Count > 0))
+            {
+                runner.PreOffBookObservations.Add(new BetfairRunnerBookSnapshot
+                {
+                    CapturedUtc = timestampUtc.Value,
+                    BackPrice1 = runner.CurrentBackPrices[0],
+                    BackPrice2 = runner.CurrentBackPrices[1],
+                    BackPrice3 = runner.CurrentBackPrices[2],
+                    BackSize1 = runner.CurrentBackSizes[0],
+                    BackSize2 = runner.CurrentBackSizes[1],
+                    BackSize3 = runner.CurrentBackSizes[2],
+                    LayPrice1 = runner.CurrentLayPrices[0],
+                    LayPrice2 = runner.CurrentLayPrices[1],
+                    LayPrice3 = runner.CurrentLayPrices[2],
+                    LaySize1 = runner.CurrentLaySizes[0],
+                    LaySize2 = runner.CurrentLaySizes[1],
+                    LaySize3 = runner.CurrentLaySizes[2],
+                    LastTradedPrice = hasLtp ? ltp : null,
+                    TradedVolume = currentVolume,
+                    ProjectedSp = hasProjectedSp ? projectedSp : null
+                });
+            }
+        }
+
+        private static List<(decimal Price, decimal Size)> ReadBookSide(
+            JsonElement change,
+            string propertyName)
+        {
+            var levels = new List<(decimal Price, decimal Size)>();
+            if (!change.TryGetProperty(propertyName, out var array) || array.ValueKind != JsonValueKind.Array)
+            {
+                return levels;
+            }
+            foreach (var item in array.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+                var values = item.EnumerateArray().ToList();
+                // Betfair stream ladders are [level, price, size]; older
+                // extracts omit the level index and use [price, size].
+                decimal? price = null;
+                decimal? size = null;
+                if (values.Count >= 3)
+                {
+                    price = TryGetDecimal(values[1]);
+                    size = TryGetDecimal(values[2]);
+                }
+                else if (values.Count == 2)
+                {
+                    price = TryGetDecimal(values[0]);
+                    size = TryGetDecimal(values[1]);
+                }
+                if (price is > 1m && size is > 0m)
+                {
+                    levels.Add((price.Value, size.Value));
+                }
+            }
+            levels = levels.OrderByDescending(level => level.Price).Take(3).ToList();
+            return levels;
+        }
+
+        private static void ApplyBookLevels(
+            RunnerAccumulator runner,
+            IReadOnlyList<(decimal Price, decimal Size)> levels,
+            bool isBack)
+        {
+            var prices = isBack ? runner.CurrentBackPrices : runner.CurrentLayPrices;
+            var sizes = isBack ? runner.CurrentBackSizes : runner.CurrentLaySizes;
+            for (int i = 0; i < 3; i++)
+            {
+                prices[i] = i < levels.Count ? levels[i].Price : (decimal?)null;
+                sizes[i] = i < levels.Count ? levels[i].Size : (decimal?)null;
+            }
+            if (isBack)
+            {
+                runner.SawAvailableToBack = true;
+            }
+            else
+            {
+                runner.SawAvailableToLay = true;
+            }
         }
 
         private static (
@@ -816,8 +936,82 @@ namespace HorseRacingML.Data
                     LastTradedPrice = runner.LastTradedPrice,
                     MarketAnchorPrice = runner.MarketAnchorPrice,
                     MarketAnchorCapturedUtc = runner.MarketAnchorCapturedUtc,
-                    ProjectedSp = runner.ProjectedSp
+                    ProjectedSp = runner.ProjectedSp,
+                    LastTradedT60 = runner.LastTradedT60,
+                    LastTradedT30 = runner.LastTradedT30,
+                    LastTradedT15 = runner.LastTradedT15,
+                    LastTradedT5 = runner.LastTradedT5
                 });
+
+                if (runner.BookSnapshots.Count > 0)
+                {
+                    DateTime? offUtc = market.SuspendTimeUtc ?? market.MarketTimeUtc;
+                    string normalizedHorse = RunnerMatcher.NormalizeHorseName(runner.Name);
+                    if (string.IsNullOrWhiteSpace(normalizedHorse))
+                    {
+                        normalizedHorse = NormalizeName(runner.Name);
+                    }
+                    foreach (int window in new[] { 60, 30, 15, 5 })
+                    {
+                        DateTime? cutoff = offUtc?.AddMinutes(-window);
+                        if (!cutoff.HasValue)
+                        {
+                            continue;
+                        }
+                        var observation = runner.BookSnapshots
+                            .Where(item => item.CapturedUtc <= cutoff.Value)
+                            .OrderBy(item => item.CapturedUtc)
+                            .LastOrDefault();
+                        if (observation is null)
+                        {
+                            continue;
+                        }
+                        update.BookSnapshots.Add(new MarketBookSnapshot
+                        {
+                            Source = "BetfairHistorical",
+                            MarketId = market.MarketId,
+                            RaceId = race.RaceId,
+                            FixtureDate = local.Date,
+                            CourseName = market.Venue,
+                            ScheduledOff = local.TimeOfDay,
+                            RaceTitle = market.MarketName,
+                            SelectionId = runner.SelectionId.ToString(CultureInfo.InvariantCulture),
+                            HorseName = matched.HorseName,
+                            NormalizedHorseName = normalizedHorse,
+                            ClothNumber = matched.SaddleclothNumber,
+                            CapturedUtc = observation.CapturedUtc,
+                            ScheduledOffUtc = offUtc,
+                            MinutesToOff = offUtc.HasValue
+                                ? (offUtc.Value - observation.CapturedUtc).TotalMinutes
+                                : (double?)null,
+                            SnapshotWindowMinutes = (short)window,
+                            BackPrice1 = observation.BackPrice1,
+                            BackPrice2 = observation.BackPrice2,
+                            BackPrice3 = observation.BackPrice3,
+                            BackSize1 = observation.BackSize1,
+                            BackSize2 = observation.BackSize2,
+                            BackSize3 = observation.BackSize3,
+                            LayPrice1 = observation.LayPrice1,
+                            LayPrice2 = observation.LayPrice2,
+                            LayPrice3 = observation.LayPrice3,
+                            LaySize1 = observation.LaySize1,
+                            LaySize2 = observation.LaySize2,
+                            LaySize3 = observation.LaySize3,
+                            LastTradedPrice = observation.LastTradedPrice,
+                            TradedVolume = observation.TradedVolume,
+                            MarketTotalMatched = market.TotalMatched,
+                            ProjectedSP = observation.ProjectedSp,
+                            ContentHash = MarketDataRepository.ComputeHash(
+                                "BetfairHistorical",
+                                market.MarketId,
+                                runner.SelectionId,
+                                window,
+                                observation.CapturedUtc,
+                                observation.BackPrice1,
+                                observation.LayPrice1)
+                        });
+                    }
+                }
             }
 
             if (update.Runners.Count == 0)
@@ -883,6 +1077,22 @@ namespace HorseRacingML.Data
             }
 
             return (price, captured);
+        }
+
+        private static decimal? ResolveWindowPrice(
+            RunnerAccumulator runner,
+            DateTime? offTimeUtc,
+            int minutesBeforeOff)
+        {
+            if (!offTimeUtc.HasValue)
+            {
+                return null;
+            }
+
+            var resolved = ResolveMarketAnchor(
+                runner,
+                offTimeUtc.Value.AddMinutes(-minutesBeforeOff));
+            return resolved.Price;
         }
 
         private BetfairCourseRow? ResolveCourse(string venue)
@@ -1204,6 +1414,13 @@ namespace HorseRacingML.Data
             public bool SawTradedLadder { get; set; }
             public decimal TradedDeltaTotal { get; set; }
             public Dictionary<decimal, decimal> TradedLadder { get; } = new();
+            public decimal?[] CurrentBackPrices { get; } = new decimal?[3];
+            public decimal?[] CurrentBackSizes { get; } = new decimal?[3];
+            public decimal?[] CurrentLayPrices { get; } = new decimal?[3];
+            public decimal?[] CurrentLaySizes { get; } = new decimal?[3];
+            public bool SawAvailableToBack { get; set; }
+            public bool SawAvailableToLay { get; set; }
+            public List<BetfairRunnerBookSnapshot> PreOffBookObservations { get; } = new();
         }
 
         private sealed class ImportSummaryBuilder

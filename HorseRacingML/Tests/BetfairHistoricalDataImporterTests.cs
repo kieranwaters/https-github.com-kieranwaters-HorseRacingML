@@ -45,8 +45,17 @@ namespace HorseRacingML.Tests
             Assert.Equal(3.0m, alpha.MarketAnchorPrice);
             Assert.Equal(3.0m, alpha.PreOffHigh);
             Assert.Equal(3.0m, alpha.PreOffLow);
+            Assert.Null(alpha.LastTradedT60);
+            Assert.Null(alpha.LastTradedT30);
+            Assert.Null(alpha.LastTradedT15);
+            Assert.Equal(3.0m, alpha.LastTradedT5);
             Assert.Equal(100m, alpha.TradedVolume);
             Assert.Equal(3.2m, alpha.ProjectedSp);
+            Assert.Equal(3.0m, alpha.BestBackPrice);
+            Assert.Equal(50m, alpha.BestBackSize);
+            Assert.Equal(3.2m, alpha.BestLayPrice);
+            Assert.Equal(40m, alpha.BestLaySize);
+            Assert.NotEmpty(alpha.BookSnapshots);
             // The closing pre-off price is still kept for settlement/CLV,
             // but is deliberately not a model feature.
             Assert.Equal(2.5m, alpha.LastTradedPrice);
@@ -75,6 +84,34 @@ namespace HorseRacingML.Tests
             Assert.NotEqual(2.5m, alpha.PreOffLow);
             Assert.NotEqual(150m, alpha.TradedVolume);
             Assert.NotEqual(2.7m, alpha.ProjectedSp);
+        }
+
+        [Fact]
+        public void ParsesT60T30T15T5LastTradedPrices()
+        {
+            const string stream = """
+{"op":"mcm","clk":"1","pt":1704114000000,"mc":[{"id":"1.999","marketDefinition":{"bspMarket":true,"marketType":"WIN","numberOfWinners":1,"marketTime":"2024-01-01T14:00:00.000Z","suspendTime":"2024-01-01T14:00:00.000Z","inPlay":false,"venue":"Ascot","countryCode":"GB","timezone":"Europe/London","name":"14:00 Ascot","runners":[{"id":111,"name":"1. Alpha","status":"ACTIVE","sortPriority":1},{"id":222,"name":"2. Beta","status":"ACTIVE","sortPriority":2}]},"rc":[{"id":111,"ltp":5.0},{"id":222,"ltp":3.0}]}]}
+{"op":"mcm","clk":"2","pt":1704115800000,"mc":[{"id":"1.999","rc":[{"id":111,"ltp":4.0},{"id":222,"ltp":3.5}]}]}
+{"op":"mcm","clk":"3","pt":1704116700000,"mc":[{"id":"1.999","rc":[{"id":111,"ltp":3.0},{"id":222,"ltp":4.0}]}]}
+{"op":"mcm","clk":"4","pt":1704117300000,"mc":[{"id":"1.999","rc":[{"id":111,"ltp":2.5},{"id":222,"ltp":4.5}]}]}
+""";
+            var repository = new BetfairHistoricalRepository(
+                "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;");
+            var importer = new BetfairHistoricalDataImporter(repository);
+            using var memory = new MemoryStream(Encoding.UTF8.GetBytes(stream));
+
+            var market = Assert.Single(importer.ParseMarkets(memory, "windows.json").Markets);
+            var alpha = Assert.Single(market.Runners, runner => runner.SelectionId == 111);
+            var beta = Assert.Single(market.Runners, runner => runner.SelectionId == 222);
+
+            Assert.Equal(5.0m, alpha.LastTradedT60);
+            Assert.Equal(4.0m, alpha.LastTradedT30);
+            Assert.Equal(3.0m, alpha.LastTradedT15);
+            Assert.Equal(2.5m, alpha.LastTradedT5);
+            Assert.Equal(3.0m, beta.LastTradedT60);
+            Assert.Equal(3.5m, beta.LastTradedT30);
+            Assert.Equal(4.0m, beta.LastTradedT15);
+            Assert.Equal(4.5m, beta.LastTradedT5);
         }
 
         [Fact]

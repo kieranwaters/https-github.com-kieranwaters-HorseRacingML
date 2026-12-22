@@ -29,6 +29,7 @@ namespace HorseRacingML.Controllers
         private readonly BettingSimulatorStore _simulatorStore;
 
         private readonly decimal? _maxKellyFraction;
+        private readonly decimal _kellyMultiplier;
         private readonly decimal _commissionRate;
         private readonly bool _requireMarketEdge;
         private readonly bool _useMarketBlend;
@@ -81,6 +82,7 @@ namespace HorseRacingML.Controllers
             }
 
             _maxKellyFraction = betting.MaxKellyFraction;
+            _kellyMultiplier = Math.Clamp(betting.KellyMultiplier, 0m, 1m);
             _commissionRate = Math.Clamp(betting.CommissionRate, 0m, 1m);
             _requireMarketEdge = training.RequireMarketEdge;
             // The post-model market blend has not been better than the pure
@@ -930,6 +932,7 @@ namespace HorseRacingML.Controllers
             {
                 StartingBankroll = 100m,
                 MaxKellyPercent = Math.Clamp(_maxKellyFraction ?? 0.10m, 0m, 1m) * 100m,
+                KellyMultiplier = _kellyMultiplier,
                 CommissionPercent = Math.Clamp(_commissionRate, 0m, 1m) * 100m,
                 RaceType = "Any",
                 Surface = "Any",

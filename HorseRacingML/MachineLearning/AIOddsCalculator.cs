@@ -69,6 +69,8 @@ namespace HorseRacingML.ML
 
         public bool HasTrainedModel => _runtime is not null;
 
+        public string FeatureSchemaHash => _runtime?.FeatureSchemaHash ?? string.Empty;
+
         public bool HasLegacyModel => _legacyWeights.Length > 0;
 
         public bool IsRaceSoftmax => _runtime?.IsRaceSoftmax == true;

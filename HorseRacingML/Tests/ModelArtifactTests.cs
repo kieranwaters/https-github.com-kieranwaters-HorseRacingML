@@ -58,6 +58,69 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void InactiveSaveDoesNotOverwriteLiveCompatibilityFiles()
+        {
+            var directory = CreateTempDirectory();
+            try
+            {
+                var activeModel = CreateModel();
+                activeModel.Temperature = 1f;
+                var active = ModelArtifactStore.Save(activeModel, directory, activate: true);
+                var legacyPath = Path.Combine(directory, ModelArtifactStore.LegacyFileName);
+                var normalizationPath = Path.Combine(directory, ModelArtifactStore.NormalizationFileName);
+                var legacyBefore = File.ReadAllText(legacyPath);
+                var normalizationBefore = File.ReadAllText(normalizationPath);
+
+                var candidateModel = CreateModel();
+                candidateModel.Temperature = 2f;
+                var candidate = ModelArtifactStore.Save(candidateModel, directory, activate: false);
+
+                Assert.Equal(legacyBefore, File.ReadAllText(legacyPath));
+                Assert.Equal(normalizationBefore, File.ReadAllText(normalizationPath));
+                Assert.Equal(active.FullPath, ModelArtifactStore.ResolveActivePath(directory));
+                Assert.NotEqual(legacyBefore, File.ReadAllText(candidate.FullPath));
+
+                ModelArtifactStore.Activate(
+                    directory,
+                    candidate.FileName,
+                    candidate.Sha256,
+                    candidate.FeatureSchemaHash);
+
+                Assert.Equal(File.ReadAllText(candidate.FullPath), File.ReadAllText(legacyPath));
+                Assert.Equal(candidate.FullPath, ModelArtifactStore.ResolveActivePath(directory));
+            }
+            finally
+            {
+                DeleteDirectory(directory);
+            }
+        }
+
+        [Fact]
+        public void BrokenActivePointerFailsLoudlyInsteadOfFallingBackToLegacyFile()
+        {
+            var directory = CreateTempDirectory();
+            try
+            {
+                ModelArtifactStore.Save(CreateModel(), directory, activate: true);
+                var pointerPath = Path.Combine(directory, ModelArtifactStore.ActiveFileName);
+
+                File.WriteAllText(pointerPath, "{ not valid json");
+                Assert.Throws<InvalidOperationException>(() => ModelArtifactStore.ResolveActivePath(directory));
+
+                File.WriteAllText(
+                    pointerPath,
+                    "{\"FileName\":\"missing-model.json\",\"Sha256\":\"\",\"FeatureSchemaHash\":\"\"}");
+                var missing = Assert.Throws<InvalidOperationException>(
+                    () => ModelArtifactStore.ResolveActivePath(directory));
+                Assert.Contains("missing artifact", missing.Message, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                DeleteDirectory(directory);
+            }
+        }
+
+        [Fact]
         public void SchemaHashIgnoresStringMapInsertionOrder()
         {
             var first = new FeatureMetadata

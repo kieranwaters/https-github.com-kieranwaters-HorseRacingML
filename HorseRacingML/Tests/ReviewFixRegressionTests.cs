@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using HorseRacingML.Configuration;
+using HorseRacingML.Data;
 using HorseRacingML.ML;
 using HorseRacingML.Models;
 using HorseRacingML.Scraping;
@@ -183,13 +184,15 @@ namespace HorseRacingML.Tests
             var betting = new BettingOptions
             {
                 CommissionRate = 0.05m,
-                MaxKellyFraction = 0.25m
+                MaxKellyFraction = 0.25m,
+                KellyMultiplier = 0.5m
             };
 
             var filter = DayReportRecommendationService.CreateRequestedFilter(250m, betting);
 
             Assert.Equal(5m, filter.CommissionPercent);
             Assert.Equal(25m, filter.MaxKellyPercent);
+            Assert.Equal(0.5m, filter.KellyMultiplier);
             Assert.Equal(250m, filter.StartingBankroll);
         }
 
@@ -296,13 +299,7 @@ namespace HorseRacingML.Tests
                 var saved = ModelArtifactStore.Save(model, directory, activate: true);
                 Assert.False(string.IsNullOrWhiteSpace(saved.FileName));
 
-                var trainer = new HyperparameterTrainer(new ConfigurationBuilder()
-                    .AddInMemoryCollection(new Dictionary<string, string?>
-                    {
-                        ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;",
-                        ["Training:ModelDirectory"] = directory
-                    })
-                    .Build());
+                var trainer = CreateTrainer(directory);
 
                 var race = new RaceDayReport
                 {
@@ -314,6 +311,7 @@ namespace HorseRacingML.Tests
                     RaceType = "Flat",
                     Class = 4,
                     DistanceYards = 1540,
+                    ModelFeatureSchemaHash = saved.FeatureSchemaHash,
                     Runners = new List<RunnerDayReport>
                     {
                         new()
@@ -321,6 +319,7 @@ namespace HorseRacingML.Tests
                             SelectionId = "1",
                             HorseName = "A",
                             MarketDecimalOdds = 2.5m,
+                            HasPreparedFeatures = true,
                             FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
                             {
                                 ["X"] = 0f
@@ -331,6 +330,7 @@ namespace HorseRacingML.Tests
                             SelectionId = "2",
                             HorseName = "B",
                             MarketDecimalOdds = 3.5m,
+                            HasPreparedFeatures = true,
                             FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
                             {
                                 ["X"] = 1f
@@ -354,6 +354,351 @@ namespace HorseRacingML.Tests
             {
                 try { Directory.Delete(directory, recursive: true); } catch { }
             }
+        }
+
+        [Fact]
+        public void RecalculateRaceAi_RejectsUnmatchedRunnerEvenWhenRunnerCountWasStored()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), $"day-report-unprepared-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(directory);
+            try
+            {
+                var model = BuildRaceSoftmaxModel(weight: 1f, probabilityExponent: 1f);
+                var saved = ModelArtifactStore.Save(model, directory, activate: true);
+                var trainer = CreateTrainer(directory);
+                var race = new RaceDayReport
+                {
+                    MarketId = "1.56",
+                    RaceTitle = "15:10 Kempton",
+                    VenueName = "Kempton",
+                    VenueCountry = "GB",
+                    ModelFeatureSchemaHash = saved.FeatureSchemaHash,
+                    Runners = new List<RunnerDayReport>
+                    {
+                        new()
+                        {
+                            SelectionId = "1",
+                            HorseName = "A",
+                            MarketDecimalOdds = 2.5m,
+                            HasPreparedFeatures = true,
+                            FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["X"] = 0f
+                            }
+                        },
+                        new()
+                        {
+                            SelectionId = "2",
+                            HorseName = "B",
+                            MarketDecimalOdds = 3.5m,
+                            HasPreparedFeatures = false,
+                            AiProbability = 0.25,
+                            AiDecimalOdds = 4m,
+                            FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["RunnerCount"] = 2
+                            }
+                        }
+                    }
+                };
+
+                bool updated = DayReportRaceService.RecalculateAiOdds(race, trainer, out var warning);
+
+                Assert.False(updated);
+                Assert.Contains("prepared features", warning, StringComparison.OrdinalIgnoreCase);
+                Assert.All(race.Runners, runner =>
+                {
+                    Assert.Null(runner.AiProbability);
+                    Assert.Null(runner.AiDecimalOdds);
+                });
+            }
+            finally
+            {
+                try { Directory.Delete(directory, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void RecalculateRaceAi_RejectsUnitedStatesRace()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), $"day-report-us-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(directory);
+            try
+            {
+                var model = BuildRaceSoftmaxModel(weight: 1f, probabilityExponent: 1f);
+                var saved = ModelArtifactStore.Save(model, directory, activate: true);
+                var trainer = CreateTrainer(directory);
+                var race = new RaceDayReport
+                {
+                    MarketId = "1.57",
+                    RaceTitle = "15:20 Tampa Bay Downs",
+                    VenueName = "Tampa Bay Downs",
+                    VenueCountry = "US",
+                    ModelFeatureSchemaHash = saved.FeatureSchemaHash,
+                    Runners = new List<RunnerDayReport>
+                    {
+                        new()
+                        {
+                            SelectionId = "1",
+                            HorseName = "A",
+                            MarketDecimalOdds = 2.5m,
+                            HasPreparedFeatures = true,
+                            AiProbability = 0.6,
+                            AiDecimalOdds = 1.6667m,
+                            FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["X"] = 0f
+                            }
+                        },
+                        new()
+                        {
+                            SelectionId = "2",
+                            HorseName = "B",
+                            MarketDecimalOdds = 3.5m,
+                            HasPreparedFeatures = true,
+                            AiProbability = 0.4,
+                            AiDecimalOdds = 2.5m,
+                            FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["X"] = 1f
+                            }
+                        }
+                    }
+                };
+
+                bool updated = DayReportRaceService.RecalculateAiOdds(race, trainer, out var warning);
+
+                Assert.False(updated);
+                Assert.Contains("United States", warning, StringComparison.OrdinalIgnoreCase);
+                Assert.All(race.Runners, runner =>
+                {
+                    Assert.Null(runner.AiProbability);
+                    Assert.Null(runner.AiDecimalOdds);
+                });
+            }
+            finally
+            {
+                try { Directory.Delete(directory, recursive: true); } catch { }
+            }
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+        public void RecalculateRaceAi_RejectsFeaturesFromADifferentModelSchema(string? storedSchemaHash)
+        {
+            var directory = Path.Combine(Path.GetTempPath(), $"day-report-schema-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(directory);
+            try
+            {
+                var model = BuildRaceSoftmaxModel(weight: 1f, probabilityExponent: 1f);
+                ModelArtifactStore.Save(model, directory, activate: true);
+                var trainer = CreateTrainer(directory);
+                var race = new RaceDayReport
+                {
+                    MarketId = "1.58",
+                    RaceTitle = "15:30 Kempton",
+                    VenueName = "Kempton",
+                    VenueCountry = "GB",
+                    ModelFeatureSchemaHash = storedSchemaHash,
+                    Runners = new List<RunnerDayReport>
+                    {
+                        new()
+                        {
+                            SelectionId = "1",
+                            HorseName = "A",
+                            MarketDecimalOdds = 2.5m,
+                            HasPreparedFeatures = true,
+                            AiProbability = 0.6,
+                            FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["X"] = 0f
+                            }
+                        },
+                        new()
+                        {
+                            SelectionId = "2",
+                            HorseName = "B",
+                            MarketDecimalOdds = 3.5m,
+                            HasPreparedFeatures = true,
+                            AiProbability = 0.4,
+                            FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["X"] = 1f
+                            }
+                        }
+                    }
+                };
+
+                bool updated = DayReportRaceService.RecalculateAiOdds(race, trainer, out var warning);
+
+                Assert.False(updated);
+                Assert.Contains("model schema", warning, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("Reparse live odds", warning, StringComparison.OrdinalIgnoreCase);
+                Assert.All(race.Runners, runner =>
+                {
+                    Assert.Null(runner.AiProbability);
+                    Assert.Null(runner.AiDecimalOdds);
+                });
+            }
+            finally
+            {
+                try { Directory.Delete(directory, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void RecalculateRaceAi_PreservesLegacyLayPrice()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), $"day-report-legacy-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(directory);
+            try
+            {
+                File.WriteAllText(
+                    Path.Combine(directory, ModelArtifactStore.LegacyFileName),
+                    "{\"Bias\":0,\"Weights\":[0,0,1]}");
+                var trainer = CreateTrainer(directory);
+                var race = new RaceDayReport
+                {
+                    MarketId = "1.59",
+                    RaceTitle = "15:40 Kempton",
+                    VenueName = "Kempton",
+                    VenueCountry = "GB",
+                    Runners = new List<RunnerDayReport>
+                    {
+                        new()
+                        {
+                            SelectionId = "1",
+                            HorseName = "A",
+                            Draw = 1,
+                            MarketDecimalOdds = 3m,
+                            LayDecimalOdds = 2m,
+                            HasPreparedFeatures = true,
+                            FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["RunnerCount"] = 2
+                            }
+                        },
+                        new()
+                        {
+                            SelectionId = "2",
+                            HorseName = "B",
+                            Draw = 2,
+                            MarketDecimalOdds = 4m,
+                            LayDecimalOdds = 5m,
+                            HasPreparedFeatures = true,
+                            FeatureValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["RunnerCount"] = 2
+                            }
+                        }
+                    }
+                };
+
+                bool updated = DayReportRaceService.RecalculateAiOdds(race, trainer, out var warning);
+
+                Assert.True(updated, warning);
+                double rawA = 1.0 / (1.0 + Math.Exp(-2.0));
+                double rawB = 1.0 / (1.0 + Math.Exp(-5.0));
+                double sum = rawA + rawB;
+                Assert.Equal(rawA / sum, race.Runners[0].AiProbability!.Value, 6);
+                Assert.Equal(rawB / sum, race.Runners[1].AiProbability!.Value, 6);
+            }
+            finally
+            {
+                try { Directory.Delete(directory, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void NormalizeAiOdds_MeasuresNearUniformSpreadAfterNormalization()
+        {
+            var confidentLegacy = new List<RunnerFlow>
+            {
+                new() { HorseName = "A", AiOdds = 0.01 },
+                new() { HorseName = "B", AiOdds = 0.005 }
+            };
+            Assert.True(BetfairMarketScraper.NormalizeAiOdds(confidentLegacy));
+            Assert.Equal(2.0 / 3.0, confidentLegacy[0].AiOdds!.Value, 6);
+            Assert.Equal(1.0 / 3.0, confidentLegacy[1].AiOdds!.Value, 6);
+
+            var flatLarge = new List<RunnerFlow>
+            {
+                new() { HorseName = "A", AiOdds = 0.99 },
+                new() { HorseName = "B", AiOdds = 0.9795 }
+            };
+            Assert.False(BetfairMarketScraper.NormalizeAiOdds(flatLarge));
+
+            var outOfRange = new List<RunnerFlow>
+            {
+                new() { HorseName = "A", AiOdds = 1.2 },
+                new() { HorseName = "B", AiOdds = 0.3 }
+            };
+            Assert.False(BetfairMarketScraper.NormalizeAiOdds(outOfRange));
+        }
+
+        [Fact]
+        public void PopulateWinnerProbabilities_ClearsOutOfRangeAiProbability()
+        {
+            var trainer = CreateTrainer(Path.Combine(Path.GetTempPath(), $"populate-{Guid.NewGuid():N}"));
+            var scraper = new BetfairMarketScraper(
+                new MinimalRacingRepository(),
+                trainer,
+                bankroll: 100m);
+            var race = new RaceDayReport
+            {
+                MarketId = "1.60",
+                RaceTitle = "15:50 Kempton",
+                VenueName = "Kempton",
+                VenueCountry = "GB",
+                RaceDate = new DateTime(2026, 12, 16),
+                Runners = new List<RunnerDayReport>
+                {
+                    new()
+                    {
+                        HorseName = "Invalid",
+                        MarketDecimalOdds = 3m,
+                        AiProbability = 1.2,
+                        AiDecimalOdds = 0.8333m
+                    },
+                    new()
+                    {
+                        HorseName = "Valid",
+                        MarketDecimalOdds = 4m,
+                        AiProbability = 0.4
+                    }
+                }
+            };
+
+            scraper.PopulateWinnerProbabilities(new[] { race });
+
+            var invalid = race.Runners[0];
+            Assert.Null(invalid.AiProbability);
+            Assert.Null(invalid.AiDecimalOdds);
+            Assert.Null(invalid.Differential);
+            Assert.Null(invalid.KellyFraction);
+            Assert.Equal(0.4, race.Runners[1].AiProbability!.Value, 6);
+            Assert.Equal(2.5m, race.Runners[1].AiDecimalOdds!.Value, 3);
+        }
+
+        private static HyperparameterTrainer CreateTrainer(string modelDirectory)
+        {
+            return new HyperparameterTrainer(new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;",
+                    ["Training:ModelDirectory"] = modelDirectory
+                })
+                .Build());
+        }
+
+        private sealed class MinimalRacingRepository : IRacingRepository
+        {
+            public void InsertRaceScreen(RaceScreen screen) { }
+            public void InsertRunnerFlow(RunnerFlow flow) { }
+            public int UpsertUpcomingRace(UpcomingRace race) => 0;
+            public UpcomingRace? FindUpcomingRace(DateTime raceDate, string? raceTitle, string? venueName) => null;
+            public UpcomingRace? GetUpcomingRaceByMarketId(string? marketId) => null;
         }
 
         private static TrainedModel BuildRaceSoftmaxModel(float weight, float probabilityExponent)

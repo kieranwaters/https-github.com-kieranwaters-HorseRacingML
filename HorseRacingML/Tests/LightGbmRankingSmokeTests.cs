@@ -80,6 +80,44 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void BuildRows_UsesGradedFinishRelevanceWhenAvailable()
+        {
+            var runners = new List<HyperparameterTrainer.RunnerExample>
+            {
+                new(7, new[] { 0f }, 1f, 1, "Winner", null, finishPosition: 1, fieldSize: 4),
+                new(7, new[] { 1f }, 0f, 2, "Second", null, finishPosition: 2, fieldSize: 4),
+                new(7, new[] { 2f }, 0f, 3, "Third", null, finishPosition: 3, fieldSize: 4),
+                new(7, new[] { 3f }, 0f, 4, "Last", null, finishPosition: 4, fieldSize: 4)
+            };
+            var race = new HyperparameterTrainer.RaceExample(7, new DateTime(2024, 1, 1), runners);
+
+            var rows = LightGbmRankingModel.BuildRows(new[] { race });
+
+            Assert.Equal(4, rows.Count);
+            Assert.Equal(3f, rows[0].Label);
+            Assert.Equal(2f, rows[1].Label);
+            Assert.Equal(1f, rows[2].Label);
+            Assert.Equal(0f, rows[3].Label);
+
+            var missingFinishWinner = new HyperparameterTrainer.RunnerExample(
+                8,
+                new[] { 0f },
+                1f,
+                5,
+                "NoFinish",
+                null);
+            Assert.Equal(3f, LightGbmRankingModel.BuildRelevanceLabel(missingFinishWinner, 4));
+            var missingFinishLoser = new HyperparameterTrainer.RunnerExample(
+                8,
+                new[] { 1f },
+                0f,
+                6,
+                "NoFinishLoser",
+                null);
+            Assert.Equal(0f, LightGbmRankingModel.BuildRelevanceLabel(missingFinishLoser, 4));
+        }
+
+        [Fact]
         public void LightGbmMember_SavesLoadsAndScoresThroughRuntime()
         {
             var races = BuildRaces();

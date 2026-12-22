@@ -79,6 +79,17 @@ namespace HorseRacingML.Cli.Commands
             overrides["Training:RecencyHalfLifeDays"] = recencyValue;
         }
 
+        var closingDistillValue = ReadTrainArg(args, "--closing-price-distill-weight");
+        if (!string.IsNullOrWhiteSpace(closingDistillValue))
+        {
+            overrides["Training:ClosingPriceDistillWeight"] = closingDistillValue;
+        }
+
+        if (args.Any(arg => string.Equals(arg, "--no-partial-anchor-completion", StringComparison.OrdinalIgnoreCase)))
+        {
+            overrides["Training:CompletePartialAnchorBook"] = "false";
+        }
+
         var trainConfiguration = new ConfigurationBuilder()
             .AddConfiguration(context.Configuration)
             .AddInMemoryCollection(overrides)

@@ -35,11 +35,12 @@ namespace HorseRacingML.Cli.Commands
         public async Task<int> ExecuteAsync(CliCommandContext context, string[] args)
         {
             await Task.CompletedTask;
-    static (DateTime? From, DateTime? To, int? MaxCourses) ParseWeatherRangeArgs(string[] arguments)
+    static (DateTime? From, DateTime? To, int? MaxCourses, int CourseOffset) ParseWeatherRangeArgs(string[] arguments)
     {
         DateTime? fromDate = null;
         DateTime? toDate = null;
         int? maxCourses = null;
+        int courseOffset = 0;
 
         var fromIndex = Array.FindIndex(arguments, arg => string.Equals(arg, "--from", StringComparison.OrdinalIgnoreCase));
         if (fromIndex >= 0 && fromIndex + 1 < arguments.Length &&
@@ -62,7 +63,14 @@ namespace HorseRacingML.Cli.Commands
             maxCourses = Math.Max(0, parsedMaxCourses);
         }
 
-        return (fromDate, toDate, maxCourses);
+        var offsetIndex = Array.FindIndex(arguments, arg => string.Equals(arg, "--course-offset", StringComparison.OrdinalIgnoreCase));
+        if (offsetIndex >= 0 && offsetIndex + 1 < arguments.Length &&
+            int.TryParse(arguments[offsetIndex + 1], out var parsedOffset))
+        {
+            courseOffset = Math.Max(0, parsedOffset);
+        }
+
+        return (fromDate, toDate, maxCourses, courseOffset);
     }
 
     var weatherMode =
@@ -74,7 +82,7 @@ namespace HorseRacingML.Cli.Commands
                     ? WeatherBackfillMode.Normal
                     : (WeatherBackfillMode?)null;
 
-        var (fromDate, toDate, maxCourses) = ParseWeatherRangeArgs(args);
+        var (fromDate, toDate, maxCourses, courseOffset) = ParseWeatherRangeArgs(args);
         var weatherRepository = new WeatherRepository(context.ConnectionString);
         using var weatherClient = new OpenMeteoWeatherClient(context.Configuration);
         var weatherService = new WeatherBackfillService(weatherRepository, weatherClient, context.Configuration);
@@ -83,7 +91,8 @@ namespace HorseRacingML.Cli.Commands
             toDate ?? DateTime.Today,
             maxCourses,
             Console.WriteLine,
-            mode: weatherMode ?? WeatherBackfillMode.Normal);
+            mode: weatherMode ?? WeatherBackfillMode.Normal,
+            courseOffset: courseOffset);
         return 0;
         }
     }

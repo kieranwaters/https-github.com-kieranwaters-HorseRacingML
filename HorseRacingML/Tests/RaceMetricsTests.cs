@@ -73,5 +73,46 @@ namespace HorseRacingML.Tests
             Assert.Equal(-Math.Log(0.8), metrics.RaceLogLoss, 6);
             Assert.Equal(1.0, metrics.Top1Accuracy, 6);
         }
+
+        [Fact]
+        public void ComputeInformationMetrics_MatchesBenterPseudoR2AndMarketDelta()
+        {
+            var raceIds = new[] { 1, 1, 1, 2, 2 };
+            var predictions = new[] { 0.5f, 0.3f, 0.2f, 0.25f, 0.75f };
+            var labels = new[] { 1f, 0f, 0f, 0f, 1f };
+            var market = new[] { 0.4f, 0.3f, 0.3f, 0.5f, 0.5f };
+
+            var information = RaceMetrics.ComputeInformationMetrics(raceIds, predictions, labels, market);
+
+            double modelNegLog = -Math.Log(0.5) - Math.Log(0.75);
+            double marketNegLog = -Math.Log(0.4) - Math.Log(0.5);
+            double uniformNegLog = Math.Log(3) + Math.Log(2);
+            double expectedR2 = 1d - modelNegLog / uniformNegLog;
+            double expectedMarketR2 = 1d - marketNegLog / uniformNegLog;
+
+            Assert.Equal(2, information.RaceCount);
+            Assert.Equal(expectedR2, information.PseudoR2, 6);
+            Assert.NotNull(information.MarketPseudoR2);
+            Assert.Equal(expectedMarketR2, information.MarketPseudoR2!.Value, 6);
+            Assert.Equal(expectedR2 - expectedMarketR2, information.DeltaR2!.Value, 6);
+            Assert.Equal(uniformNegLog / 2d, information.MeanUniformLogLoss, 6);
+
+            var modelOnly = RaceMetrics.ComputeInformationMetrics(raceIds, predictions, labels);
+            Assert.Null(modelOnly.MarketPseudoR2);
+            Assert.Null(modelOnly.DeltaR2);
+        }
+
+        [Fact]
+        public void ComputeInformationMetrics_UniformPredictionsHaveZeroPseudoR2()
+        {
+            var raceIds = new[] { 1, 1, 1, 1 };
+            var predictions = new[] { 0.25f, 0.25f, 0.25f, 0.25f };
+            var labels = new[] { 0f, 0f, 1f, 0f };
+
+            var information = RaceMetrics.ComputeInformationMetrics(raceIds, predictions, labels);
+
+            Assert.Equal(0d, information.PseudoR2, 8);
+            Assert.Equal(1, information.RaceCount);
+        }
     }
 }

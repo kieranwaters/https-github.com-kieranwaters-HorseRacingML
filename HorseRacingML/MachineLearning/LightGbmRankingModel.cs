@@ -164,7 +164,11 @@ namespace HorseRacingML.ML
                 {
                     rows.Add(new RankingRow
                     {
-                        Label = runner.Label,
+                        // LambdaRank can use the full finishing order, not just
+                        // the winner. Graded relevance gives the model more
+                        // pairwise supervision per race; runners without a
+                        // valid finish position fall back to the winner label.
+                        Label = BuildRelevanceLabel(runner, race.Runners.Count),
                         GroupId = groupId,
                         Features = runner.Features
                     });
@@ -172,6 +176,31 @@ namespace HorseRacingML.ML
             }
 
             return rows;
+        }
+
+        internal static float BuildRelevanceLabel(
+            HyperparameterTrainer.RunnerExample runner,
+            int raceRunnerCount)
+        {
+            if (runner is null)
+            {
+                return 0f;
+            }
+
+            int fieldSize = runner.FieldSize > 0 ? runner.FieldSize : raceRunnerCount;
+            if (runner.FinishPosition.HasValue &&
+                runner.FinishPosition.Value > 0 &&
+                fieldSize > 1 &&
+                runner.FinishPosition.Value <= fieldSize)
+            {
+                // LightGBM ranking labels must be integral; use relevance
+                // fieldSize-1 for the winner down to 0 for the last finisher.
+                // Missing/non-finisher winners still fall back to the binary
+                // winner label below.
+                return fieldSize - runner.FinishPosition.Value;
+            }
+
+            return runner.Label > 0f ? Math.Max(1, fieldSize - 1) : 0f;
         }
 
         public static List<RankingRow> BuildPredictionRows(

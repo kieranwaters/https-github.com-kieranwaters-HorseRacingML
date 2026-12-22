@@ -201,6 +201,7 @@ namespace HorseRacingML.ML
             {
                 ("Baseline", FeatureBlocks.None, new HashSet<string>(StringComparer.OrdinalIgnoreCase)),
                 ("TrainerForm", FeatureBlocks.TrainerForm, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.TrainerForm)),
+                ("MarketAdjustedConnections", FeatureBlocks.MarketAdjustedConnections, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.MarketAdjustedConnections)),
                 ("WeatherBalance", FeatureBlocks.WeatherBalance, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.WeatherBalance)),
                 ("RaceContext", FeatureBlocks.RaceContext, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.RaceContext)),
                 ("FormContext", FeatureBlocks.FormContext, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.FormContext)),
@@ -211,7 +212,8 @@ namespace HorseRacingML.ML
                 ("MarketLiquidity", FeatureBlocks.MarketLiquidity, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.MarketLiquidity)),
                 ("Sectionals", FeatureBlocks.Sectionals, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.Sectionals)),
                 ("Breeding", FeatureBlocks.Breeding, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.Breeding)),
-                ("OverseasForm", FeatureBlocks.OverseasForm, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.OverseasForm))
+                ("OverseasForm", FeatureBlocks.OverseasForm, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.OverseasForm)),
+                ("TripAdjustedPerformance", FeatureBlocks.TripAdjustedPerformance, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.TripAdjustedPerformance))
             };
 
             var requestedBlocks = onlyBlocks is null || onlyBlocks.Count == 0

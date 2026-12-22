@@ -135,13 +135,17 @@ HAVING COUNT(*) >= 3",
 MERGE dbo.CourseWeatherDaily AS target
 USING (SELECT @CourseId AS CourseId, @WeatherDate AS WeatherDate) AS source
 ON target.CourseId = source.CourseId AND target.WeatherDate = source.WeatherDate
-WHEN MATCHED AND (@Source = 'archive' OR target.Source IS NULL OR target.Source <> 'archive') THEN
-    UPDATE SET PrecipitationMm = @PrecipitationMm,
-               RainMm = @RainMm,
-               TempMaxC = @TempMaxC,
-               TempMinC = @TempMinC,
-               WindMaxKph = @WindMaxKph,
-               WindGustMaxKph = @WindGustMaxKph,
+WHEN MATCHED AND (
+    CASE @Source WHEN 'forecast_archive' THEN 2 WHEN 'archive' THEN 1 ELSE 0 END
+    >=
+    CASE target.Source WHEN 'forecast_archive' THEN 2 WHEN 'archive' THEN 1 ELSE 0 END
+) THEN
+    UPDATE SET PrecipitationMm = COALESCE(@PrecipitationMm, target.PrecipitationMm),
+               RainMm = COALESCE(@RainMm, target.RainMm),
+               TempMaxC = COALESCE(@TempMaxC, target.TempMaxC),
+               TempMinC = COALESCE(@TempMinC, target.TempMinC),
+               WindMaxKph = COALESCE(@WindMaxKph, target.WindMaxKph),
+               WindGustMaxKph = COALESCE(@WindGustMaxKph, target.WindGustMaxKph),
                WindDirectionDominant = COALESCE(@WindDirectionDominant, target.WindDirectionDominant),
                RelativeHumidityMean = COALESCE(@RelativeHumidityMean, target.RelativeHumidityMean),
                DewPointMean = COALESCE(@DewPointMean, target.DewPointMean),
@@ -149,7 +153,7 @@ WHEN MATCHED AND (@Source = 'archive' OR target.Source IS NULL OR target.Source 
                SnowfallCm = COALESCE(@SnowfallCm, target.SnowfallCm),
                SoilMoisture0To7 = COALESCE(@SoilMoisture0To7, target.SoilMoisture0To7),
                SoilMoisture0To28 = COALESCE(@SoilMoisture0To28, target.SoilMoisture0To28),
-               Et0Mm = @Et0Mm,
+               Et0Mm = COALESCE(@Et0Mm, target.Et0Mm),
                Source = @Source,
                FetchedUtc = SYSUTCDATETIME()
 WHEN NOT MATCHED THEN

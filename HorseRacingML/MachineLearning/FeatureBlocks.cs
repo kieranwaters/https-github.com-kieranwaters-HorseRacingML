@@ -43,6 +43,36 @@ namespace HorseRacingML.ML
         /// The current race's own comment is only used to update history.
         /// </summary>
         TroubleInRunning = 1 << 18,
+        /// <summary>
+        /// Market-adjusted trainer, jockey and trainer-jockey skill: actual
+        /// wins versus expected wins from each prior runner's pre-off no-vig
+        /// probability, with Bayesian shrinkage and rolling 90d/1y/3y windows.
+        /// </summary>
+        MarketAdjustedConnections = 1 << 19,
+        /// <summary>
+        /// Timestamped Betfair order-book features from live/historical
+        /// listMarketBook snapshots: spread, depth imbalance, volume-weighted
+        /// price, matched-volume acceleration and liquidity-adjusted steam.
+        /// </summary>
+        MarketBook = 1 << 20,
+        /// <summary>
+        /// Multi-bookmaker odds panel: no-vig consensus, price dispersion,
+        /// best available price, bookmaker count and move timing.
+        /// </summary>
+        BookmakerOddsPanel = 1 << 21,
+        /// <summary>
+        /// Independent pre-race ratings (Timeform stars / 1-2-3 ranking from
+        /// Sporting Life racecards and imported rating/speed figures).
+        /// </summary>
+        IndependentRatings = 1 << 22,
+        /// <summary>
+        /// Trip/context-adjusted per-run performance rating from finish
+        /// position, beaten lengths, closing sectionals, pace shape,
+        /// trouble/hard-luck flags, class, going, weight and draw. Only the
+        /// horse's prior runs enter its rolling best/average/trend/consistency
+        /// features; the current race's rating is committed afterwards.
+        /// </summary>
+        TripAdjustedPerformance = 1 << 23,
         Default = Pace
             | MarketMovement
             | RaceContext
@@ -50,7 +80,9 @@ namespace HorseRacingML.ML
             | TrackGeometry
             | Sectionals
             | Breeding
-            | PaceScenario,
+            | PaceScenario
+            | OverseasForm
+            | MarketAdjustedConnections,
     }
 
     public static class FeatureBlockNames
@@ -79,7 +111,12 @@ namespace HorseRacingML.ML
             | FeatureBlocks.OverseasForm
             | FeatureBlocks.MarketMovementDetail
             | FeatureBlocks.PaceScenario
-            | FeatureBlocks.TroubleInRunning;
+            | FeatureBlocks.TroubleInRunning
+            | FeatureBlocks.MarketAdjustedConnections
+            | FeatureBlocks.MarketBook
+            | FeatureBlocks.BookmakerOddsPanel
+            | FeatureBlocks.IndependentRatings
+            | FeatureBlocks.TripAdjustedPerformance;
 
         public static FeatureBlocks Parse(string? value, FeatureBlocks fallback = FeatureBlocks.Default)
         {
@@ -131,6 +168,11 @@ namespace HorseRacingML.ML
                     "marketmovementdetail" or "marketmovementdrift" or "marketdrift" or "marketmovementextended" => FeatureBlocks.MarketMovementDetail,
                     "pacescenario" or "pacescenarios" or "paceinteraction" or "paceinteractions" or "pacefit" => FeatureBlocks.PaceScenario,
                     "trouble" or "troubleinrunning" or "troubleflags" or "hardluck" or "luck" => FeatureBlocks.TroubleInRunning,
+                    "marketadjustedconnections" or "marketadjusted" or "connections" or "connection" or "connectionskill" or "marketconnectionskill" or "ae" => FeatureBlocks.MarketAdjustedConnections,
+                    "marketbook" or "orderbook" or "orderbookdepth" or "depth" or "book" or "betfairbook" or "bookimbalance" or "imbalance" => FeatureBlocks.MarketBook,
+                    "bookmakeroddspanel" or "bookmakerodds" or "odds panel" or "oddspanel" or "multibookmaker" or "multibook" or "consensus" => FeatureBlocks.BookmakerOddsPanel,
+                    "independentratings" or "independentrating" or "timeform" or "speedfigures" or "ratingspanel" or "externalratings" => FeatureBlocks.IndependentRatings,
+                    "tripadjustedperformance" or "tripadjusted" or "performance" or "performancerating" or "triprating" or "trip" or "contextadjusted" => FeatureBlocks.TripAdjustedPerformance,
                     "form" or "formcontext" => FeatureBlocks.FormContext,
                     _ => FeatureBlocks.None
                 };
@@ -184,6 +226,11 @@ namespace HorseRacingML.ML
             if (blocks.HasFlag(FeatureBlocks.MarketMovementDetail)) names.Add("MarketMovementDetail");
             if (blocks.HasFlag(FeatureBlocks.PaceScenario)) names.Add("PaceScenario");
             if (blocks.HasFlag(FeatureBlocks.TroubleInRunning)) names.Add("TroubleInRunning");
+            if (blocks.HasFlag(FeatureBlocks.MarketAdjustedConnections)) names.Add("MarketAdjustedConnections");
+            if (blocks.HasFlag(FeatureBlocks.MarketBook)) names.Add("MarketBook");
+            if (blocks.HasFlag(FeatureBlocks.BookmakerOddsPanel)) names.Add("BookmakerOddsPanel");
+            if (blocks.HasFlag(FeatureBlocks.IndependentRatings)) names.Add("IndependentRatings");
+            if (blocks.HasFlag(FeatureBlocks.TripAdjustedPerformance)) names.Add("TripAdjustedPerformance");
             return string.Join(",", names);
         }
 
@@ -208,6 +255,11 @@ namespace HorseRacingML.ML
             yield return FeatureBlocks.MarketMovementDetail;
             yield return FeatureBlocks.PaceScenario;
             yield return FeatureBlocks.TroubleInRunning;
+            yield return FeatureBlocks.MarketAdjustedConnections;
+            yield return FeatureBlocks.MarketBook;
+            yield return FeatureBlocks.BookmakerOddsPanel;
+            yield return FeatureBlocks.IndependentRatings;
+            yield return FeatureBlocks.TripAdjustedPerformance;
         }
     }
 
@@ -259,7 +311,33 @@ namespace HorseRacingML.ML
             "MarketMoveDriftFlag",
             "MarketMoveOpeningMissing",
             "MarketMoveLowMissing",
-            "MarketMoveHighMissing"
+            "MarketMoveHighMissing",
+            "MarketMoveOpeningToAnchorLog",
+            "MarketMoveOpeningToAnchorProbDelta",
+            "MarketMoveOpeningToAnchorRankRelative",
+            "MarketMoveOpeningToAnchorMinusFieldMean",
+            "MarketMoveOpeningToAnchorFieldMean",
+            "MarketMoveOpeningToAnchorRankChange",
+            "MarketMovePriceMissing",
+            "MarketMoveProbDeltaMissing",
+            "MarketMoveRankChangeMissing",
+            "MarketMoveBfPositionInRange",
+            "MarketMoveBfRangeLog",
+            "MarketMoveBfAnchorVsMidLog",
+            "MarketMoveBfPositionMinusFieldMean",
+            "MarketMoveBfMissing",
+            "MarketMoveT60ToDecisionLog",
+            "MarketMoveT30ToDecisionLog",
+            "MarketMoveT15ToDecisionLog",
+            "MarketMoveT60ToT30Log",
+            "MarketMoveT30ToT15Log",
+            "MarketMoveT60ToDecisionRankRelative",
+            "MarketMoveT60ToDecisionMinusFieldMean",
+            "MarketMoveT30ToDecisionRankRelative",
+            "MarketMoveT30ToDecisionMinusFieldMean",
+            "MarketMoveT60Missing",
+            "MarketMoveT30Missing",
+            "MarketMoveT15Missing"
         };
 
         public static readonly string[] WeatherBalance =
@@ -625,6 +703,137 @@ namespace HorseRacingML.ML
             "OverseasFieldKnownCount",
             "OverseasAvgNormPosRankRelative",
             "OverseasAvgNormPosMinusFieldMean"
+        };
+
+        // A/E, wins above expectation and ROI are derived from each prior
+        // runner's pre-off no-vig market probability. Overall trainer, jockey
+        // and trainer-jockey figures use rolling 90/365/1095-day windows;
+        // split metrics are cumulative with the same shrinkage prior.
+        public static readonly string[] MarketAdjustedConnections =
+        {
+            "MarketAdjustedTrainerAe90d",
+            "MarketAdjustedTrainerAe365d",
+            "MarketAdjustedTrainerAe1095d",
+            "MarketAdjustedTrainerWinsAboveExpected90d",
+            "MarketAdjustedTrainerWinsAboveExpected365d",
+            "MarketAdjustedTrainerWinsAboveExpected1095d",
+            "MarketAdjustedTrainerRoi90d",
+            "MarketAdjustedTrainerRoi365d",
+            "MarketAdjustedTrainerRoi1095d",
+            "MarketAdjustedTrainerStarts90d",
+            "MarketAdjustedTrainerStarts365d",
+            "MarketAdjustedTrainerStarts1095d",
+            "MarketAdjustedJockeyAe90d",
+            "MarketAdjustedJockeyAe365d",
+            "MarketAdjustedJockeyAe1095d",
+            "MarketAdjustedJockeyWinsAboveExpected90d",
+            "MarketAdjustedJockeyWinsAboveExpected365d",
+            "MarketAdjustedJockeyWinsAboveExpected1095d",
+            "MarketAdjustedJockeyRoi90d",
+            "MarketAdjustedJockeyRoi365d",
+            "MarketAdjustedJockeyRoi1095d",
+            "MarketAdjustedJockeyStarts90d",
+            "MarketAdjustedJockeyStarts365d",
+            "MarketAdjustedJockeyStarts1095d",
+            "MarketAdjustedTrainerJockeyAe90d",
+            "MarketAdjustedTrainerJockeyAe365d",
+            "MarketAdjustedTrainerJockeyAe1095d",
+            "MarketAdjustedTrainerJockeyWinsAboveExpected90d",
+            "MarketAdjustedTrainerJockeyWinsAboveExpected365d",
+            "MarketAdjustedTrainerJockeyWinsAboveExpected1095d",
+            "MarketAdjustedTrainerJockeyRoi90d",
+            "MarketAdjustedTrainerJockeyRoi365d",
+            "MarketAdjustedTrainerJockeyRoi1095d",
+            "MarketAdjustedTrainerJockeyStarts90d",
+            "MarketAdjustedTrainerJockeyStarts365d",
+            "MarketAdjustedTrainerJockeyStarts1095d",
+            "MarketAdjustedTrainerCourseAe",
+            "MarketAdjustedTrainerGoingAe",
+            "MarketAdjustedTrainerDistanceAe",
+            "MarketAdjustedTrainerClassAe",
+            "MarketAdjustedJockeyCourseAe",
+            "MarketAdjustedJockeyGoingAe",
+            "MarketAdjustedJockeyDistanceAe",
+            "MarketAdjustedJockeyClassAe"
+        };
+
+        public static readonly string[] MarketBook =
+        {
+            "MarketBookHasSnapshot",
+            "MarketBookHasDepth",
+            "MarketBookSpread",
+            "MarketBookSpreadLog",
+            "MarketBookSpreadChange",
+            "MarketBookImbalance",
+            "MarketBookImbalanceChange",
+            "MarketBookDepthBackLog",
+            "MarketBookDepthLayLog",
+            "MarketBookVolumeWeightedBackLog",
+            "MarketBookVolumeWeightedLayLog",
+            "MarketBookMatchedLog",
+            "MarketBookMatchedAccel",
+            "MarketBookSteam",
+            "MarketBookSteamPerHour",
+            "MarketBookLiquidityAdjustedSteam",
+            "MarketBookExchangeRangeLog",
+            "MarketBookProjectedSPLog",
+            "MarketBookProjectedSPMissing",
+            "MarketBookProjectedSPMoveLog",
+            "MarketBookProjectedSPMoveMissing",
+            "MarketBookBookPercentageGap"
+        };
+
+        public static readonly string[] BookmakerOddsPanel =
+        {
+            "BookmakerOddsHasPanel",
+            "BookmakerOddsBookmakerCount",
+            "BookmakerOddsConsensusProb",
+            "BookmakerOddsConsensusLogit",
+            "BookmakerOddsConsensusProbRankRelative",
+            "BookmakerOddsConsensusProbMinusFieldMean",
+            "BookmakerOddsBestPriceLog",
+            "BookmakerOddsBestPriceEdge",
+            "BookmakerOddsDispersion",
+            "BookmakerOddsDispersionLog",
+            "BookmakerOddsMoveLog",
+            "BookmakerOddsMoveHours",
+            "BookmakerOddsMoveVelocity",
+            "BookmakerOddsMissing",
+            "BookmakerOddsMoveMissing"
+        };
+
+        public static readonly string[] IndependentRatings =
+        {
+            "IndependentRatingHasSnapshot",
+            "IndependentRatingTimeformStars",
+            "IndependentRatingTimeformStarsFieldMean",
+            "IndependentRatingTimeformStarsMinusFieldMean",
+            "IndependentRatingTimeformStarsRankRelative",
+            "IndependentRatingTimeform123",
+            "IndependentRatingTop3Flag",
+            "IndependentRatingValue",
+            "IndependentRatingValueFieldMean",
+            "IndependentRatingValueMinusFieldMean",
+            "IndependentRatingValueRankRelative"
+        };
+
+        // The rating is computed after each race and only subsequent races read
+        // it from history, so no current-race result, sectional, comment or
+        // trouble flag can enter the current feature vector.
+        public static readonly string[] TripAdjustedPerformance =
+        {
+            "TripAdjustedPerformanceHasHistory",
+            "TripAdjustedPerformanceStarts",
+            "TripAdjustedPerformanceLast",
+            "TripAdjustedPerformanceAvgLast3",
+            "TripAdjustedPerformanceAvgLast5",
+            "TripAdjustedPerformanceAvgLast10",
+            "TripAdjustedPerformanceBestLast3",
+            "TripAdjustedPerformanceBestLast5",
+            "TripAdjustedPerformanceWorstLast5",
+            "TripAdjustedPerformanceTrendLast5",
+            "TripAdjustedPerformanceConsistencyLast5",
+            "TripAdjustedPerformanceLastMinusAvgLast5"
         };
     }
 }

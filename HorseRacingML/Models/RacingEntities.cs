@@ -105,6 +105,10 @@ namespace HorseRacingML.Models
         /// <summary>UTC timestamp of <see cref="MarketAnchorPrice"/>.</summary>
         public DateTime? MarketAnchorCapturedUtc { get; set; }
         public decimal? BetfairProjectedSP { get; set; }
+        public decimal? BetfairLastTradedT60 { get; set; }
+        public decimal? BetfairLastTradedT30 { get; set; }
+        public decimal? BetfairLastTradedT15 { get; set; }
+        public decimal? BetfairLastTradedT5 { get; set; }
         public string? Comment { get; set; }
         public string? Going { get; set; }
         public string? Surface { get; set; }
@@ -141,9 +145,20 @@ namespace HorseRacingML.Models
         public decimal? BackPrice1 { get; set; }
         public decimal? BackPrice2 { get; set; }
         public decimal? BackPrice3 { get; set; }
+        public decimal? BackSize1 { get; set; }
+        public decimal? BackSize2 { get; set; }
+        public decimal? BackSize3 { get; set; }
         public decimal? LayPrice1 { get; set; }
         public decimal? LayPrice2 { get; set; }
         public decimal? LayPrice3 { get; set; }
+        public decimal? LaySize1 { get; set; }
+        public decimal? LaySize2 { get; set; }
+        public decimal? LaySize3 { get; set; }
+        public decimal? TotalMatched { get; set; }
+        public decimal? ProjectedSP { get; set; }
+        public decimal? LastTradedPrice { get; set; }
+        public decimal? BackBookPercentage { get; set; }
+        public decimal? LayBookPercentage { get; set; }
         public DateTime CapturedUtc { get; set; } = DateTime.UtcNow;
         public double? AiOdds { get; set; }
         public double? LegacyProbability { get; set; }

@@ -25,6 +25,8 @@ namespace HorseRacingML.ML
             public float[] FinishTargets = Array.Empty<float>();
             public float[] FinishMask = Array.Empty<float>();
             public float[] PlaceTargets = Array.Empty<float>();
+            public float[] ClosingTargets = Array.Empty<float>();
+            public float[] ClosingMask = Array.Empty<float>();
             public int[] FlatIndices = Array.Empty<int>();
             public int RaceCount;
             public int MaxRunners;
@@ -47,6 +49,8 @@ namespace HorseRacingML.ML
             public float[] FinishTargets = Array.Empty<float>();
             public float[] FinishMask = Array.Empty<float>();
             public float[] PlaceTargets = Array.Empty<float>();
+            public float[] ClosingTargets = Array.Empty<float>();
+            public float[] ClosingMask = Array.Empty<float>();
             public float[] RaceWeights = Array.Empty<float>();
         }
 
@@ -181,6 +185,8 @@ namespace HorseRacingML.ML
             var finishTarget = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "finishTarget");
             var finishMask = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "finishMask");
             var placeTarget = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "placeTarget");
+            var closingTarget = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "closingTarget");
+            var closingMask = tf.placeholder(tf.float32, shape: new TensorShape(-1), name: "closingMask");
             var batchShape = tf.placeholder(tf.int32, shape: new TensorShape(2), name: "batchShape");
 
             Tensor hidden = x;
@@ -380,6 +386,22 @@ namespace HorseRacingML.ML
             var logProbabilities = shiftedLogits - tf.expand_dims(logSumExp, 1);
             var softmax = tf.exp(logProbabilities);
 
+            // Closing-price (industry SP) distillation: when a race has a
+            // complete starting-price book, train the main race-softmax
+            // logits to match its soft probability distribution as well as the
+            // winner label. SP is a sharper probability estimate than the
+            // decision-time anchor/opening price, so this teaches the model
+            // expected closing-price moves from pre-off features only.
+            Tensor closingPriceLoss = tf.constant(0f);
+            if (_closingPriceDistillWeight > 0f)
+            {
+                var closingTargets2D = tf.reshape(closingTarget, batchShape);
+                var closingMask2D = tf.reshape(closingMask, batchShape);
+                var weightedClosing = closingTargets2D * closingMask2D * sampleWeight2D;
+                closingPriceLoss = -tf.reduce_sum(weightedClosing * logProbabilities) /
+                                   tf.maximum(tf.reduce_sum(weightedClosing), tf.constant(1f));
+            }
+
             var inferenceLogits = tf.reshape(inferenceFlatLogits, batchShape);
             var inferenceMaskedLogits = inferenceLogits + (1f - mask2D) * (-1e9f);
             var inferenceSoftmax = tf.nn.softmax(inferenceMaskedLogits);
@@ -507,6 +529,10 @@ namespace HorseRacingML.ML
             {
                 totalLoss = totalLoss + (_smoothMaxLossWeight * smoothMaxLoss);
             }
+            if (_closingPriceDistillWeight > 0f)
+            {
+                totalLoss = totalLoss + (_closingPriceDistillWeight * closingPriceLoss);
+            }
             if (fmEmbedding is not null && _fmL2WeightDecay > 0f)
             {
                 totalLoss = totalLoss +
@@ -601,6 +627,7 @@ namespace HorseRacingML.ML
                     AuxiliaryFinishLossWeight = auxFinishWeight,
                     AuxiliaryPlaceLossWeight = auxPlaceWeight,
                     PairwiseLossWeight = _pairwiseLossWeight,
+                    ClosingPriceDistillWeight = _closingPriceDistillWeight,
                     MarketOffsetScale = useMarketOffset ? snapshotOffsetScale : 0f,
                     MarketOffsetMode = marketOffsetMode,
                     MarketBlind = marketBlind,
@@ -698,6 +725,8 @@ namespace HorseRacingML.ML
                             new FeedItem(finishTarget, np.array(batch.FinishTargets, dtype: tf.float32)),
                             new FeedItem(finishMask, np.array(batch.FinishMask, dtype: tf.float32)),
                             new FeedItem(placeTarget, np.array(batch.PlaceTargets, dtype: tf.float32)),
+                            new FeedItem(closingTarget, np.array(batch.ClosingTargets, dtype: tf.float32)),
+                            new FeedItem(closingMask, np.array(batch.ClosingMask, dtype: tf.float32)),
                             new FeedItem(batchShape, np.array(new[] { batch.RaceCount, batch.MaxRunners }, dtype: tf.int32)));
                         runStarted.Stop();
                         Interlocked.Add(ref runTicks, runStarted.ElapsedTicks);
@@ -715,7 +744,14 @@ namespace HorseRacingML.ML
                     bool shouldEvaluate = shouldLog || isCheckpointEpoch;
                     if (hasValidation)
                     {
-                        if (shouldEvaluate)
+                        // A frozen-epoch fit (early stopping disabled) still
+                        // produces a final validation report after training,
+                        // but does not need an intermediate forward pass over
+                        // the held-out split every epoch. Only evaluate inside
+                        // the loop when early stopping or a checkpoint needs it.
+                        bool shouldEvaluateEpoch = shouldEvaluate &&
+                                                   (earlyStopOnValidation || isCheckpointEpoch);
+                        if (shouldEvaluateEpoch)
                         {
                             EvaluateRacePredictions(
                                 sess,
@@ -767,6 +803,10 @@ namespace HorseRacingML.ML
                                     $"Early stopping at epoch {epoch + 1}/{epochCount}; best validation loss {bestValidationLoss:F4} at epoch {bestEpoch + 1}.");
                                 break;
                             }
+                        }
+                        else if (shouldLog)
+                        {
+                            Console.WriteLine($"Epoch {epoch + 1}/{epochCount} [race-softmax] - training completed.");
                         }
                     }
                     else if (shouldLog)
@@ -892,6 +932,7 @@ namespace HorseRacingML.ML
                 AuxiliaryFinishLossWeight = auxFinishWeight,
                 AuxiliaryPlaceLossWeight = auxPlaceWeight,
                 PairwiseLossWeight = _pairwiseLossWeight,
+                ClosingPriceDistillWeight = _closingPriceDistillWeight,
                 MarketOffsetScale = useMarketOffset ? offsetScaleValue : 0f,
                 MarketOffsetMode = marketOffsetMode,
                 MarketBlind = marketBlind,
@@ -1133,10 +1174,13 @@ namespace HorseRacingML.ML
             data.FinishTargets = new float[totalRunners];
             data.FinishMask = new float[totalRunners];
             data.PlaceTargets = new float[totalRunners];
+            data.ClosingTargets = new float[totalRunners];
+            data.ClosingMask = new float[totalRunners];
 
             for (int i = 0; i < raceCount; i++)
             {
                 var race = races[i];
+                TryBuildClosingPriceTargets(race.Runners, out var closingTargetsForRace);
                 float raceWeight = 1f;
                 if (recencyHalfLifeDays > 0d &&
                     referenceDate != default &&
@@ -1182,6 +1226,11 @@ namespace HorseRacingML.ML
                     {
                         data.PlaceTargets[runnerIndex] = 1f;
                     }
+                    if (closingTargetsForRace.Length == race.Runners.Count)
+                    {
+                        data.ClosingTargets[runnerIndex] = closingTargetsForRace[k];
+                        data.ClosingMask[runnerIndex] = 1f;
+                    }
                 }
             }
 
@@ -1213,6 +1262,8 @@ namespace HorseRacingML.ML
                 FinishTargets = new float[slots],
                 FinishMask = new float[slots],
                 PlaceTargets = new float[slots],
+                ClosingTargets = new float[slots],
+                ClosingMask = new float[slots],
                 FlatIndices = includeFlatIndices
                     ? Enumerable.Repeat(-1, slots).ToArray()
                     : Array.Empty<int>(),
@@ -1246,6 +1297,11 @@ namespace HorseRacingML.ML
                         batch.FinishMask[slot] = 1f;
                     }
                     batch.PlaceTargets[slot] = data.PlaceTargets[sourceRow];
+                    if (data.ClosingMask[sourceRow] != 0f)
+                    {
+                        batch.ClosingTargets[slot] = data.ClosingTargets[sourceRow];
+                        batch.ClosingMask[slot] = 1f;
+                    }
                     if (includeFlatIndices)
                     {
                         batch.FlatIndices[slot] = flatStart + k;

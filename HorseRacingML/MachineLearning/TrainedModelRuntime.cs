@@ -33,8 +33,12 @@ namespace HorseRacingML.ML
         private readonly MLContext? _lightGbmContext;
         private readonly ITransformer? _lightGbmModel;
         private readonly IReadOnlyList<FieldCalibrationBucket> _fieldCalibration;
+        private readonly IReadOnlyList<RankBucketCalibrationBucket> _rankBucketCalibration;
+        private readonly IReadOnlyList<RankBucketCalibrationBucket> _modelRankBucketCalibration;
+        private readonly IReadOnlyList<MarketProbabilityCalibrationBucket> _marketProbabilityCalibration;
         private readonly double _probabilityExponent;
         private readonly bool _useArithmeticEnsembleCombination;
+        private readonly string _featureSchemaHash;
         private bool _isEnsembleMember;
 
         private TrainedModelRuntime(TrainedModel model)
@@ -54,6 +58,15 @@ namespace HorseRacingML.ML
             _lightGbmModel = lightGbmModel;
             _fieldCalibration = (model.FieldCalibration ?? new List<FieldCalibrationBucket>())
                 .OrderBy(bucket => bucket.MaxFieldSize)
+                .ToList();
+            _rankBucketCalibration = (model.RankBucketCalibration ?? new List<RankBucketCalibrationBucket>())
+                .OrderBy(bucket => bucket.MaxMarketRank)
+                .ToList();
+            _modelRankBucketCalibration = (model.ModelRankBucketCalibration ?? new List<RankBucketCalibrationBucket>())
+                .OrderBy(bucket => bucket.MaxMarketRank)
+                .ToList();
+            _marketProbabilityCalibration = (model.MarketProbabilityCalibration ?? new List<MarketProbabilityCalibrationBucket>())
+                .OrderBy(bucket => bucket.MaxMarketProbability)
                 .ToList();
             _mean = model.Normalization?.Mean ?? Array.Empty<float>();
             _std = model.Normalization?.StdDev ?? Array.Empty<float>();
@@ -83,6 +96,9 @@ namespace HorseRacingML.ML
                 model.EnsembleCombination,
                 TrainedModel.ArithmeticEnsembleCombination,
                 StringComparison.OrdinalIgnoreCase);
+            _featureSchemaHash = model.Metadata is null
+                ? string.Empty
+                : ModelArtifactStore.ComputeFeatureSchemaHash(model.Metadata);
             _useLogProbOffset = string.Equals(
                 model.MarketOffsetMode,
                 "LogProb",
@@ -152,6 +168,8 @@ namespace HorseRacingML.ML
 
         public int FeatureCount => _featureCount;
 
+        public string FeatureSchemaHash => _featureSchemaHash;
+
         public TrainedModel Model => _model;
 
         /// <summary>
@@ -220,6 +238,12 @@ namespace HorseRacingML.ML
                 return false;
             }
 
+            var marketProbabilities = new double[runners.Count];
+            for (int i = 0; i < runners.Count; i++)
+            {
+                marketProbabilities[i] = runners[i]?.MarketProbability ?? 0d;
+            }
+
             if (_lightGbmModel is not null)
             {
                 if (!TryPredictLightGbmEncoded(runners, out probabilities))
@@ -227,8 +251,11 @@ namespace HorseRacingML.ML
                     return false;
                 }
 
-                ApplyFieldCalibration(probabilities, runners.Count);
                 ApplyBaseSoftening(probabilities);
+                ApplyFieldCalibration(probabilities, runners.Count);
+                ApplyModelRankBucketCalibration(probabilities);
+                ApplyRankBucketCalibration(probabilities, marketProbabilities);
+                ApplyMarketProbabilityCalibration(probabilities, marketProbabilities);
                 return true;
             }
 
@@ -335,13 +362,15 @@ namespace HorseRacingML.ML
                     }
                 }
 
-                ApplyFieldCalibration(probabilities, runners.Count);
                 ApplyBaseSoftening(probabilities);
+                ApplyFieldCalibration(probabilities, runners.Count);
+                ApplyModelRankBucketCalibration(probabilities);
+                ApplyRankBucketCalibration(probabilities, marketProbabilities);
+                ApplyMarketProbabilityCalibration(probabilities, marketProbabilities);
                 return true;
             }
 
             var logits = new double[runners.Count];
-            var marketProbabilities = new double[runners.Count];
             for (int i = 0; i < runners.Count; i++)
             {
                 var features = runners[i]?.Features;
@@ -356,8 +385,6 @@ namespace HorseRacingML.ML
                 {
                     return false;
                 }
-
-                marketProbabilities[i] = runners[i].MarketProbability;
             }
 
             var offsets = BuildMarketOffsets(marketProbabilities, _useLogProbOffset);
@@ -392,14 +419,17 @@ namespace HorseRacingML.ML
                 probabilities[i] = values[i] / sum;
             }
 
-            ApplyFieldCalibration(probabilities, runners.Count);
             ApplyBaseSoftening(probabilities);
+            ApplyFieldCalibration(probabilities, runners.Count);
+            ApplyModelRankBucketCalibration(probabilities);
+            ApplyRankBucketCalibration(probabilities, marketProbabilities);
+            ApplyMarketProbabilityCalibration(probabilities, marketProbabilities);
             return true;
         }
 
         /// <summary>
-        /// Applies the base probability exponent once, after the ensemble
-        /// combination and field calibration: p_i becomes
+        /// Applies the base probability exponent once after the ensemble
+        /// combination and before final Platt calibration: p_i becomes
         /// p_i^gamma / sum(p^gamma). For gamma &gt; 0 this is strictly
         /// increasing in p_i, so the within-race ranking (Top1/Top3) is
         /// unchanged. Ensemble members skip it so a member exponent cannot
@@ -467,6 +497,229 @@ namespace HorseRacingML.ML
                 double calibratedLogit = bucket.Intercept + bucket.Slope * logit;
                 double calibrated = 1d / (1d + Math.Exp(-calibratedLogit));
                 probabilities[i] = Math.Clamp(calibrated, 1e-9, 1d - 1e-9);
+                sum += probabilities[i];
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                return;
+            }
+
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                probabilities[i] /= sum;
+            }
+        }
+
+        private void ApplyModelRankBucketCalibration(double[] probabilities)
+        {
+            if (_modelRankBucketCalibration.Count == 0 || probabilities.Length < 2)
+            {
+                return;
+            }
+
+            var ranked = Enumerable.Range(0, probabilities.Length)
+                .OrderByDescending(index => probabilities[index])
+                .ThenBy(index => index)
+                .ToList();
+            var rankByIndex = new int[probabilities.Length];
+            for (int position = 0; position < ranked.Count; position++)
+            {
+                rankByIndex[ranked[position]] = position + 1;
+            }
+
+            double sum = 0d;
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                double p = Math.Clamp(probabilities[i], 1e-6, 1d - 1e-6);
+                int rank = rankByIndex[i];
+                RankBucketCalibrationBucket? bucket = null;
+                foreach (var candidate in _modelRankBucketCalibration)
+                {
+                    if (rank <= candidate.MaxMarketRank)
+                    {
+                        bucket = candidate;
+                        break;
+                    }
+                }
+
+                bucket ??= _modelRankBucketCalibration[^1];
+                if (bucket is not null &&
+                    (Math.Abs(bucket.Intercept) > 1e-12 || Math.Abs(bucket.Slope - 1d) > 1e-12))
+                {
+                    double logit = Math.Log(p / (1d - p));
+                    double calibratedLogit = bucket.Intercept + bucket.Slope * logit;
+                    double calibrated = 1d / (1d + Math.Exp(-calibratedLogit));
+                    p = calibrated;
+                }
+
+                probabilities[i] = Math.Clamp(p, 1e-9, 1d - 1e-9);
+                sum += probabilities[i];
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                return;
+            }
+
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                probabilities[i] /= sum;
+            }
+        }
+
+        private void ApplyRankBucketCalibration(
+            double[] probabilities,
+            double[] marketProbabilities)
+        {
+            if (_rankBucketCalibration.Count == 0 ||
+                probabilities.Length < 2 ||
+                marketProbabilities is null ||
+                marketProbabilities.Length != probabilities.Length)
+            {
+                return;
+            }
+
+            // Rank priced runners by no-vig market probability; unpriced
+            // runners keep their existing probability. This mirrors the
+            // calibration evaluator's rank buckets (1, 2, 3, 4-6, 7+).
+            var pricedIndices = new List<int>(probabilities.Length);
+            for (int i = 0; i < marketProbabilities.Length; i++)
+            {
+                double marketProbability = marketProbabilities[i];
+                if (double.IsFinite(marketProbability) && marketProbability > 1e-9)
+                {
+                    pricedIndices.Add(i);
+                }
+            }
+
+            if (pricedIndices.Count < 2)
+            {
+                return;
+            }
+
+            var ranked = pricedIndices
+                .OrderByDescending(index => marketProbabilities[index])
+                .ThenBy(index => index)
+                .ToList();
+            var rankByIndex = new int[probabilities.Length];
+            for (int position = 0; position < ranked.Count; position++)
+            {
+                rankByIndex[ranked[position]] = position + 1;
+            }
+
+            double sum = 0d;
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                double p = Math.Clamp(probabilities[i], 1e-6, 1d - 1e-6);
+                int rank = rankByIndex[i];
+                if (rank > 0)
+                {
+                    RankBucketCalibrationBucket? bucket = null;
+                    foreach (var candidate in _rankBucketCalibration)
+                    {
+                        if (rank <= candidate.MaxMarketRank)
+                        {
+                            bucket = candidate;
+                            break;
+                        }
+                    }
+
+                    bucket ??= _rankBucketCalibration[^1];
+                    if (bucket is not null &&
+                        (Math.Abs(bucket.Intercept) > 1e-12 || Math.Abs(bucket.Slope - 1d) > 1e-12))
+                    {
+                        double logit = Math.Log(p / (1d - p));
+                        double calibratedLogit = bucket.Intercept + bucket.Slope * logit;
+                        double calibrated = 1d / (1d + Math.Exp(-calibratedLogit));
+                        p = calibrated;
+                    }
+                }
+
+                probabilities[i] = Math.Clamp(p, 1e-9, 1d - 1e-9);
+                sum += probabilities[i];
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                return;
+            }
+
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                probabilities[i] /= sum;
+            }
+        }
+
+        private void ApplyMarketProbabilityCalibration(
+            double[] probabilities,
+            double[] marketProbabilities)
+        {
+            if (_marketProbabilityCalibration.Count == 0 ||
+                probabilities.Length < 2 ||
+                marketProbabilities is null ||
+                marketProbabilities.Length != probabilities.Length)
+            {
+                return;
+            }
+
+            // Normalise the market within the race. Runners without a usable
+            // market price keep their existing probability; the whole field is
+            // renormalised at the end.
+            var normalisedMarket = new double[marketProbabilities.Length];
+            double marketSum = 0d;
+            int priced = 0;
+            for (int i = 0; i < marketProbabilities.Length; i++)
+            {
+                double value = marketProbabilities[i];
+                if (double.IsFinite(value) && value > 1e-9 && value < 1d - 1e-9)
+                {
+                    marketSum += value;
+                    priced++;
+                }
+            }
+
+            if (priced < 2 || marketSum <= double.Epsilon || !double.IsFinite(marketSum))
+            {
+                return;
+            }
+
+            for (int i = 0; i < marketProbabilities.Length; i++)
+            {
+                double value = marketProbabilities[i];
+                if (double.IsFinite(value) && value > 1e-9 && value < 1d - 1e-9)
+                {
+                    normalisedMarket[i] = value / marketSum;
+                }
+            }
+
+            double sum = 0d;
+            for (int i = 0; i < probabilities.Length; i++)
+            {
+                double p = Math.Clamp(probabilities[i], 1e-6, 1d - 1e-6);
+                if (normalisedMarket[i] > 0d)
+                {
+                    MarketProbabilityCalibrationBucket? bucket = null;
+                    foreach (var candidate in _marketProbabilityCalibration)
+                    {
+                        if (normalisedMarket[i] <= candidate.MaxMarketProbability)
+                        {
+                            bucket = candidate;
+                            break;
+                        }
+                    }
+
+                    bucket ??= _marketProbabilityCalibration[^1];
+                    if (bucket is not null &&
+                        (Math.Abs(bucket.Intercept) > 1e-12 || Math.Abs(bucket.Slope - 1d) > 1e-12))
+                    {
+                        double logit = Math.Log(p / (1d - p));
+                        double calibratedLogit = bucket.Intercept + bucket.Slope * logit;
+                        p = 1d / (1d + Math.Exp(-calibratedLogit));
+                    }
+                }
+
+                probabilities[i] = Math.Clamp(p, 1e-9, 1d - 1e-9);
                 sum += probabilities[i];
             }
 
@@ -711,6 +964,12 @@ namespace HorseRacingML.ML
                 return false;
             }
 
+            var marketProbabilities = new double[rows.Count];
+            for (var i = 0; i < rows.Count; i++)
+            {
+                marketProbabilities[i] = ExtractMarketProbability(rows[i]);
+            }
+
             if (_lightGbmModel is not null)
             {
                 if (!TryPredictLightGbm(rows, out probabilities))
@@ -718,8 +977,11 @@ namespace HorseRacingML.ML
                     return false;
                 }
 
-                ApplyFieldCalibration(probabilities, rows.Count);
                 ApplyBaseSoftening(probabilities);
+                ApplyFieldCalibration(probabilities, rows.Count);
+                ApplyModelRankBucketCalibration(probabilities);
+                ApplyRankBucketCalibration(probabilities, marketProbabilities);
+                ApplyMarketProbabilityCalibration(probabilities, marketProbabilities);
                 return true;
             }
 
@@ -730,16 +992,18 @@ namespace HorseRacingML.ML
                     return false;
                 }
 
-                ApplyFieldCalibration(probabilities, rows.Count);
                 ApplyBaseSoftening(probabilities);
+                ApplyFieldCalibration(probabilities, rows.Count);
+                ApplyModelRankBucketCalibration(probabilities);
+                ApplyRankBucketCalibration(probabilities, marketProbabilities);
+                ApplyMarketProbabilityCalibration(probabilities, marketProbabilities);
                 return true;
             }
 
             var logits = new double[rows.Count];
-            var marketProbabilities = new double[rows.Count];
             for (var i = 0; i < rows.Count; i++)
             {
-                if (!TryPredictLogit(rows[i], out logits[i], out marketProbabilities[i]))
+                if (!TryPredictLogit(rows[i], out logits[i], out _))
                 {
                     return false;
                 }
@@ -777,8 +1041,11 @@ namespace HorseRacingML.ML
                 probabilities[i] = values[i] / sum;
             }
 
-            ApplyFieldCalibration(probabilities, rows.Count);
             ApplyBaseSoftening(probabilities);
+            ApplyFieldCalibration(probabilities, rows.Count);
+            ApplyModelRankBucketCalibration(probabilities);
+            ApplyRankBucketCalibration(probabilities, marketProbabilities);
+            ApplyMarketProbabilityCalibration(probabilities, marketProbabilities);
             return true;
         }
 

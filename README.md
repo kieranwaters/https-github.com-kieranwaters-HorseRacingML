@@ -208,6 +208,7 @@ live pipeline match the backtest:
   "Betting": {
     "Bankroll": 100.0,
     "MaxKellyFraction": 0.10,
+    "KellyMultiplier": 0.25,
     "CommissionRate": 0.02,
     "AllowAutomatedBetExecution": false,
     "EnableSnapshotScheduler": false
@@ -225,7 +226,9 @@ live pipeline match the backtest:
     "AuxiliaryPlaceLossWeight": 0.1,
     "PairwiseLossWeight": 0,
     "SmoothMaxLossWeight": 0.005,
-    "FeatureBlocks": "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding",
+    "ClosingPriceDistillWeight": 0.05,
+    "CompletePartialAnchorBook": true,
+    "FeatureBlocks": "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,OverseasForm,PaceScenario,MarketAdjustedConnections",
     "UseMarketOffset": true,
     "MarketAnchorMinutes": 5,
     "UseFullDayMarketMovement": false,
@@ -285,12 +288,17 @@ runs those two strategies without the value cut-offs for comparison.
 
 #### Statistical safeguards
 
-* **ROI uncertainty.** The result includes a 95% race-level bootstrap interval,
+* **ROI uncertainty.** The result includes a 95% race-meeting bootstrap interval
+  (resampling race day + course clusters so same-meeting correlation is preserved),
   probability of profit, standard error and t-statistic. Treat a positive point
   estimate with a wide interval as unproven.
 * **Tune / confirm split.** The last `ConfirmPercent` of the window is held back
   and reported separately. Choose filters using the tune sample only; the
   confirmation sample is the closer approximation to live results.
+* **Fractional Kelly.** Kelly staking applies `Betting:KellyMultiplier` (default
+  `0.25`, quarter Kelly) before the hard `MaxKellyFraction`/`MaxKellyPercent` cap,
+  because model probabilities are estimates rather than known edges. Set it to `1`
+  for full Kelly.
 * **Walk-forward stability.** The page reports the same filter over four
   consecutive date periods so a result driven by one hot month is visible.
 * **Baselines.** Market favourite, model top pick and all-positive-EV flat
@@ -633,9 +641,30 @@ launching shell exiting:
 `Training:MarketAnchorMinutes` (default `5`) aligns historical and live prices at T-N
 (N minutes before the scheduled off), so training and live scoring read the market at
 the same point. Historical alignment requires the Betfair historical import; if an
-anchored Betfair price is not available for a race, training falls back to the opening
-price. Run `--import-betfair-historical` for the dates you want anchored before
+anchored Betfair price is not available for a complete race, training falls back to the
+opening price. Run `--import-betfair-historical` for the dates you want anchored before
 expecting the default to change anything.
+
+When only part of a T-N anchor book exists but the opening book is complete,
+`Training:CompletePartialAnchorBook` (default `true`) now completes the anchor book:
+missing runners take their opening-implied full-field probability while the remaining
+mass is distributed over the observed anchor runners in proportion to their conditional
+anchor probabilities (preserving the anchor overround). The race's market source remains
+`Anchor`, so partial-anchor races no longer fall back to the much weaker opening show.
+`MarketPriceSourceAnchor` / `MarketPriceSourceOpening` remain model features, while the
+raw `MarketPriceSourceCode` is kept only as row metadata for source diagnostics and is
+excluded from features because live rows use code `2` while historical rows use `1`/`3`.
+Retrain after changing feature-schema-affecting settings.
+
+`Training:ClosingPriceDistillWeight` (default `0.05`) adds a training-only closing-price
+distillation loss to RaceSoftmax: for races with a complete industry starting-price
+book, the main race-softmax logits are also trained to match the normalised SP soft
+probability distribution. SP is a sharper estimate than the decision-time anchor/opening
+price, so this teaches expected closing-price moves using pre-off features only. The
+persisted inference artifact is unchanged; setting the weight to `0` disables it. The
+calibration report logs closing-line diagnostics (`ClosingLineDiagnostics`: correlation
+between model-vs-market residuals and SP log-odds moves, and model top-pick SP-move
+direction) to evaluate this signal out of time.
 
 Historical `MarketMove*` features now use opening -> anchor rather than the full-day
 `TouchedLowFraction`/`TouchedHighFraction`, because those touched prices can include
@@ -643,6 +672,26 @@ observations from after the live decision time. `Training:UseFullDayMarketMoveme
 (default `false`) restores the old full-day series for a deliberate ablation, but it is
 ignored unless `Training:AllowFullDayMarketMovementAblation` is also `true`; leave both
 off for a live-equivalent model.
+
+The default `MarketMovement` schema now carries price-movement features with broad
+historical coverage: `MarketMoveOpeningToAnchorLog`, `MarketMoveOpeningToAnchorProbDelta`,
+`MarketMoveOpeningToAnchorRankRelative`, field-mean/relative movement,
+opening-to-current rank change, and Betfair pre-off range position/volatility/anchor-vs-mid
+from `BetfairPreOffHigh`/`BetfairPreOffLow` (both already limited to the T-N cutoff by the
+importer). Live rows use the first captured flow snapshot to the decision-time quote and
+the same range columns when supplied by the live order-book capture. Missing values use
+explicit `MarketMove*Missing` flags.
+
+The free Betfair BASIC one-minute tape also supplies fixed T-window last-traded prices.
+The importer stores them in `RunnerResult.BetfairLastTradedT60`, `BetfairLastTradedT30`,
+`BetfairLastTradedT15` and `BetfairLastTradedT5`, all resolved strictly at or before each
+window cutoff. The default `MarketMovement` block consumes these through
+`MarketMoveT60ToDecisionLog`, `MarketMoveT30ToDecisionLog`, `MarketMoveT15ToDecisionLog`,
+adjacent-window path logs (`MarketMoveT60ToT30Log`, `MarketMoveT30ToT15Log`), field-relative
+T-60/T-30 movement and explicit `MarketMoveT60Missing`/`T30Missing`/`T15Missing` flags.
+Live rows populate the same raw fields from `RunnerFlow` cutoffs or T-window
+`MarketBookSnapshot` rows. Import/re-import historical months and retrain after schema
+changes so the new columns and features are populated.
 
 Rolling feature state is committed per `(RaceDate, ScheduledOff)` group, so races at the
 same scheduled off time cannot see each other's results. Untimed races are ordered after
@@ -807,7 +856,7 @@ retraining against the existing chronological split is a separate step.
 
 ```json
 "Training": {
-  "FeatureBlocks": "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding"
+  "FeatureBlocks": "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,OverseasForm,PaceScenario"
 }
 ```
 
@@ -823,7 +872,9 @@ The table lists every block; the default set is the JSON above.
 | --- | --- |
 | `Pace` | Run-style / field-pace block. |
 | `TrainerForm` | `Trainer*` course/going/distance/surface/class/jockey-combination stats, plus `Age`, `AgeRelative` and `AgeProgression`. Live rows take the trainer and age from the horse's most recent result; UK age increments on 1 January, so the inferred age is exact. |
-| `MarketMovement` | Opening-to-shortest drift plus the full observed range. Historical rows use the complete `betting.historical_odds` series (opening, touched low and touched high); live rows use the first, lowest and highest `RunnerFlow` snapshots. |
+| `MarketAdjustedConnections` | Default market-adjusted connection skill from prior *priced* starts only: trainer, jockey and trainer-jockey actual wins versus expected wins from each runner's pre-off no-vig probability, reported as shrunk A/E, wins above expectation, ROI and starts over rolling 90/365/1095-day windows, plus shrunk cumulative course/going/distance/class A/E splits for trainer and jockey. No current-race result or partial-book probability enters the state. |
+| `TripAdjustedPerformance` | Opt-in trip/context-adjusted per-run performance rating from finish position, distance-normalised beaten lengths, closing sectional speed/position, trouble and pace-shape flags, class, extreme going, weight versus the field and draw bias. Only prior completed runs enter the rolling last/average/best/worst/trend/consistency features; non-finishers are excluded and the current race's rating is committed only after feature encoding. |
+| `MarketMovement` | Opening-to-anchor (historical) or first-snapshot-to-decision (live) price movement: log price change, implied probability delta, movement rank relative to the field, field-relative movement, opening-to-current rank change, Betfair pre-off high/low range position, range volatility and anchor-vs-mid position, plus T-60/T-30/T-15-to-decision log moves, adjacent-window path logs and field-relative T-60/T-30 movement from the imported BASIC last-traded tape (all with explicit missing flags). The retired full-day touched-range columns remain available only through `MarketMovementDetail` for ablation. |
 | `WeatherBalance` | Rain minus evapotranspiration over 3/7 days, a rain/ET₀ ratio, recent rain acceleration and the share of the weekly rain that fell in the last day. Derived from the existing `RaceWeather` columns, so no extra API calls or backfill are needed. |
 | `RaceContext` | Course and course×distance categoricals, going-specific draw bias, and the day/race index within a meeting. |
 | `FormContext` | Non-finisher rates and a completed-runs average position, layoff versus the horse's own typical gap, second career start, jockey/trainer changes, same going/course/distance as last time, class drop/rise versus last run and the best class won. |
@@ -835,7 +886,10 @@ The table lists every block; the default set is the JSON above.
 | `Sectionals` | Prior-run furlong splits from Racing TV / RaceiQ: finishing-speed percentage, last 1f/2f/3f times, last-3f percentile, early and closing position, pace style, plus field aggregates. The current race's own splits are used only to update history, never as its own features. |
 | `Breeding` | Rolling sire, dam and damsire progeny statistics (win rate, average finish, surface/going/distance splits) plus field-relative sire/dam strength. The pedigree is read from the Racing TV public racecard; raw names are not model features. |
 | `BeatenLengths` | Rolling margins from prior runs: last/3-run/5-run average and best/worst beaten lengths, a trend, distance-normalised lengths per furlong, field rank and the gap to the field mean. Winners enter history as 0 lengths beaten; non-finishers stay unknown. The current race's margin is only used to advance history, never as its own feature, so there is no post-race leakage. |
-| `Racecard` | Opt-in BHA snapshot block: exact declared weight/rating/draw/age/trainer/jockey/headgear when a runner snapshot exists, plus GoingStick, distance-change flag, condition-in-places flag, non-runner count/fraction and declared field size. When enabled, exact snapshot weight/rating/draw/trainer/jockey/headgear replace the previous-result fallback in the existing price/trainer features. Historical backfills rely on the latest linked snapshot, so this block is retrospective until enough prospective snapshots exist; live upcoming matching still needs to be wired before activating a model trained with it. |
+| `Racecard` | Opt-in BHA/HRI snapshot block: exact declared weight/rating/draw/age/trainer/jockey/headgear when a runner snapshot exists, plus GoingStick, distance-change flag, condition-in-places flag, non-runner count/fraction and declared field size. When enabled, exact snapshot weight/rating/draw/trainer/jockey/headgear replace the previous-result fallback in the existing price/trainer features. Live upcoming rows match the latest pre-off snapshot by date/course/off time, so prospective captures are point-in-time safe. |
+| `MarketBook` | Opt-in exchange order-book block from `MarketBookSnapshot`: spread and spread change, depth imbalance and change, volume-weighted back/lay price, matched-volume acceleration, steam and steam velocity, liquidity-adjusted steam, exchange range, projected SP and projected-SP move, and book-percentage gap. Neutral with explicit missing flags before the first T-window snapshot. |
+| `BookmakerOddsPanel` | Opt-in multi-bookmaker odds panel from `BookmakerOddsSnapshot`: no-vig consensus probability/logit, field rank/gap, best available price and edge, dispersion/range, move log/velocity and missing flags. |
+| `IndependentRatings` | Opt-in independent pre-race ratings from `RunnerRatingSnapshot` (Timeform stars and 1-2-3 ranking): field-relative star/value features, top-3 flag and generic imported rating value. |
 | `OverseasForm` | Opt-in overseas past-performance block: normalised starts/wins/placed rate, finishing-position averages, recent form, surface/distance/going-band/race-type match stats and field-relative rank for horses running in UK/Irish races. Reads `OverseasRunnerResult` only and uses runs strictly before the target date; raw foreign ratings/class are excluded. Not in the default schema. |
 
 The feature columns are always built on the live path, even if a block is disabled in
@@ -1053,8 +1107,10 @@ dotnet run --project HorseRacingML -c Release -- --benchmark-lightgbm `
 ```
 
 The same LightGBM trainer is also available as an optional member of the persisted
-ensemble (`Training:LightGbmEnsembleMember`, default `false`). It is trained on the same
-encoded matrix, added only when its dev race log loss is within 0.10 of the best MLP
+ensemble (`Training:LightGbmEnsembleMember`, default `false`). It trains on the same
+encoded matrix using graded finishing-position relevance labels (winner highest down
+to the last finisher; binary winner labels for rows without a valid finish position),
+is added only when its dev race log loss is within 0.10 of the best MLP
 member, and its `.zip` model is stored beside the JSON artifact. The command above
 remains the isolated benchmark. `--max-races` is a fast smoke test: it starts the rolling
 feature state at the first selected race, so it is not comparable to a full-history
@@ -1127,6 +1183,75 @@ the model/ensemble combination, renormalising within the race. A retrain does no
 automatically re-fit the calibration; repeat the calibration/apply step after retraining
 if the gain still holds on the new dev window.
 
+Rank-bucket Platt parameters use the runner's no-vig market rank within the race
+(`1`, `2`, `3`, ranks `4-6`, ranks `7+`). Apply them with:
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --apply-rank-calibration `
+  --id 85 --report "$env:TEMP\calibration-85.json"
+```
+
+Model-rank buckets use the model's own probability ranking after base softening. Apply
+them with:
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --apply-model-rank-calibration `
+  --id 85 --report "$env:TEMP\calibration-85.json"
+```
+
+The runtime stores them in `TrainedModel.ModelRankBucketCalibration` and applies
+calibration after base softening in the order
+`FieldCalibration -> ModelRankBucketCalibration -> RankBucketCalibration ->
+MarketProbabilityCalibration`, renormalising within the race after each stage. The
+model-rank command clears market-rank buckets by default; pass `--keep-market-rank` to
+stack both deliberately. The calibration report
+also evaluates a finer Newton/IRLS rank fit (`RefinedRankBucketParameters`) and
+sequential stacks (`RankThenMarketBucketParameters`, `FieldThenRankBucketParameters`,
+`FieldThenRankThenMarketBucketParameters`) on the same frozen confirm window. The
+`--apply-field-calibration`, `--apply-rank-calibration` and `--apply-market-calibration`
+commands accept `--parameters <property>` to apply a named parameter array from the
+report; apply stacked sets in runtime order (field, then rank, then market).
+
+The same `--benchmark-calibration` report now also fits a context-dependent
+model-vs-market log-linear blend (`p ∝ p_model^a · p_market^b`), with exponents
+shrunk toward the global dev fit for field-size, market-entropy, race-type, surface
+and class buckets, and reports frozen dev/test race LL, runner LL, Brier and top-k.
+It also reports Benter-style explanatory power (pseudo-R² and market ΔR²), reliability
+tables overall and conditioned on the model being above/below the market, and a
+market-probability-band Platt calibration aimed at favourite-longshot residuals. The
+report includes an **industry starting-price (SP) baseline** (`StartingPriceDev/Test`,
+`StartingPrice*Information`) and **per-market-source breakdowns**
+(`DevByMarketSource` / `TestByMarketSource`) for `Anchor`, `Live`, `OpeningFallback`
+and `Unknown` rows, so you can see whether an apparent edge survives on the
+live-equivalent anchored subset and against closing SP. See
+[`docs/profitable-horse-racing-models.md`](docs/profitable-horse-racing-models.md)
+for the literature summary and the full list of applied recommendations.
+
+Run the benchmark first:
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --benchmark-calibration `
+  --id 85 --output "$env:TEMP\calibration-85.json"
+```
+
+Apply the report's market-band parameters to an artifact and activate the calibrated
+bytes (kept separate from field-bucket calibration):
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --apply-market-calibration `
+  --id 85 --report "$env:TEMP\calibration-85.json"
+```
+
+For a chronological out-of-fold stacker combining MLP, LightGBM, the no-vig market
+probability and context features:
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --benchmark-stacker `
+  --id 173 --folds 4 --epochs 6 --output "$env:TEMP\stacker.json"
+```
+
+Both benchmarks are report-only: nothing is persisted or activated.
+
 Applying calibration updates the active artifact, but the betting simulator replays a
 cached snapshot of probabilities. Re-price that snapshot with the active model's field
 buckets after applying calibration:
@@ -1151,10 +1276,14 @@ execution test. Import the Betfair historical data for the evaluation window fir
 `WeatherBalance` are part of the default schema because they add live-available form,
 trainer, age and going signal. `RaceContext`, `TrackGeometry`, `Pace`, `Sectionals` and
 `Breeding` remain enabled for their course/draw, pace and pedigree signal.
-`MarketLiquidity` stays opt-in: it is a research/backtest block because the live path
-rejects the `Betfair*` columns until a live exchange-book capture exists. `WeatherExtended`
-also remains opt-in until its backfill is complete. The code fallback
-(`FeatureBlocks.Default`) and the `appsettings*.json` files use the same list.
+`MarketLiquidity` is now live-capable: the live upcoming-row builder fills the
+`Betfair*` columns from the latest captured `MarketBookSnapshot`/`RunnerFlow` window
+(T-60/30/15/5) and the explicit missing flags keep runners neutral before the first
+capture. `Racecard` is also live-capable: BHA and HRI snapshots captured before the
+scheduled off are matched to the live race by date/course/off time. `WeatherExtended`
+also remains opt-in until its backfill is complete. The new opt-in blocks `MarketBook`,
+`BookmakerOddsPanel` and `IndependentRatings` expose order-book, multi-bookmaker panel
+and Timeform-style rating features without changing the default schema.
 
 ### Sectionals and breeding sources
 
@@ -1302,11 +1431,28 @@ result rows have no full odds series. Rows with only one observed price keep
 
 ### Betfair historical import
 
-`MarketLiquidity` needs Betfair Exchange data. Download the markets you need from the
-[Betfair Historical Data site](https://historicdata.betfair.com/).
-`--import-betfair-historical` accepts a single file or a directory and reads the
-newline-delimited JSON stream format directly, including `.tar.bz2`, `.bz2`, `.tar.gz`
-and the individually extracted `.json` files:
+`MarketLiquidity` and the T-window price-path features need Betfair Exchange data.
+You can download the free BASIC monthly archives directly with the built-in portal
+downloader (it requires the Betfair credentials above, purchases only zero-cost BASIC
+months, and imports each month in the same run):
+
+```powershell
+# Download and import filtered WIN/GB+IE months (zero-cost BASIC data).
+$env:ASPNETCORE_ENVIRONMENT = "Development"
+dotnet run --project HorseRacingML -c Release -- `
+  --download-betfair-historical --from 2017-01-01 --to 2026-11-30 --filtered
+
+# Download only, or keep the monthly tarballs under the download directory.
+dotnet run --project HorseRacingML -c Release -- `
+  --download-betfair-historical --from 2024-01-01 --to 2024-03-31 `
+  --filtered --no-import --keep-archives
+```
+
+You can also download manually from the
+[Betfair Historical Data site](https://historicdata.betfair.com/) and point
+`--import-betfair-historical` at a file or directory. It reads the newline-delimited
+JSON stream format directly, including `.tar.bz2`, `.bz2`, `.tar.gz` and individually
+extracted `.json` files:
 
 ```powershell
 # Inspect matches without writing to the database.
@@ -1329,15 +1475,18 @@ What the packages provide:
 
 | Betfair package | Coverage | Fields used |
 | --- | --- | --- |
-| BASIC (free) | From April 2015 | Market definition, BSP, one-minute last traded price high/low/range |
+| BASIC (free) | From April 2015 | Market definition, BSP, one-minute last traded price high/low/range and fixed T-60/30/15/5 last-traded snapshots |
 | ADVANCED (paid) | From April 2015 | BASIC plus traded volume (summed into the market total) and best available-to-back/lay volume (read but not persisted) |
 | PRO (paid) | From April 2015 | ADVANCED plus the full price ladder and projected SP (`spn`/`spf`) |
 
 The importer writes `Race.BetfairMarketId`, `BetfairMarketName` and `BetfairTotalMatched`,
 plus `RunnerResult.BetfairSelectionId`, `BetfairSP`, `BetfairPreOffHigh`, `BetfairPreOffLow`,
-`BetfairLastTradedPrice` and `BetfairProjectedSP`. Per-runner traded volume and
-available-to-back/lay depth are not stored: traded volume is summed in memory to derive
-the market total, while the available-depth fields are ignored.
+`BetfairLastTradedPrice`, `BetfairLastTradedT60`, `BetfairLastTradedT30`,
+`BetfairLastTradedT15`, `BetfairLastTradedT5` and `BetfairProjectedSP`. Per-runner traded
+volume and available-to-back/lay depth are not stored: traded volume is summed in memory
+to derive the market total, while the available-depth fields are ignored. The T-window
+columns are resolved from the BASIC one-minute tape and are updated with `COALESCE` on
+re-import, so earlier values are preserved.
 
 Betfair historical data starts in **April 2015**, so the exchange range/BSP/volume can be
 filled for 2015-04 onward even where Sporting Life's bookmaker odds series is unavailable.
@@ -1354,11 +1503,67 @@ range columns are safe to use and are exposed through the `MarketLiquidity` bloc
 }
 ```
 
-The historical import populates those columns for training and backtesting. There is no
-live Betfair API snapshot path yet, so `IsLiveAvailableFeature` rejects the
-`Betfair*` columns: a model trained with `MarketLiquidity` is a research/backtest model
-and cannot be activated for live scoring. Add a live `listMarketBook` capture that
-fills the same columns before enabling the block live.
+The historical import populates those columns for training and backtesting. The
+live `listMarketBook` capture path now persists the same concept into
+`MarketBookSnapshot` (and fills `RunnerFlow` with best three back/lay prices and
+sizes, total matched, book percentages and projected SP when exposed) so the
+`MarketLiquidity` block can be scored live. `BetfairHistoricalDataImporter` also
+parses ADVANCED/PRO `batb`/`batl` (or `atb`/`atl`) ladders and writes T-60/30/15/5
+runner snapshots to `MarketBookSnapshot`. The account used by this deployment has
+no ADVANCED/Pro entitlement (`--probe-betfair-plans` reports Basic=true,
+Advanced=false, Pro=false), so the historical ADVANCED/PRO `MarketBookSnapshot`
+depth/volume rows still require a paid Betfair Historical Data subscription. The
+free BASIC package is sufficient for the new `RunnerResult.BetfairLastTradedT*`
+price-path columns and the default `MarketMovement` T-window features.
+
+### Live order-book, multi-bookmaker odds and ratings capture
+
+The new capture commands are resumable and report-only (they never click bet
+buttons):
+
+```powershell
+# Live Betfair order book at T-60/30/15/5 for today's race tabs
+dotnet run --project HorseRacingML -c Release -- --capture-betfair-books
+
+# Multi-bookmaker odds panel + Timeform stars/1-2-3 ratings (Sporting Life)
+dotnet run --project HorseRacingML -c Release -- --sync-odds-panel
+
+# Check which Betfair Historical Data plans the account can access (read-only)
+dotnet run --project HorseRacingML -c Release -- --probe-betfair-plans
+
+# Irish racecards, going and IHRB ground reports (prospective capture)
+dotnet run --project HorseRacingML -c Release -- --sync-hri-racecards `
+  --from 2026-12-20 --to 2026-12-27
+```
+
+The hosted schedulers `BetfairBookCapture`, `OddsPanelCapture`,
+`HriRacecardCapture` and the existing `RacecardCapture` run when the web app is
+started, using the same T-window settings in `appsettings.json`. The live
+`--probe-betfair-book` command is a diagnostic that writes the current row/header
+DOM to `%LOCALAPPDATA%\HorseRacingML\probes` without exposing credentials.
+
+Storage added by migration `020`/`021`/`022`:
+
+* `RunnerResult.BetfairLastTradedT60/T30/T15/T5`: fixed-window pre-off last-traded
+  prices populated by the BASIC historical importer and used by the T-window
+  `MarketMovement` features (migration `022`).
+* `RunnerFlow`: best three back/lay sizes, total matched, projected SP, last traded
+  price and back/lay book percentages.
+* `MarketBookSnapshot`: timestamped runner-level exchange book snapshots for live
+  and historical ADVANCED/PRO imports (`Source`, `MarketId`, `RaceId`, fixture keys,
+  prices/sizes, traded volume, matched total, projected SP and ladder JSON).
+* `BookmakerOddsSnapshot`: one row per race/runner/bookmaker/version (content-hash
+  deduped, preserving the move timeline).
+* `RunnerRatingSnapshot`: Timeform stars/1-2-3 snapshots and imported external
+  ratings/speed figures.
+* `RunnerTrackingData`: licensed GPS/tracking export fields (ground loss, wide trip,
+  stride/speed metrics).
+
+Licensed exports that are not available from a public API can be imported into those
+tables with `--import-external-ratings <csv>` / `--import-tracking-data <csv>` (see
+`Data/ExternalDataCsvImporter.cs` for accepted columns). Without a licensed export or
+API key, no Timeform/Racing Post/Topspeed historical archive or TPD/Trakus tracking
+feed is obtained automatically.
 
 ### Weather-extended backfill
 
@@ -1370,6 +1575,22 @@ dotnet run --project HorseRacingML -c Release -- --backfill-weather `
 The free Open-Meteo tier is quota-limited; a 429 stops the run cleanly and the same
 command resumes later. Weather normals are computed from the stored daily history, so
 they improve as the backfill fills in past years.
+
+`Weather:UseForecastArchive` (default `true`) upgrades dates from
+`Weather:ForecastArchiveFrom` (default `2022-01-01`) to the Open-Meteo Historical
+Forecast API, so historical training uses archived operational forecast runs instead
+of ERA5 reanalysis and matches the live forecast product. `--refresh-weather` adds
+the extended fields (wind direction, humidity/dew point, soil moisture, rain hours,
+frost days and anomalies) and is resumable; `--populate-weather-features` rebuilds
+the per-race feature rows from `CourseWeatherDaily` without API calls.
+
+### Irish official conditions
+
+The HRI/IHRB ingestion captures upcoming Irish racecards and the ground-report
+page into the shared `RacecardSnapshot`/`CourseConditionSnapshot` tables with
+`Source='HRI'`/`'IHRB'`, including going text, watering, rails/stalls notes,
+inspection notes and abandonment flags. `HriRacecardCapture` runs periodically in
+the web app; `--sync-hri-racecards --ground-reports-only` refreshes just conditions.
 
 ### Closing-line value
 

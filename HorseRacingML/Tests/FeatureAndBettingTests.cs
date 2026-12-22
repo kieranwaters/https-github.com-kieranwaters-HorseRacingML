@@ -96,10 +96,32 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void KellyFractionHonoursMultiplierAndBankrollCap()
+        {
+            // p=0.5 at decimal odds 3.0: full Kelly = (2 * 0.5 - 0.5) / 2 = 0.25.
+            Assert.Equal(0.25m, BettingMath.CalculateKellyFraction(0.5, 3.0));
+            Assert.Equal(0.0625m, BettingMath.CalculateKellyFraction(0.5, 3.0, null, 0.25m));
+            Assert.Equal(0.05m, BettingMath.CalculateKellyFraction(0.5, 3.0, 0.05m, 1m));
+            Assert.Equal(0m, BettingMath.CalculateKellyFraction(0.5, 3.0, null, 0m));
+        }
+
+        [Fact]
         public void EffectiveOddsAccountForCommission()
         {
             Assert.Equal(4.8m, BettingMath.CalculateEffectiveDecimalOdds(5m, 0.05m));
             Assert.Equal(5m, BettingMath.CalculateEffectiveDecimalOdds(5m, 0m));
+        }
+
+        [Fact]
+        public void AiDecimalOddsRejectProbabilitiesOutsideTheValidDomain()
+        {
+            Assert.Equal(2m, BettingMath.CalculateAiDecimalOdds(0.5));
+            Assert.Equal(1m, BettingMath.CalculateAiDecimalOdds(1.0));
+            Assert.Equal(0m, BettingMath.CalculateAiDecimalOdds(0.0));
+            Assert.Equal(0m, BettingMath.CalculateAiDecimalOdds(-0.1));
+            Assert.Equal(0m, BettingMath.CalculateAiDecimalOdds(1.1));
+            Assert.Equal(0m, BettingMath.CalculateAiDecimalOdds(double.NaN));
+            Assert.Equal(0m, BettingMath.CalculateAiDecimalOdds(double.PositiveInfinity));
         }
 
         [Fact]
@@ -275,7 +297,8 @@ namespace HorseRacingML.Tests
             var configuration = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;"
+                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;",
+                    ["Training:FeatureBlocks"] = "all"
                 })
                 .Build();
 
@@ -885,7 +908,8 @@ namespace HorseRacingML.Tests
             var configuration = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;"
+                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;",
+                    ["Training:FeatureBlocks"] = FeatureBlockNames.Format(FeatureBlocks.TroubleInRunning)
                 })
                 .Build();
 

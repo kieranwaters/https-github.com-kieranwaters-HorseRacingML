@@ -57,6 +57,24 @@ namespace HorseRacingML.Configuration
         public float SmoothMaxScale { get; set; } = 1.0f;
 
         /// <summary>
+        /// Weight of the closing-price (industry SP) soft-target distillation
+        /// loss in RaceSoftmax training. Closing SP is a sharper probability
+        /// estimate than the decision-time anchor/opening price; matching its
+        /// distribution as an auxiliary target teaches the model expected
+        /// closing-price moves using only pre-off features. Set to 0 to
+        /// disable. Training-only; the inference artifact is unchanged.
+        /// </summary>
+        public float ClosingPriceDistillWeight { get; set; } = 0.05f;
+
+        /// <summary>
+        /// When a historical race has a partial T-N anchor book but a complete
+        /// opening book, complete the anchor book using opening-implied
+        /// probabilities for the missing runners instead of falling back to
+        /// the weaker opening show for the whole race.
+        /// </summary>
+        public bool CompletePartialAnchorBook { get; set; } = true;
+
+        /// <summary>
         /// Width of the factorization-machine second-order interaction layer
         /// (DeepFM-style cross term) over the encoded feature vector. 0 disables
         /// it. Benchmark-only for now: the persisted artifact/runtime does not
@@ -83,7 +101,7 @@ namespace HorseRacingML.Configuration
         public float FmLearningRateScale { get; set; } = 0.1f;
 
         public string? FeatureBlocks { get; set; } =
-            "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,PaceScenario";
+            "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,OverseasForm,PaceScenario,MarketAdjustedConnections";
 
         public bool UseMarketOffset { get; set; } = true;
 
@@ -182,6 +200,15 @@ namespace HorseRacingML.Configuration
 
         public decimal? MaxKellyFraction { get; set; } = 0.10m;
 
+        /// <summary>
+        /// Fraction of full Kelly to stake when Kelly staking is selected.
+        /// Quarter-Kelly (0.25) is the usual choice when the win probability
+        /// is an estimate rather than a known edge (Baker &amp; McHale, 2013;
+        /// Metel, 2018); full Kelly overbets and increases drawdown risk.
+        /// </summary>
+        [Range(0, 1)]
+        public decimal KellyMultiplier { get; set; } = 0.25m;
+
         [Range(0, 1)]
         public decimal CommissionRate { get; set; } = 0.02m;
 
@@ -213,7 +240,19 @@ namespace HorseRacingML.Configuration
 
         public string ForecastBaseUrl { get; set; } = "https://api.open-meteo.com/v1/forecast";
 
-        public int RequestTimeoutSeconds { get; set; } = 20;
+        /// <summary>
+        /// Open-Meteo Historical Forecast API. Unlike the ERA5 archive this
+        /// stores archived operational forecast runs, removing the
+        /// live-forecast-versus-reanalysis train/serve mismatch for recent
+        /// seasons (available from roughly 2022).
+        /// </summary>
+        public string ForecastArchiveBaseUrl { get; set; } = "https://historical-forecast-api.open-meteo.com/v1/forecast";
+
+        public bool UseForecastArchive { get; set; } = true;
+
+        public DateTime ForecastArchiveFrom { get; set; } = new DateTime(2022, 1, 1);
+
+        public int RequestTimeoutSeconds { get; set; } = 30;
 
         public int PastDays { get; set; } = 14;
 

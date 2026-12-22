@@ -50,6 +50,12 @@ namespace HorseRacingML.ML
         /// </summary>
         public float AuxiliaryPlaceLossWeight { get; set; }
         /// <summary>
+        /// Weight of the closing-price (industry SP) soft-target distillation
+        /// loss used during RaceSoftmax training. It is a training-only target
+        /// and not part of the persisted inference graph.
+        /// </summary>
+        public float ClosingPriceDistillWeight { get; set; }
+        /// <summary>
         /// Weight of the training-only winner-versus-field pairwise ranking
         /// regulariser. It is not part of the inference graph.
         /// </summary>
@@ -143,9 +149,38 @@ namespace HorseRacingML.ML
         public List<FieldCalibrationBucket> FieldCalibration { get; set; } = new();
 
         /// <summary>
+        /// Optional deployable market-rank-bucket Platt calibration. Runners
+        /// are ranked by their no-vig market probability within the race
+        /// (1, 2, 3, 4-6, 7+), and each rank group uses its own Platt
+        /// intercept/slope. Applied after base softening and field calibration
+        /// and before market-probability-band calibration.
+        /// </summary>
+        public List<RankBucketCalibrationBucket> RankBucketCalibration { get; set; } = new();
+
+        /// <summary>
+        /// Optional deployable model-rank-bucket Platt calibration. Runners are
+        /// ranked by the model's own probability within the race (1, 2, 3,
+        /// 4-6, 7+) after base softening and field calibration. Applied before
+        /// market-rank and market-probability-band calibration.
+        /// </summary>
+        public List<RankBucketCalibrationBucket> ModelRankBucketCalibration { get; set; } = new();
+
+        /// <summary>
+        /// Optional deployable market-probability-band Platt calibration.
+        /// Favourite-longshot bias means the residual error of a model can
+        /// differ between short-priced favourites and longshots even when the
+        /// overall temperature is right. Buckets are selected by the no-vig
+        /// market probability of the runner (ordered by
+        /// <see cref="MarketProbabilityCalibrationBucket.MaxMarketProbability"/>)
+        /// and applied after base softening, field calibration and rank
+        /// calibration.
+        /// </summary>
+        public List<MarketProbabilityCalibrationBucket> MarketProbabilityCalibration { get; set; } = new();
+
+        /// <summary>
         /// Base final-race probability softening applied once at the top
-        /// level of <see cref="TrainedModelRuntime"/>: each probability is
-        /// raised to this power and the race is renormalised
+        /// level of <see cref="TrainedModelRuntime"/> before final calibration:
+        /// each probability is raised to this power and the race is renormalised
         /// (p_i proportional to p_i^gamma). Values below 1 soften
         /// overconfident outputs without changing the ranking; 1 disables
         /// the transform. The default 0.94 is the dev-selected exponent for
@@ -163,6 +198,20 @@ namespace HorseRacingML.ML
     public class FieldCalibrationBucket
     {
         public int MaxFieldSize { get; set; } = int.MaxValue;
+        public double Intercept { get; set; }
+        public double Slope { get; set; } = 1d;
+    }
+
+    public class RankBucketCalibrationBucket
+    {
+        public int MaxMarketRank { get; set; } = int.MaxValue;
+        public double Intercept { get; set; }
+        public double Slope { get; set; } = 1d;
+    }
+
+    public class MarketProbabilityCalibrationBucket
+    {
+        public double MaxMarketProbability { get; set; } = 1d;
         public double Intercept { get; set; }
         public double Slope { get; set; } = 1d;
     }

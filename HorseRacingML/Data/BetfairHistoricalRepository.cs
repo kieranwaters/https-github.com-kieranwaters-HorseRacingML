@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Linq;
 using Dapper;
+using HorseRacingML.Models;
 using Microsoft.Data.SqlClient;
 
 namespace HorseRacingML.Data
@@ -36,6 +37,7 @@ namespace HorseRacingML.Data
         public decimal? TotalMatched { get; set; }
         public bool BspReconciled { get; set; }
         public List<BetfairRunnerUpdate> Runners { get; } = new();
+        public List<MarketBookSnapshot> BookSnapshots { get; } = new();
     }
 
     public sealed class BetfairRunnerUpdate
@@ -50,6 +52,10 @@ namespace HorseRacingML.Data
         public decimal? MarketAnchorPrice { get; set; }
         public DateTime? MarketAnchorCapturedUtc { get; set; }
         public decimal? ProjectedSp { get; set; }
+        public decimal? LastTradedT60 { get; set; }
+        public decimal? LastTradedT30 { get; set; }
+        public decimal? LastTradedT15 { get; set; }
+        public decimal? LastTradedT5 { get; set; }
     }
 
     /// <summary>
@@ -94,8 +100,7 @@ namespace HorseRacingML.Data
                 new { CourseId = courseId, RaceDate = date.Date }).ToList();
         }
 
-        public IReadOnlyList<BetfairRunnerRow> GetRunners(int raceId)
-        {
+        public IReadOnlyList<BetfairRunnerRow> GetRunners(int raceId)        {
             using var connection = OpenConnection();
             return connection.Query<BetfairRunnerRow>(
                 @"SELECT rr.RunnerResultId, rr.HorseId, h.Name AS HorseName,
@@ -136,6 +141,10 @@ namespace HorseRacingML.Data
             runnerTable.Columns.Add("MarketAnchorPrice", typeof(decimal));
             runnerTable.Columns.Add("MarketAnchorCapturedUtc", typeof(DateTime));
             runnerTable.Columns.Add("ProjectedSp", typeof(decimal));
+            runnerTable.Columns.Add("LastTradedT60", typeof(decimal));
+            runnerTable.Columns.Add("LastTradedT30", typeof(decimal));
+            runnerTable.Columns.Add("LastTradedT15", typeof(decimal));
+            runnerTable.Columns.Add("LastTradedT5", typeof(decimal));
 
             foreach (var market in markets)
             {
@@ -158,7 +167,11 @@ namespace HorseRacingML.Data
                         (object?)runner.LastTradedPrice ?? DBNull.Value,
                         (object?)runner.MarketAnchorPrice ?? DBNull.Value,
                         (object?)runner.MarketAnchorCapturedUtc ?? DBNull.Value,
-                        (object?)runner.ProjectedSp ?? DBNull.Value);
+                        (object?)runner.ProjectedSp ?? DBNull.Value,
+                        (object?)runner.LastTradedT60 ?? DBNull.Value,
+                        (object?)runner.LastTradedT30 ?? DBNull.Value,
+                        (object?)runner.LastTradedT15 ?? DBNull.Value,
+                        (object?)runner.LastTradedT5 ?? DBNull.Value);
                 }
             }
 
@@ -195,7 +208,11 @@ CREATE TABLE #BetfairRunner
     LastTradedPrice DECIMAL(9,2) NULL,
     MarketAnchorPrice DECIMAL(9,2) NULL,
     MarketAnchorCapturedUtc DATETIME2(0) NULL,
-    ProjectedSp DECIMAL(9,2) NULL
+    ProjectedSp DECIMAL(9,2) NULL,
+    LastTradedT60 DECIMAL(9,2) NULL,
+    LastTradedT30 DECIMAL(9,2) NULL,
+    LastTradedT15 DECIMAL(9,2) NULL,
+    LastTradedT5 DECIMAL(9,2) NULL
 );";
                     command.ExecuteNonQuery();
                 }
@@ -253,7 +270,11 @@ SET BetfairSelectionId = COALESCE(b.SelectionId, rr.BetfairSelectionId),
     BetfairLastTradedPrice = COALESCE(b.LastTradedPrice, rr.BetfairLastTradedPrice),
     MarketAnchorPrice = COALESCE(b.MarketAnchorPrice, rr.MarketAnchorPrice),
     MarketAnchorCapturedUtc = COALESCE(b.MarketAnchorCapturedUtc, rr.MarketAnchorCapturedUtc),
-    BetfairProjectedSP = COALESCE(b.ProjectedSp, rr.BetfairProjectedSP)
+    BetfairProjectedSP = COALESCE(b.ProjectedSp, rr.BetfairProjectedSP),
+    BetfairLastTradedT60 = COALESCE(b.LastTradedT60, rr.BetfairLastTradedT60),
+    BetfairLastTradedT30 = COALESCE(b.LastTradedT30, rr.BetfairLastTradedT30),
+    BetfairLastTradedT15 = COALESCE(b.LastTradedT15, rr.BetfairLastTradedT15),
+    BetfairLastTradedT5 = COALESCE(b.LastTradedT5, rr.BetfairLastTradedT5)
 FROM dbo.RunnerResult rr
 JOIN #BetfairRunner b
   ON b.RunnerResultId = rr.RunnerResultId
@@ -263,6 +284,23 @@ DROP TABLE #BetfairRunner;
 DROP TABLE #BetfairRace;";
                     var updated = command.ExecuteNonQuery();
                     transaction.Commit();
+                    if (markets.Any(market => market.BookSnapshots.Count > 0))
+                    {
+                        try
+                        {
+                            var snapshots = new List<MarketBookSnapshot>();
+                            foreach (var market in markets)
+                            {
+                                snapshots.AddRange(market.BookSnapshots);
+                            }
+                            new MarketDataRepository(_connectionString).InsertMarketBookSnapshots(snapshots);
+                        }
+                        catch
+                        {
+                            // The BOOK snapshot table may be absent on a
+                            // pre-migration database; the BASIC import still wins.
+                        }
+                    }
                     return updated;
                 }
             }

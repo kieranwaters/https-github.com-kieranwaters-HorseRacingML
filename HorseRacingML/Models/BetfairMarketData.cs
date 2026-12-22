@@ -45,10 +45,43 @@ namespace HorseRacingML.Models
         public DateTime? MarketAnchorCapturedUtc { get; set; }
         public decimal? PreOffHigh { get; set; }
         public decimal? PreOffLow { get; set; }
+        public decimal? LastTradedT60 { get; set; }
+        public decimal? LastTradedT30 { get; set; }
+        public decimal? LastTradedT15 { get; set; }
+        public decimal? LastTradedT5 { get; set; }
         /// <summary>
         /// In-memory traded volume used to derive the market's total matched
         /// amount. It is not persisted per runner.
         /// </summary>
+        public decimal? TradedVolume { get; set; }
+        public decimal? ProjectedSp { get; set; }
+        public decimal? BestBackPrice { get; set; }
+        public decimal? BestBackSize { get; set; }
+        public decimal? BestLayPrice { get; set; }
+        public decimal? BestLaySize { get; set; }
+        /// <summary>
+        /// Time-aligned ADVANCED/PRO book observations used by the importer
+        /// to persist T-60/30/15/5 snapshots into MarketBookSnapshot.
+        /// </summary>
+        public List<BetfairRunnerBookSnapshot> BookSnapshots { get; } = new();
+    }
+
+    public sealed class BetfairRunnerBookSnapshot
+    {
+        public DateTime CapturedUtc { get; set; }
+        public decimal? BackPrice1 { get; set; }
+        public decimal? BackPrice2 { get; set; }
+        public decimal? BackPrice3 { get; set; }
+        public decimal? BackSize1 { get; set; }
+        public decimal? BackSize2 { get; set; }
+        public decimal? BackSize3 { get; set; }
+        public decimal? LayPrice1 { get; set; }
+        public decimal? LayPrice2 { get; set; }
+        public decimal? LayPrice3 { get; set; }
+        public decimal? LaySize1 { get; set; }
+        public decimal? LaySize2 { get; set; }
+        public decimal? LaySize3 { get; set; }
+        public decimal? LastTradedPrice { get; set; }
         public decimal? TradedVolume { get; set; }
         public decimal? ProjectedSp { get; set; }
     }

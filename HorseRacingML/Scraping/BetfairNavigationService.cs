@@ -35,6 +35,7 @@ namespace HorseRacingML.Scraping
         private readonly decimal _configuredBankroll;
         private decimal _bankroll;
         private readonly decimal? _maxKellyFraction;
+        private readonly decimal _kellyMultiplier;
         private readonly decimal _commissionRate;
         private readonly bool _allowAutomatedBetExecution;
         private readonly string _modelDirectory;
@@ -51,6 +52,7 @@ namespace HorseRacingML.Scraping
             _configuredBankroll = betting.Bankroll;
             _bankroll = _configuredBankroll;
             _maxKellyFraction = betting.MaxKellyFraction;
+            _kellyMultiplier = Math.Clamp(betting.KellyMultiplier, 0m, 1m);
             _commissionRate = Math.Clamp(betting.CommissionRate, 0m, 1m);
             _allowAutomatedBetExecution = betting.AllowAutomatedBetExecution;
             _modelDirectory = ModelArtifactStore.ResolveDirectory(training.ModelDirectory);
@@ -132,7 +134,8 @@ namespace HorseRacingML.Scraping
                 _commissionRate,
                 _modelDirectory,
                 bhaSnapshots,
-                preFilter);
+                preFilter,
+                _kellyMultiplier);
         }
 
         /// <summary>
@@ -759,6 +762,86 @@ namespace HorseRacingML.Scraping
             }
             finally
             {
+                _gate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Logs in if needed, opens the current horse-racing meetings/races in
+        /// tabs and leaves them open for the caller to scrape. Serialised with
+        /// the other navigation entry points.
+        /// </summary>
+        public async Task LoginAndOpenRaceTabsAsync(CancellationToken cancellationToken = default)
+        {
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await LoginCoreAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                await OpenHorseRaceMeetingsInNewTabsCoreAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        public void CloseRaceTabs(string? keepHandle = null)
+        {
+            _gate.Wait();
+            try
+            {
+                CloseAllTabsExcept(Driver, keepHandle ?? Driver.CurrentWindowHandle);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Logs in, opens today's race tabs and invokes <paramref name="action"/>
+        /// while holding the navigation gate. Race tabs are closed afterwards.
+        /// </summary>
+        public async Task<T> LoginOpenRaceTabsAndRunAsync<T>(
+            Func<IWebDriver, T> action,
+            CancellationToken cancellationToken = default)
+        {
+            if (action is null)
+            {
+                throw new ArgumentNullException(nameof(action));
+            }
+
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            string? baseHandle = null;
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await LoginCoreAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    baseHandle = Driver.CurrentWindowHandle;
+                }
+                catch
+                {
+                    baseHandle = null;
+                }
+                await OpenHorseRaceMeetingsInNewTabsCoreAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                return action(Driver);
+            }
+            finally
+            {
+                try
+                {
+                    CloseAllTabsExcept(Driver, baseHandle);
+                }
+                catch
+                {
+                    // Tab cleanup must not mask the capture result.
+                }
                 _gate.Release();
             }
         }

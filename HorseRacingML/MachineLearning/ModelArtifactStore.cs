@@ -79,18 +79,9 @@ namespace HorseRacingML.ML
                 WriteAtomic(fullPath, json);
             }
 
-            // Keep the conventional file name for older code paths and for
-            // operators who expect to find aiweights.json in the model folder.
-            WriteAtomic(Path.Combine(directory, LegacyFileName), json);
-            WriteAtomic(
-                Path.Combine(directory, NormalizationFileName),
-                JsonSerializer.Serialize(model.Normalization, SerializerOptions));
-            WriteAtomic(
-                Path.Combine(directory, StringMapsFileName),
-                JsonSerializer.Serialize(model.Metadata.StringMaps, SerializerOptions));
-
             if (activate)
             {
+                WriteLiveModelCopies(directory, json, model);
                 var pointer = new ActiveModelPointer
                 {
                     FileName = fileName,
@@ -119,6 +110,46 @@ namespace HorseRacingML.ML
 
             var directory = ResolveDirectory(configuredDirectory);
             Directory.CreateDirectory(directory);
+            var artifactPath = Path.IsPathRooted(fileName)
+                ? fileName
+                : Path.Combine(directory, fileName);
+            if (!File.Exists(artifactPath))
+            {
+                throw new InvalidOperationException(
+                    $"Cannot activate model artifact '{artifactPath}' because the file does not exist.");
+            }
+
+            string json;
+            TrainedModel? model;
+            try
+            {
+                json = File.ReadAllText(artifactPath);
+                model = JsonSerializer.Deserialize<TrainedModel>(json);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot activate model artifact '{artifactPath}' because it could not be read: {ex.Message}",
+                    ex);
+            }
+
+            if (model is null)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot activate model artifact '{artifactPath}' because it did not contain a model.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(sha256))
+            {
+                var actualSha = ComputeSha256(json);
+                if (!string.Equals(actualSha, sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot activate model artifact '{artifactPath}' because its SHA-256 hash does not match the expected hash.");
+                }
+            }
+
+            WriteLiveModelCopies(directory, json, model);
             var pointer = new ActiveModelPointer
             {
                 FileName = fileName,
@@ -134,35 +165,72 @@ namespace HorseRacingML.ML
         /// <summary>
         /// Resolves the active model: active pointer first, then conventional
         /// names, then the old bin/weights locations from earlier versions.
+        /// A present but broken active pointer fails loudly instead of silently
+        /// falling back to a compatibility file that may belong to an inactive
+        /// model.
         /// </summary>
         public static string? ResolveActivePath(string? configuredDirectory)
         {
             var directory = ResolveDirectory(configuredDirectory);
-            try
+            var pointerPath = Path.Combine(directory, ActiveFileName);
+            if (File.Exists(pointerPath))
             {
-                var pointerPath = Path.Combine(directory, ActiveFileName);
-                if (File.Exists(pointerPath))
+                ActiveModelPointer? pointer;
+                try
                 {
-                    var pointer = JsonSerializer.Deserialize<ActiveModelPointer>(File.ReadAllText(pointerPath));
-                    if (!string.IsNullOrWhiteSpace(pointer?.FileName))
+                    pointer = JsonSerializer.Deserialize<ActiveModelPointer>(File.ReadAllText(pointerPath));
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException(
+                        $"Active model pointer '{pointerPath}' could not be read: {ex.Message}",
+                        ex);
+                }
+
+                if (pointer is null || string.IsNullOrWhiteSpace(pointer.FileName))
+                {
+                    throw new InvalidOperationException(
+                        $"Active model pointer '{pointerPath}' is empty or invalid. Activate a valid model artifact.");
+                }
+
+                var candidate = Path.IsPathRooted(pointer.FileName)
+                    ? pointer.FileName
+                    : Path.Combine(directory, pointer.FileName);
+                if (!File.Exists(candidate))
+                {
+                    throw new InvalidOperationException(
+                        $"Active model pointer '{pointerPath}' references missing artifact '{candidate}'. Restore the artifact or activate another model.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(pointer.Sha256))
+                {
+                    string artifactJson;
+                    try
                     {
-                        var candidate = Path.Combine(directory, pointer.FileName);
-                        if (File.Exists(candidate))
-                        {
-                            return candidate;
-                        }
+                        artifactJson = File.ReadAllText(candidate);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new InvalidOperationException(
+                            $"Active model artifact '{candidate}' could not be read: {ex.Message}",
+                            ex);
+                    }
+
+                    var actualSha = ComputeSha256(artifactJson);
+                    if (!string.Equals(actualSha, pointer.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException(
+                            $"Active model artifact '{candidate}' no longer matches the active pointer SHA-256.");
                     }
                 }
 
-                var legacy = Path.Combine(directory, LegacyFileName);
-                if (File.Exists(legacy))
-                {
-                    return legacy;
-                }
+                return candidate;
             }
-            catch
+
+            var legacy = Path.Combine(directory, LegacyFileName);
+            if (File.Exists(legacy))
             {
-                // Fall through to the legacy search.
+                return legacy;
             }
 
             foreach (var candidate in EnumerateLegacyCandidates())
@@ -205,7 +273,7 @@ namespace HorseRacingML.ML
                 builder.Append('=');
                 builder.Append(metadata.FeatureDimensions.TryGetValue(key, out var dim) ? dim : 0);
                 builder.Append(';');
-                if (metadata.StringMaps.TryGetValue(key, out var map))
+                if (metadata.StringMaps is not null && metadata.StringMaps.TryGetValue(key, out var map))
                 {
                     foreach (var entry in map.OrderBy(pair => pair.Key, StringComparer.Ordinal))
                     {
@@ -226,6 +294,22 @@ namespace HorseRacingML.ML
         {
             var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(value));
             return Convert.ToHexString(bytes).ToLowerInvariant();
+        }
+
+        private static void WriteLiveModelCopies(string directory, string json, TrainedModel model)
+        {
+            // Keep conventional files for older code paths and operators who
+            // expect aiweights.json in the model folder. Only an activated
+            // model is allowed to update them.
+            WriteAtomic(Path.Combine(directory, LegacyFileName), json);
+            WriteAtomic(
+                Path.Combine(directory, NormalizationFileName),
+                JsonSerializer.Serialize(model.Normalization, SerializerOptions));
+            WriteAtomic(
+                Path.Combine(directory, StringMapsFileName),
+                JsonSerializer.Serialize(
+                    model.Metadata?.StringMaps ?? new Dictionary<string, Dictionary<string, int>>(),
+                    SerializerOptions));
         }
 
         private static void WriteAtomic(string path, string contents)

@@ -21,7 +21,8 @@ namespace HorseRacingML.Tests
             var configuration = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;"
+                    ["ConnectionStrings:HorseRacingDb"] = "Server=(local);Database=HorseRacingMLTest;Trusted_Connection=True;",
+                    ["Training:FeatureBlocks"] = FeatureBlockNames.Format(FeatureBlocks.Default | FeatureBlocks.FormContext)
                 })
                 .Build();
             var trainer = new HyperparameterTrainer(configuration);

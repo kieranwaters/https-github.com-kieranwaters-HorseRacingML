@@ -11,7 +11,7 @@ namespace HorseRacingML.Services
     {
         public static decimal CalculateAiDecimalOdds(double aiProbability)
         {
-            if (aiProbability <= 0)
+            if (!double.IsFinite(aiProbability) || aiProbability <= 0 || aiProbability > 1)
             {
                 return 0m;
             }
@@ -42,9 +42,17 @@ namespace HorseRacingML.Services
             return 1m + (decimalOdds - 1m) * (1m - rate);
         }
 
-        public static decimal CalculateKellyFraction(double probability, double decimalOdds, decimal? maxFraction = null)
+        public static decimal CalculateKellyFraction(
+            double probability,
+            double decimalOdds,
+            decimal? maxFraction = null,
+            decimal fractionMultiplier = 1m)
         {
-            if (probability <= 0 || probability >= 1 || decimalOdds <= 1)
+            if (!double.IsFinite(probability) ||
+                !double.IsFinite(decimalOdds) ||
+                probability <= 0 ||
+                probability >= 1 ||
+                decimalOdds <= 1)
             {
                 return 0m;
             }
@@ -68,6 +76,13 @@ namespace HorseRacingML.Services
             {
                 result = 0m;
             }
+
+            // Fractional Kelly: with parameter uncertainty (estimated rather
+            // than known probabilities) full Kelly overbets. Apply the
+            // multiplier before the hard bankroll cap so the cap remains the
+            // final safety limit.
+            var multiplier = Math.Clamp(fractionMultiplier, 0m, 1m);
+            result *= multiplier;
 
             if (maxFraction.HasValue && result > maxFraction.Value)
             {

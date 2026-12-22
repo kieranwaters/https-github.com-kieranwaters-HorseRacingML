@@ -108,6 +108,22 @@ builder.Services.AddSingleton(_ => new BhaRacecardRepository(connectionString));
 builder.Services.AddSingleton<BhaRacecardIngestionService>();
 builder.Services.AddHostedService<BhaRacecardSnapshotScheduler>();
 
+// Irish racecards, official going and IHRB ground reports. The scheduler is
+// controlled by HriRacecardCapture:Enabled and writes into the same snapshot
+// tables as the BHA feed with Source='HRI'/'IHRB'.
+builder.Services.AddSingleton(_ => new HriRacecardClient(builder.Configuration));
+builder.Services.AddSingleton<HriRacecardIngestionService>();
+builder.Services.AddHostedService<HriRacecardSnapshotScheduler>();
+
+// Multi-bookmaker odds panel + Timeform ratings snapshots (Sporting Life
+// racecards) and ordered Betfair book/liquidity snapshots.
+builder.Services.AddSingleton(_ => new MarketDataRepository(connectionString));
+builder.Services.AddSingleton(_ => new SportingLifeRacecardClient(builder.Configuration));
+builder.Services.AddSingleton<OddsPanelIngestionService>();
+builder.Services.AddHostedService<OddsPanelSnapshotScheduler>();
+builder.Services.AddSingleton<BetfairBookCaptureService>();
+builder.Services.AddHostedService<BetfairBookCaptureScheduler>();
+
 // Background job pipeline. Jobs run outside the HTTP request path and are
 // protected against duplicate concurrent submissions by kind.
 builder.Services.AddSingleton<BackgroundJobStore>();
@@ -151,10 +167,20 @@ builder.Services.AddSingleton<ICliCommand, BackfillSectionalsCommand>();
 builder.Services.AddSingleton<ICliCommand, BackfillAtrSectionalsCommand>();
 builder.Services.AddSingleton<ICliCommand, SyncBhaRacecardsCommand>();
 builder.Services.AddSingleton<ICliCommand, BhaRacecardStatusCommand>();
+builder.Services.AddSingleton<ICliCommand, SyncHriRacecardsCommand>();
+builder.Services.AddSingleton<ICliCommand, SyncOddsPanelCommand>();
+builder.Services.AddSingleton<ICliCommand, ProbeBetfairBookCommand>();
+builder.Services.AddSingleton<ICliCommand, CaptureBetfairBooksCommand>();
+builder.Services.AddSingleton<ICliCommand, ProbeBetfairPlansCommand>();
+builder.Services.AddSingleton<ICliCommand, ImportExternalDataCommand>();
+builder.Services.AddSingleton<ICliCommand, BenchmarkStackerCommand>();
 builder.Services.AddSingleton<ICliCommand, WeatherStatusCommand>();
 builder.Services.AddSingleton<ICliCommand, WeatherBackfillCommand>();
 builder.Services.AddSingleton<ICliCommand, EvaluateEnsembleCombinationCommand>();
 builder.Services.AddSingleton<ICliCommand, ApplyFieldCalibrationCommand>();
+builder.Services.AddSingleton<ICliCommand, ApplyRankBucketCalibrationCommand>();
+builder.Services.AddSingleton<ICliCommand, ApplyModelRankBucketCalibrationCommand>();
+builder.Services.AddSingleton<ICliCommand, ApplyMarketCalibrationCommand>();
 builder.Services.AddSingleton<ICliCommand, ApplySimulatorCalibrationCommand>();
 builder.Services.AddSingleton<ICliCommand, BenchmarkCalibrationCommand>();
 builder.Services.AddSingleton<ICliCommand, BenchmarkSeedCalibrationCommand>();

@@ -27,6 +27,8 @@ namespace HorseRacingML.Services
         private readonly int _lookbackDays;
         private readonly int _pastDays;
         private readonly int _forecastDays;
+        private readonly bool _useForecastArchive;
+        private readonly DateTime _forecastArchiveFrom;
 
         public WeatherBackfillService(
             WeatherRepository repository,
@@ -39,6 +41,9 @@ namespace HorseRacingML.Services
             _lookbackDays = Math.Clamp(configuration.GetValue<int?>("Weather:LookbackDays") ?? 20, 15, 30);
             _pastDays = Math.Clamp(configuration.GetValue<int?>("Weather:PastDays") ?? 14, 1, 92);
             _forecastDays = Math.Clamp(configuration.GetValue<int?>("Weather:ForecastDays") ?? 16, 2, 16);
+            _useForecastArchive = configuration.GetValue<bool?>("Weather:UseForecastArchive") ?? true;
+            _forecastArchiveFrom = (configuration.GetValue<DateTime?>("Weather:ForecastArchiveFrom")
+                ?? new DateTime(2022, 1, 1)).Date;
         }
 
         /// <summary>
@@ -114,7 +119,8 @@ namespace HorseRacingML.Services
             int? maxCourses = null,
             Action<string>? log = null,
             CancellationToken cancellationToken = default,
-            WeatherBackfillMode mode = WeatherBackfillMode.Normal)
+            WeatherBackfillMode mode = WeatherBackfillMode.Normal,
+            int? courseOffset = null)
         {
             var summary = new WeatherBackfillSummary();
             var today = DateTime.Today;
@@ -127,10 +133,12 @@ namespace HorseRacingML.Services
 
             summary.CoursesLocated = ApplyCourseLocations(log, cancellationToken);
 
-            var courses = _repository.GetCourses()
+            var allCourses = _repository.GetCourses()
                 .Where(course => course.Latitude.HasValue && course.Longitude.HasValue)
                 .OrderBy(course => course.CourseId)
                 .ToList();
+            int skip = Math.Max(0, courseOffset ?? 0);
+            var courses = allCourses.Skip(skip).ToList();
 
             if (maxCourses.HasValue && maxCourses.Value > 0)
             {
@@ -366,7 +374,7 @@ namespace HorseRacingML.Services
                             daysSinceLastMeeting,
                             dayMap,
                             includeRaceDayRain: false,
-                            source: weather.Any(day => day.Source == "archive") ? "archive" : "forecast",
+                            source: ResolveWeatherSource(weather),
                             rainNormal14d: rainNormal14d,
                             soilMoistureNormal: soilMoistureNormal);
 
@@ -412,7 +420,7 @@ namespace HorseRacingML.Services
         /// expanded Open-Meteo variable list was requested. Used to make refresh
         /// runs resumable after a rate-limit stop.
         /// </summary>
-        private static bool HasExtendedWeather(
+        private bool HasExtendedWeather(
             IReadOnlyList<CourseWeatherDay> days,
             DateTime startDate,
             DateTime endDate)
@@ -425,7 +433,57 @@ namespace HorseRacingML.Services
             var expectedDays = Math.Max(1, (endDate.Date - startDate.Date).Days + 1);
             var requiredDays = Math.Max(14, (int)Math.Ceiling(expectedDays * 0.9));
             var withWindDirection = days.Count(day => day.WindDirectionDominant.HasValue);
-            return withWindDirection >= requiredDays;
+            var withHumidity = days.Count(day => day.RelativeHumidityMean.HasValue);
+            var withSoil = days.Count(day => day.SoilMoisture0To7.HasValue || day.SoilMoisture0To28.HasValue);
+            if (withWindDirection < requiredDays ||
+                withHumidity < requiredDays ||
+                withSoil < requiredDays)
+            {
+                return false;
+            }
+
+            // Once a course-year has been upgraded to the archived operational
+            // forecast product it is complete; before the upgrade archive-only
+            // rows must be refreshed so training and live serving share the
+            // same weather source.
+            if (_useForecastArchive && endDate.Date >= _forecastArchiveFrom)
+            {
+                var archiveFrom = startDate.Date > _forecastArchiveFrom ? startDate.Date : _forecastArchiveFrom;
+                var archiveTo = endDate.Date < DateTime.Today.AddDays(-5)
+                    ? endDate.Date
+                    : DateTime.Today.AddDays(-5);
+                if (archiveTo >= archiveFrom)
+                {
+                    var forecastArchiveDays = days.Count(day =>
+                        day.WeatherDate.Date >= archiveFrom &&
+                        day.WeatherDate.Date <= archiveTo &&
+                        (string.Equals(day.Source, "forecast_archive", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(day.Source, "forecast", StringComparison.OrdinalIgnoreCase)));
+                    var archiveExpectedDays = Math.Max(1, (archiveTo - archiveFrom).Days + 1);
+                    var archiveRequiredDays = Math.Max(14, (int)Math.Ceiling(archiveExpectedDays * 0.9));
+                    if (forecastArchiveDays < archiveRequiredDays)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private static string ResolveWeatherSource(IReadOnlyList<CourseWeatherDay> weather)
+        {
+            if (weather.Any(day => string.Equals(day.Source, "archive", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "archive";
+            }
+
+            if (weather.Any(day => string.Equals(day.Source, "forecast_archive", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "forecast_archive";
+            }
+
+            return "forecast";
         }
 
         private async Task<IReadOnlyList<CourseWeatherDay>> FetchDailyAsync(
@@ -446,19 +504,82 @@ namespace HorseRacingML.Services
 
             if (startDate <= archiveEnd)
             {
-                var archive = await _client.GetArchiveAsync(
-                    course.CourseId,
-                    course.Latitude!.Value,
-                    course.Longitude!.Value,
-                    course.TimeZoneId,
-                    startDate,
-                    archiveEnd,
-                    cancellationToken).ConfigureAwait(false);
-                foreach (var day in archive)
+                var forecastArchiveStart = _useForecastArchive && startDate < _forecastArchiveFrom
+                    ? _forecastArchiveFrom
+                    : startDate;
+                var reanalysisEnd = forecastArchiveStart > startDate
+                    ? forecastArchiveStart.AddDays(-1)
+                    : startDate.AddDays(-1);
+
+                if (startDate <= reanalysisEnd)
                 {
-                    combined[day.WeatherDate.Date] = day;
+                    var reanalysisEndClamped = reanalysisEnd < archiveEnd ? reanalysisEnd : archiveEnd;
+                    var archive = await _client.GetArchiveAsync(
+                        course.CourseId,
+                        course.Latitude!.Value,
+                        course.Longitude!.Value,
+                        course.TimeZoneId,
+                        startDate,
+                        reanalysisEndClamped,
+                        cancellationToken).ConfigureAwait(false);
+                    foreach (var day in archive)
+                    {
+                        combined[day.WeatherDate.Date] = day;
+                    }
+                    log?.Invoke($"  {course.Name}: {archive.Count} reanalysis archive days {startDate:yyyy-MM-dd}..{reanalysisEndClamped:yyyy-MM-dd}.");
                 }
-                log?.Invoke($"  {course.Name}: {archive.Count} archive days {startDate:yyyy-MM-dd}..{archiveEnd:yyyy-MM-dd}.");
+
+                if (forecastArchiveStart <= archiveEnd)
+                {
+                    IReadOnlyList<CourseWeatherDay> forecastArchive = Array.Empty<CourseWeatherDay>();
+                    if (_useForecastArchive)
+                    {
+                        try
+                        {
+                            forecastArchive = await _client.GetForecastArchiveAsync(
+                                course.CourseId,
+                                course.Latitude!.Value,
+                                course.Longitude!.Value,
+                                course.TimeZoneId,
+                                forecastArchiveStart,
+                                archiveEnd,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (WeatherRateLimitException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            log?.Invoke($"  {course.Name}: archived forecast fetch failed ({ex.Message}); falling back to reanalysis.");
+                        }
+                    }
+
+                    if (forecastArchive.Count > 0)
+                    {
+                        foreach (var day in forecastArchive)
+                        {
+                            combined[day.WeatherDate.Date] = day;
+                        }
+                        log?.Invoke($"  {course.Name}: {forecastArchive.Count} archived forecast days {forecastArchiveStart:yyyy-MM-dd}..{archiveEnd:yyyy-MM-dd}.");
+                    }
+                    else
+                    {
+                        var archive = await _client.GetArchiveAsync(
+                            course.CourseId,
+                            course.Latitude!.Value,
+                            course.Longitude!.Value,
+                            course.TimeZoneId,
+                            forecastArchiveStart,
+                            archiveEnd,
+                            cancellationToken).ConfigureAwait(false);
+                        foreach (var day in archive)
+                        {
+                            combined[day.WeatherDate.Date] = day;
+                        }
+                        log?.Invoke($"  {course.Name}: {archive.Count} reanalysis archive days {forecastArchiveStart:yyyy-MM-dd}..{archiveEnd:yyyy-MM-dd}.");
+                    }
+                }
             }
 
             var forecastStart = startDate > today.AddDays(-_pastDays) ? startDate : today.AddDays(-_pastDays);

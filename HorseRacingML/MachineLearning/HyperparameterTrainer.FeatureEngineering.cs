@@ -1,5 +1,6 @@
 using Dapper;
 using HorseRacingML.Models;
+using HorseRacingML.Scraping;
 using HorseRacingML.Services;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
@@ -102,7 +103,8 @@ namespace HorseRacingML.ML
             float SectionalLast3FSeconds,
             float SectionalEarlyPositionNorm,
             float SectionalClosingPositionNorm,
-            float SectionalPaceStyle);
+            float SectionalPaceStyle,
+            float? PerformanceRating);
 
         // FeatureEngineeringState lives in HyperparameterTrainer.FeatureEngineeringState.cs
 
@@ -234,6 +236,126 @@ namespace HorseRacingML.ML
         {
             probability = Math.Clamp(probability, 1e-6f, 1f - 1e-6f);
             return MathF.Log(probability / (1f - probability));
+        }
+
+        internal const float NeutralPerformanceRating = 0.5f;
+
+        /// <summary>
+        /// Builds a 0..1 trip/context-adjusted performance figure for one
+        /// completed run. The score starts from the field-normalised finish
+        /// position and adjusts for beaten margin (distance-normalised),
+        /// closing sectional speed/position, trouble and pace shape, class,
+        /// extreme going, weight carried versus the field and draw bias.
+        /// Non-finishers return null so falls/unseated runs do not masquerade
+        /// as catastrophic performances; their non-finish rate remains covered
+        /// by the existing FormContext/Trouble blocks.
+        /// </summary>
+        internal static float? ComputeTripAdjustedPerformanceRating(
+            short? finish,
+            int runnerCount,
+            float normFinish,
+            float beatenLengths,
+            bool beatenLengthsKnown,
+            float distanceYards,
+            bool hasSectional,
+            float sectionalLast3FPercentile,
+            float sectionalFinishSpeedPct,
+            float sectionalClosingPositionNorm,
+            bool troubleInRunning,
+            bool jumpError,
+            bool slowStart,
+            bool keen,
+            EarlyPosition earlyPosition,
+            bool heldUp,
+            bool contestedRacePace,
+            int? goingOrdinal,
+            int classVal,
+            bool weightMissing,
+            float weightDiffFromMean,
+            bool drawMissing,
+            float drawBias)
+        {
+            if (!finish.HasValue || finish.Value <= 0 || runnerCount < 2)
+            {
+                return null;
+            }
+
+            float rating = normFinish;
+
+            if (beatenLengthsKnown && finish.Value > 1 && beatenLengths > 0f)
+            {
+                float furlongs = Math.Max(1f, distanceYards / YardsPerFurlong);
+                float lengthsPerFurlong = beatenLengths / furlongs;
+                rating -= Math.Min(0.15f, lengthsPerFurlong * 0.04f);
+            }
+
+            if (hasSectional)
+            {
+                rating += (Math.Clamp(sectionalLast3FPercentile, 0f, 1f) - 0.5f) * 0.12f;
+                if (sectionalFinishSpeedPct > 0f)
+                {
+                    rating += Math.Clamp((sectionalFinishSpeedPct - 100f) / 20f, -1f, 1f) * 0.03f;
+                }
+                rating += (Math.Clamp(sectionalClosingPositionNorm, 0f, 1f) - 0.5f) * 0.04f;
+            }
+
+            if (troubleInRunning)
+            {
+                rating += finish.Value > 1 && finish.Value <= 3 ? 0.06f : 0.03f;
+            }
+            if (jumpError)
+            {
+                rating += 0.025f;
+            }
+            if (slowStart && finish.Value <= 3)
+            {
+                rating += 0.015f;
+            }
+            if (keen)
+            {
+                rating -= 0.015f;
+            }
+
+            bool frontStyle = earlyPosition == EarlyPosition.Led ||
+                              earlyPosition == EarlyPosition.Pressed;
+            bool heldUpOrRear = heldUp || earlyPosition == EarlyPosition.Rear;
+            if (finish.Value <= 3)
+            {
+                if (frontStyle && contestedRacePace)
+                {
+                    rating += 0.025f;
+                }
+                if (heldUpOrRear && !contestedRacePace)
+                {
+                    rating += 0.015f;
+                }
+            }
+            else if (frontStyle && contestedRacePace && finish.Value > runnerCount / 2f)
+            {
+                rating -= 0.015f;
+            }
+
+            if (goingOrdinal.HasValue)
+            {
+                rating -= Math.Min(0.024f, Math.Abs(goingOrdinal.Value - 2f) * 0.008f);
+            }
+
+            if (classVal > 0)
+            {
+                rating += Math.Clamp((3f - classVal) * 0.015f, -0.045f, 0.045f);
+            }
+
+            if (!weightMissing)
+            {
+                rating += Math.Clamp(weightDiffFromMean / 10f, -1.2f, 1.2f) * 0.02f;
+            }
+
+            if (!drawMissing)
+            {
+                rating += Math.Clamp(-drawBias * 0.25f, -0.03f, 0.03f);
+            }
+
+            return Math.Clamp(rating, 0f, 1f);
         }
 
 
@@ -394,7 +516,15 @@ namespace HorseRacingML.ML
             return @"OUTER APPLY (
                 SELECT TOP 1 rc0.*
                 FROM dbo.RacecardSnapshot rc0
-                WHERE rc0.RaceId = r.RaceId
+                WHERE (rc0.RaceId = r.RaceId
+                       OR (rc0.RaceId IS NULL
+                           AND rc0.FixtureDate = r.RaceDate
+                           AND rc0.RaceTime IS NOT NULL
+                           AND r.ScheduledOff IS NOT NULL
+                           AND ABS(DATEDIFF(minute,
+                                 CAST(CAST(rc0.RaceTime AS DATETIME) AS DATETIME2(0)),
+                                 CAST(CAST(r.ScheduledOff AS DATETIME) AS DATETIME2(0)))) <= 5
+                           AND (rc0.CourseId = r.CourseId OR rc0.CourseName = c.Name)))
                   AND rc0.RaceTime IS NOT NULL
                   AND rc0.CapturedUtc < CAST(
                         CAST(
@@ -748,6 +878,10 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                 "BetfairPreOffHigh",
                 "BetfairPreOffLow",
                 "BetfairLastTradedPrice",
+                "BetfairLastTradedT60",
+                "BetfairLastTradedT30",
+                "BetfairLastTradedT15",
+                "BetfairLastTradedT5",
                 "MarketAnchorPrice",
                 "MarketAnchorCapturedUtc",
                 "BetfairProjectedSP",
@@ -832,7 +966,8 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                 bool includeIdentifiers,
                 DateTime? minimumRaceDate,
                 Action<PreparedRace> onIncludedRace,
-                bool requireMarketPrice = false)
+                bool requireMarketPrice = false,
+                bool fullFeatureSchema = false)
         {
             if (onIncludedRace is null)
                 throw new ArgumentNullException(nameof(onIncludedRace));
@@ -878,9 +1013,24 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
             string marketAnchorCapturedColumn = runnerColumns.Contains("MarketAnchorCapturedUtc")
                 ? "rr.MarketAnchorCapturedUtc AS MarketAnchorCapturedUtc"
                 : "CAST(NULL AS DATETIME2(0)) AS MarketAnchorCapturedUtc";
+            string betfairT60Column = runnerColumns.Contains("BetfairLastTradedT60")
+                ? "rr.BetfairLastTradedT60 AS BetfairLastTradedT60"
+                : "CAST(NULL AS DECIMAL(9,2)) AS BetfairLastTradedT60";
+            string betfairT30Column = runnerColumns.Contains("BetfairLastTradedT30")
+                ? "rr.BetfairLastTradedT30 AS BetfairLastTradedT30"
+                : "CAST(NULL AS DECIMAL(9,2)) AS BetfairLastTradedT30";
+            string betfairT15Column = runnerColumns.Contains("BetfairLastTradedT15")
+                ? "rr.BetfairLastTradedT15 AS BetfairLastTradedT15"
+                : "CAST(NULL AS DECIMAL(9,2)) AS BetfairLastTradedT15";
+            string betfairT5Column = runnerColumns.Contains("BetfairLastTradedT5")
+                ? "rr.BetfairLastTradedT5 AS BetfairLastTradedT5"
+                : "CAST(NULL AS DECIMAL(9,2)) AS BetfairLastTradedT5";
             string betfairProjectedSpColumn = runnerColumns.Contains("BetfairProjectedSP")
                 ? "rr.BetfairProjectedSP AS BetfairProjectedSP"
                 : "CAST(NULL AS DECIMAL(9,2)) AS BetfairProjectedSP";
+            string betfairMarketIdColumn = raceColumns.Contains("BetfairMarketId")
+                ? "r.BetfairMarketId AS BetfairMarketId"
+                : "CAST(NULL AS NVARCHAR(32)) AS BetfairMarketId";
             bool hasRaceWeather = TableExists(conn, "dbo.RaceWeather");
             string raceWeatherSelect = BuildRaceWeatherSelect(conn);
             string raceWeatherJoin = hasRaceWeather
@@ -931,7 +1081,8 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
             string pedigreeJoin = hasPedigree
                 ? "LEFT JOIN dbo.HorsePedigree hp ON hp.HorseId = rr.HorseId"
                 : string.Empty;
-            bool includeRacecardColumns = _featureBlocks.HasFlag(FeatureBlocks.Racecard);
+            bool includeRacecardColumns = fullFeatureSchema ||
+                                          _featureBlocks.HasFlag(FeatureBlocks.Racecard);
             string racecardSelect = includeRacecardColumns ? BuildRacecardSelect(conn) : RacecardNullSelect;
             string racecardJoins = includeRacecardColumns ? BuildRacecardJoins(conn) : string.Empty;
 
@@ -979,6 +1130,11 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                                    {marketAnchorPriceColumn},
                                    {marketAnchorCapturedColumn},
                                    {betfairProjectedSpColumn},
+                                   {betfairT60Column},
+                                   {betfairT30Column},
+                                   {betfairT15Column},
+                                   {betfairT5Column},
+                                   {betfairMarketIdColumn},
                                    rs.EarlyPosition,
                                    rs.HeldUp,
                                    rs.Keen,
@@ -1025,8 +1181,20 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                 };
             }
 
-            var overseasFormHistory = LoadOverseasFormHistory(conn);
-            var featureState = new FeatureEngineeringState(this, identifierKeys, overseasFormHistory);
+            var activeFeatures = fullFeatureSchema ? FeatureBlockNames.All : _featureBlocks;
+            var overseasFormHistory = activeFeatures.HasFlag(FeatureBlocks.OverseasForm)
+                ? LoadOverseasFormHistory(conn)
+                : null;
+            var externalMarketLookup = ExternalMarketFeatureLookup.Load(
+                conn,
+                activeFeatures,
+                minimumFixtureDate: minimumRaceDate);
+            var featureState = new FeatureEngineeringState(
+                this,
+                identifierKeys,
+                overseasFormHistory,
+                externalMarketLookup,
+                activeFeatures);
             // Feature values must be reproducible for a given Training:Seed.
             // The previous unseeded Random made tied ranks and within-race row
             // order depend on process timing.
@@ -1227,6 +1395,12 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
             lock (_liveStateLock)
             {
                 var featureState = GetOrCreateLiveFeatureState(conn, upcoming);
+                // Only fixtures around this race can match a live runner.
+                featureState.UpdateExternalLookup(ExternalMarketFeatureLookup.Load(
+                    conn,
+                    FeatureBlockNames.All,
+                    upcoming.RaceDate.Date.AddDays(-1),
+                    upcoming.RaceDate.Date.AddDays(1)));
                 featureState.ProcessRace(syntheticRows, includeRace: true, updateState: false);
             }
 
@@ -1263,6 +1437,17 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
         private FeatureEngineeringState BuildLiveFeatureState(SqlConnection conn, DateTime targetDate, TimeSpan? targetOff)
         {
             var raceColumns = PreparedDataset.LoadColumnNames(conn, "Race");
+            var runnerColumns = PreparedDataset.LoadColumnNames(conn, "RunnerResult");
+            // Market-adjusted connection skill needs the same prior-run
+            // opening/anchor prices as the historical feature pass; without
+            // these columns the live state replay would leave the features
+            // neutral even though training populated them.
+            string openingFractionColumn = runnerColumns.Contains("OpeningFraction")
+                ? "rr.OpeningFraction AS OpeningFraction"
+                : "CAST(NULL AS NVARCHAR(32)) AS OpeningFraction";
+            string marketAnchorPriceColumn = runnerColumns.Contains("MarketAnchorPrice")
+                ? "rr.MarketAnchorPrice AS MarketAnchorPrice"
+                : "CAST(NULL AS DECIMAL(9,2)) AS MarketAnchorPrice";
             string scheduledOffColumn = raceColumns.Contains("ScheduledOff")
                 ? "r.ScheduledOff AS ScheduledOff"
                 : "CAST(NULL AS time(0)) AS ScheduledOff";
@@ -1322,9 +1507,11 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
             string pedigreeJoin = hasPedigree
                 ? "LEFT JOIN dbo.HorsePedigree hp ON hp.HorseId = rr.HorseId"
                 : string.Empty;
-            bool includeRacecardColumns = _featureBlocks.HasFlag(FeatureBlocks.Racecard);
-            string racecardSelect = includeRacecardColumns ? BuildRacecardSelect(conn) : RacecardNullSelect;
-            string racecardJoins = includeRacecardColumns ? BuildRacecardJoins(conn) : string.Empty;
+            // The live builder always reads the full schema so a persisted
+            // model can be scored even when the current training config has
+            // disabled a block.
+            string racecardSelect = BuildRacecardSelect(conn);
+            string racecardJoins = BuildRacecardJoins(conn);
 
             var sql = $@"SELECT r.RaceId,
                                    r.CourseId,
@@ -1353,6 +1540,8 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                                    rr.DistanceBeatenText,
                                    rr.DistanceBeatenLengths,
                                    rr.SP_Decimal,
+                                   {openingFractionColumn},
+                                   {marketAnchorPriceColumn},
                                    rs.EarlyPosition,
                                    rs.HeldUp,
                                    rs.Keen,
@@ -1378,8 +1567,16 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                                    AND {scheduledOffExpression} < @TargetOff)
                             ORDER BY r.RaceDate, ScheduledOff, r.RaceId, rr.RunnerResultId";
 
+            // The live replay only advances rolling state (includeRace is
+            // false), so external snapshot features are never read here. They
+            // are loaded once for the upcoming race being scored.
             var overseasFormHistory = LoadOverseasFormHistory(conn);
-            var featureState = new FeatureEngineeringState(this, LiveIdentifierKeys, overseasFormHistory);
+            var featureState = new FeatureEngineeringState(
+                this,
+                LiveIdentifierKeys,
+                overseasFormHistory,
+                ExternalMarketFeatureLookup.Empty,
+                FeatureBlockNames.All);
             var currentRows = new List<Dictionary<string, object?>>();
             int? currentRaceId = null;
             foreach (var record in conn.Query(sql, new { TargetDate = targetDate.Date, TargetOff = targetOff }, commandTimeout: 6000, buffered: false))
@@ -1456,6 +1653,10 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                 upcoming,
                 courseTimeZoneId,
                 marketAnchorMinutes);
+            var scheduledOffUtc = ResolveMarketAnchorCutoffUtc(
+                upcoming,
+                courseTimeZoneId,
+                0);
 
             foreach (var flow in flows)
             {
@@ -1524,7 +1725,8 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                     ["MarketDecimalOdds"] = flow.BackPrice1,
                     ["LayPrice1"] = flow.LayPrice1,
                     ["LayPrice2"] = flow.LayPrice2,
-                    ["LayPrice3"] = flow.LayPrice3
+                    ["LayPrice3"] = flow.LayPrice3,
+                    ["BetfairMarketId"] = flow.MarketId
                 };
 
                 // Values that depend on historical lookups are populated below when data is available.
@@ -1600,7 +1802,12 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                     }
                 }
 
-                var priceRange = ResolveFlowPriceRange(conn, flow, anchorCutoffUtc, DateTime.UtcNow);
+                var priceRange = ResolveFlowPriceRange(
+                    conn,
+                    flow,
+                    anchorCutoffUtc,
+                    DateTime.UtcNow,
+                    scheduledOffUtc);
                 if (priceRange is not null)
                 {
                     if (priceRange.EarlyPrice.HasValue)
@@ -1624,12 +1831,169 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
                         row["MarketAnchorPrice"] = priceRange.AnchorPrice.Value;
                         row["MarketAnchorCapturedUtc"] = priceRange.AnchorCapturedUtc;
                     }
+                    if (priceRange.T60Price.HasValue)
+                    {
+                        row["BetfairLastTradedT60"] = priceRange.T60Price.Value;
+                    }
+                    if (priceRange.T30Price.HasValue)
+                    {
+                        row["BetfairLastTradedT30"] = priceRange.T30Price.Value;
+                    }
+                    if (priceRange.T15Price.HasValue)
+                    {
+                        row["BetfairLastTradedT15"] = priceRange.T15Price.Value;
+                    }
+                    if (priceRange.T5Price.HasValue)
+                    {
+                        row["BetfairLastTradedT5"] = priceRange.T5Price.Value;
+                    }
                 }
 
                 rows.Add(row);
             }
 
+            PopulateLiveRacecardColumns(conn, upcoming, courseTimeZoneId, rows);
             return rows;
+        }
+
+        /// <summary>
+        /// Matches the latest BHA/HRI racecard snapshot captured before the
+        /// upcoming scheduled off to each live synthetic runner row. The
+        /// existing Racecard feature writer then consumes the same raw columns
+        /// as the historical path and can replace previous-result fallbacks
+        /// with the exact declared card.
+        /// </summary>
+        private static void PopulateLiveRacecardColumns(
+            SqlConnection conn,
+            UpcomingRace upcoming,
+            string? courseTimeZoneId,
+            IReadOnlyList<Dictionary<string, object?>> rows)
+        {
+            if (rows.Count == 0 || !TableExists(conn, "dbo.RacecardSnapshot") || !upcoming.ScheduledOff.HasValue)
+            {
+                return;
+            }
+
+            DateTime? offUtc = ResolveMarketAnchorCutoffUtc(upcoming, courseTimeZoneId, 0);
+            if (!offUtc.HasValue)
+            {
+                return;
+            }
+
+            IReadOnlyList<RacecardSnapshot> candidates;
+            try
+            {
+                candidates = conn.Query<RacecardSnapshot>(
+                    @"SELECT RacecardSnapshotId, FixtureYear, FixtureId, SourceRaceId, DivisionSequence,
+                             RaceId, CourseId, CourseName, FixtureDate, RaceTime, RaceName, RaceType,
+                             Surface, RaceClass, AgeLimit, DistanceYards, DistanceText,
+                             DistanceChangeYards, DistanceChangeText, GoingText, TrackConditionText,
+                             TrackGoingStick, TrackGoingStickUpdatedAt, PrizeAmount, PrizeCurrency,
+                             CapturedUtc, LastObservedUtc, Source, ContentHash
+                      FROM dbo.RacecardSnapshot
+                      WHERE FixtureDate = @Date
+                        AND CapturedUtc < @OffUtc
+                      ORDER BY CapturedUtc DESC, RacecardSnapshotId DESC",
+                    new { Date = upcoming.RaceDate.Date, OffUtc = offUtc.Value }).ToList();
+            }
+            catch
+            {
+                return;
+            }
+
+            RacecardSnapshot? matched = null;
+            foreach (var candidate in candidates)
+            {
+                if (!candidate.RaceTime.HasValue)
+                {
+                    continue;
+                }
+                if (!string.IsNullOrWhiteSpace(upcoming.VenueName) &&
+                    !string.IsNullOrWhiteSpace(candidate.CourseName) &&
+                    !RacingTvDataParser.CourseNamesMatch(candidate.CourseName, upcoming.VenueName))
+                {
+                    continue;
+                }
+                double minutes = Math.Abs((candidate.RaceTime.Value - upcoming.ScheduledOff.Value).TotalMinutes);
+                if (minutes > 10)
+                {
+                    continue;
+                }
+                matched = candidate;
+                break;
+            }
+            if (matched is null)
+            {
+                return;
+            }
+
+            IReadOnlyList<RacecardRunnerSnapshot> runners;
+            try
+            {
+                runners = conn.Query<RacecardRunnerSnapshot>(
+                    @"SELECT RunnerSnapshotId, RacecardSnapshotId, SourceAnimalId, HorseId,
+                             SourceHorseName, HorseName, ClothNumber, Draw, Age, Sex,
+                             SourceTrainerId, TrainerId, TrainerName, SourceJockeyId, JockeyId,
+                             JockeyName, WeightLbs, WeightText, JockeyClaimLbs, PenaltyLbs,
+                             OfficialRating, HeadgearCode, HeadgearDescription, HeadgearAbbreviation,
+                             WindSurgeryFirstRun, IsReserve, ReserveNumber, RunnerStatus, EntryStatus,
+                             IsNonRunner, NonRunnerReason, NonRunnerDeclaredAt, IsCourseWinner,
+                             IsDistanceWinner
+                      FROM dbo.RacecardRunnerSnapshot
+                      WHERE RacecardSnapshotId = @Id;",
+                    new { Id = matched.RacecardSnapshotId }).ToList();
+            }
+            catch
+            {
+                return;
+            }
+
+            int activeRunnerCount = runners.Count(runner => !runner.IsNonRunner);
+            int nonRunnerCount = runners.Count(runner => runner.IsNonRunner);
+            foreach (var row in rows)
+            {
+                string horseName = ExternalMarketFeatureLookup.RowString(row, "HorseName");
+                string normalizedHorse = RunnerMatcher.NormalizeHorseName(horseName);
+                RacecardRunnerSnapshot? runner = !string.IsNullOrWhiteSpace(normalizedHorse)
+                    ? runners.FirstOrDefault(item =>
+                        string.Equals(
+                            RunnerMatcher.NormalizeHorseName(item.SourceHorseName ?? item.HorseName),
+                            normalizedHorse,
+                            StringComparison.OrdinalIgnoreCase))
+                    : null;
+                if (runner is null &&
+                    row.TryGetValue("ClothNumber", out var clothRaw) &&
+                    clothRaw is not null &&
+                    int.TryParse(clothRaw.ToString(), out var cloth))
+                {
+                    runner = runners.FirstOrDefault(item => item.ClothNumber == cloth);
+                }
+
+                row["RacecardSnapshotId"] = matched.RacecardSnapshotId;
+                row["RacecardGoingStick"] = matched.TrackGoingStick;
+                row["RacecardTrackConditionText"] = matched.TrackConditionText;
+                row["RacecardDistanceChangeYards"] = matched.DistanceChangeYards;
+                row["RacecardSnapshotRunnerCount"] = activeRunnerCount;
+                row["RacecardNonRunnerCount"] = nonRunnerCount;
+                if (runner is not null)
+                {
+                    row["RacecardRunnerSnapshotId"] = runner.RunnerSnapshotId;
+                    row["RacecardWeightLbs"] = runner.WeightLbs;
+                    row["RacecardOfficialRating"] = runner.OfficialRating;
+                    row["RacecardDraw"] = runner.Draw;
+                    row["RacecardAge"] = runner.Age;
+                    row["RacecardTrainerId"] = runner.TrainerId;
+                    row["RacecardJockeyId"] = runner.JockeyId;
+                    row["RacecardTrainerName"] = runner.TrainerName;
+                    row["RacecardJockeyName"] = runner.JockeyName;
+                    row["RacecardJockeyClaimLbs"] = runner.JockeyClaimLbs;
+                    row["RacecardPenaltyLbs"] = runner.PenaltyLbs;
+                    row["RacecardWindSurgeryFirstRun"] = runner.WindSurgeryFirstRun;
+                    row["RacecardHeadgearDescription"] = runner.HeadgearDescription;
+                    row["RacecardHeadgearCode"] = runner.HeadgearCode;
+                    row["RacecardIsNonRunner"] = runner.IsNonRunner;
+                }
+            }
         }
 
         private sealed class LastRunInfo
@@ -1679,13 +2043,18 @@ ORDER BY HorseId, RaceDate, OverseasRunnerResultId";
             public decimal? AnchorPrice { get; set; }
             public DateTime? AnchorCapturedUtc { get; set; }
             public decimal? MarketPrice { get; set; }
+            public decimal? T60Price { get; set; }
+            public decimal? T30Price { get; set; }
+            public decimal? T15Price { get; set; }
+            public decimal? T5Price { get; set; }
         }
 
         internal static FlowPriceRange? ResolveFlowPriceRange(
             SqlConnection conn,
             RunnerFlow flow,
             DateTime? anchorCutoffUtc,
-            DateTime nowUtc)
+            DateTime nowUtc,
+            DateTime? scheduledOffUtc = null)
         {
             decimal? current = flow.BackPrice1 is > 1m ? flow.BackPrice1 : null;
             if (!TableExists(conn, "dbo.RunnerFlow"))
@@ -1749,7 +2118,43 @@ SELECT
         AND ((@SelectionId IS NOT NULL AND rf.SelectionId = @SelectionId)
              OR (@SelectionId IS NULL AND rf.HorseName = @HorseName))
         AND rf.BackPrice1 > 1
-      ORDER BY rf.CapturedUtc ASC, rf.RunnerFlowId ASC) AS EarliestPrice";
+      ORDER BY rf.CapturedUtc ASC, rf.RunnerFlowId ASC) AS EarliestPrice,
+    (SELECT TOP (1) rf.BackPrice1
+       FROM dbo.RunnerFlow rf
+      WHERE rf.MarketId = @MarketId
+        AND ((@SelectionId IS NOT NULL AND rf.SelectionId = @SelectionId)
+             OR (@SelectionId IS NULL AND rf.HorseName = @HorseName))
+        AND rf.BackPrice1 > 1
+        AND @ScheduledOffUtc IS NOT NULL
+        AND rf.CapturedUtc <= DATEADD(MINUTE, -60, @ScheduledOffUtc)
+      ORDER BY rf.CapturedUtc DESC, rf.RunnerFlowId DESC) AS T60Price,
+    (SELECT TOP (1) rf.BackPrice1
+       FROM dbo.RunnerFlow rf
+      WHERE rf.MarketId = @MarketId
+        AND ((@SelectionId IS NOT NULL AND rf.SelectionId = @SelectionId)
+             OR (@SelectionId IS NULL AND rf.HorseName = @HorseName))
+        AND rf.BackPrice1 > 1
+        AND @ScheduledOffUtc IS NOT NULL
+        AND rf.CapturedUtc <= DATEADD(MINUTE, -30, @ScheduledOffUtc)
+      ORDER BY rf.CapturedUtc DESC, rf.RunnerFlowId DESC) AS T30Price,
+    (SELECT TOP (1) rf.BackPrice1
+       FROM dbo.RunnerFlow rf
+      WHERE rf.MarketId = @MarketId
+        AND ((@SelectionId IS NOT NULL AND rf.SelectionId = @SelectionId)
+             OR (@SelectionId IS NULL AND rf.HorseName = @HorseName))
+        AND rf.BackPrice1 > 1
+        AND @ScheduledOffUtc IS NOT NULL
+        AND rf.CapturedUtc <= DATEADD(MINUTE, -15, @ScheduledOffUtc)
+      ORDER BY rf.CapturedUtc DESC, rf.RunnerFlowId DESC) AS T15Price,
+    (SELECT TOP (1) rf.BackPrice1
+       FROM dbo.RunnerFlow rf
+      WHERE rf.MarketId = @MarketId
+        AND ((@SelectionId IS NOT NULL AND rf.SelectionId = @SelectionId)
+             OR (@SelectionId IS NULL AND rf.HorseName = @HorseName))
+        AND rf.BackPrice1 > 1
+        AND @ScheduledOffUtc IS NOT NULL
+        AND rf.CapturedUtc <= DATEADD(MINUTE, -5, @ScheduledOffUtc)
+      ORDER BY rf.CapturedUtc DESC, rf.RunnerFlowId DESC) AS T5Price";
 
             var range = conn.QuerySingleOrDefault<FlowPriceRange>(
                 sql,
@@ -1758,7 +2163,8 @@ SELECT
                     MarketId = flow.MarketId,
                     SelectionId = flow.SelectionId,
                     HorseName = flow.HorseName,
-                    AnchorCutoffUtc = anchorCutoffUtc
+                    AnchorCutoffUtc = anchorCutoffUtc,
+                    ScheduledOffUtc = scheduledOffUtc
                 });
 
             decimal? storedAnchor = range?.AnchorPrice is > 1m ? range.AnchorPrice : null;
@@ -1798,7 +2204,11 @@ SELECT
                 EarliestPrice = earliest,
                 AnchorPrice = anchor,
                 AnchorCapturedUtc = anchorCaptured,
-                MarketPrice = marketPrice
+                MarketPrice = marketPrice,
+                T60Price = range?.T60Price is > 1m ? range.T60Price : null,
+                T30Price = range?.T30Price is > 1m ? range.T30Price : null,
+                T15Price = range?.T15Price is > 1m ? range.T15Price : null,
+                T5Price = range?.T5Price is > 1m ? range.T5Price : null
             };
         }
 

@@ -710,6 +710,7 @@ namespace HorseRacingML.Services
                 int totalRuns = parameters.Count * _seedCount;
                 MLParameter? bestModel = null;
                 HyperparameterTrainer.TrainingResult? bestResult = null;
+                ModelCandidate? bestCandidate = null;
                 MarketBlendParameters? bestBlend = null;
                 MarketBlendParameters? bestFairMarket = null;
                 var candidates = new List<ModelCandidate>();
@@ -891,17 +892,19 @@ namespace HorseRacingML.Services
                             continue;
                         }
 
-                        candidates.Add(new ModelCandidate
+                        var candidate = new ModelCandidate
                         {
                             Model = CloneParameter(model, model.Seed ?? _seed),
                             Result = result,
                             SelectionScore = selectionScore
-                        });
+                        };
+                        candidates.Add(candidate);
 
                         if (selectionScore < bestSelectionScore)
                         {
                             bestModel = CloneParameter(model, model.Seed ?? _seed);
                             bestResult = result;
+                            bestCandidate = candidate;
                             bestBlend = devBlend;
                             bestFairMarket = devFairMarketRaw is null
                                 ? null
@@ -955,9 +958,30 @@ namespace HorseRacingML.Services
                     }
 
                     HyperparameterTrainer.TrainingResult testResult;
+                    HyperparameterTrainer.TrainingResult? retrainedBestSingleton = null;
                     int ensembleMemberCount = 1;
                     ModelArtifact? ensembleArtifact = null;
                     RaceEvaluationMetrics? ensembleDevMetrics = null;
+
+                    HyperparameterTrainer.TrainingResult UseRetrainedBestSingleton()
+                    {
+                        var retrained = retrainedBestSingleton;
+                        if (retrained?.Model is not null)
+                        {
+                            var artifact = ModelArtifactStore.Save(
+                                retrained.Model,
+                                _trainer.ModelDirectory,
+                                activate: true);
+                            retrained.ModelArtifactFileName = artifact.FileName;
+                            retrained.ModelHash = artifact.Sha256;
+                            retrained.FeatureSchemaHash = artifact.FeatureSchemaHash;
+                            Console.WriteLine(
+                                $"[AI] Persisted and activated the already-retrained best singleton {artifact.FileName} without a second fit.");
+                            return HyperparameterTrainer.ApplyFinalProbabilityExponent(retrained);
+                        }
+
+                        return TrainSingleFinal();
+                    }
                     bool ensembleEligible =
                         _ensembleSize > 1 &&
                         candidates.Count > 0 &&
@@ -1023,6 +1047,17 @@ namespace HorseRacingML.Services
                             selected.Add(bestAddition);
                             currentEnsembleMetrics = bestAdditionMetrics;
                         }
+                        bool shouldRetrainEnsembleMembers =
+                            selected.Count > 1 ||
+                            _marketBlindEnsembleMembers > 0 ||
+                            _lightGbmEnsembleMember;
+                        if (!shouldRetrainEnsembleMembers)
+                        {
+                            LogProgress("[TrainAI] Only one candidate was selected and no extra ensemble member type is enabled; persisting a single model instead.");
+                            testResult = TrainSingleFinal();
+                        }
+                        else
+                        {
                         var memberResults = new List<HyperparameterTrainer.TrainingResult>();
                         var memberModels = new List<TrainedModel>();
                         var devMemberPredictions = selected
@@ -1035,6 +1070,7 @@ namespace HorseRacingML.Services
                             memberModel.Epochs = candidate.Result.BestEpoch.HasValue
                                 ? Math.Max(1, candidate.Result.BestEpoch.Value + 1)
                                 : Math.Max(1, candidate.Model.Epochs);
+                            bool isBestSingleton = ReferenceEquals(candidate, bestCandidate);
                             var memberResult = _trainer.Train(
                                 memberModel,
                                 0,
@@ -1050,6 +1086,13 @@ namespace HorseRacingML.Services
                             if (memberResult.Model is null)
                             {
                                 continue;
+                            }
+                            if (isBestSingleton)
+                            {
+                                // Keep the train+dev refit available so a
+                                // singleton fallback can persist it directly
+                                // instead of training the same model twice.
+                                retrainedBestSingleton = memberResult;
                             }
 
                             memberResults.Add(memberResult);
@@ -1310,7 +1353,7 @@ namespace HorseRacingML.Services
                         if (memberModels.Count < 2)
                         {
                             LogProgress("[TrainAI] Not enough members for a seed ensemble; persisting a single model instead.");
-                            testResult = TrainSingleFinal();
+                            testResult = UseRetrainedBestSingleton();
                         }
                         else
                         {
@@ -1345,7 +1388,7 @@ namespace HorseRacingML.Services
                                 LogProgress(
                                     $"[TrainAI] Ensemble dev race LL {ensembleDevMetrics.RaceLogLoss:F4} does not beat the best singleton {bestSingletonDevMetrics.RaceLogLoss:F4}; persisting the single model instead.");
                                 ensembleDevMetrics = null;
-                                testResult = TrainSingleFinal();
+                                testResult = UseRetrainedBestSingleton();
                             }
                             else
                             {
@@ -1462,6 +1505,7 @@ namespace HorseRacingML.Services
                             LogProgress(
                                 $"[TrainAI] Persisted a {ensembleMemberCount}-member seed ensemble ({_ensembleCombination} combination, artifact {ensembleArtifact.FileName}).");
                             }
+                        }
                         }
                     }
 

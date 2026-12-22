@@ -35,6 +35,9 @@ namespace HorseRacingML.Services
                 ? 0.10m
                 : betting.MaxKellyFraction ?? 1m;
             var maxKellyPercent = Math.Clamp(maxKellyFraction, 0m, 1m) * 100m;
+            var kellyMultiplier = betting is null
+                ? 0.25m
+                : Math.Clamp(betting.KellyMultiplier, 0m, 1m);
 
             return new SimulatorFilterRequest
             {
@@ -62,6 +65,7 @@ namespace HorseRacingML.Services
                 BetsPerRace = 1,
                 StakeMode = SimulatorStakeMode.BankrollPercent,
                 MaxKellyPercent = maxKellyPercent,
+                KellyMultiplier = kellyMultiplier,
                 FlatStake = 1m,
                 BankrollPercent = 1m,
                 MaxStakePercent = 10m,
@@ -103,6 +107,7 @@ namespace HorseRacingML.Services
                 : null;
             var maxStakePercent = Math.Clamp(filter.MaxStakePercent, 0m, 100m) / 100m;
             var maxDailyStakePercent = Math.Clamp(filter.MaxDailyStakePercent, 0m, 100m) / 100m;
+            var kellyMultiplier = Math.Clamp(filter.KellyMultiplier, 0m, 1m);
             var bankroll = Math.Max(0m, filter.StartingBankroll);
             var dayStaked = 0m;
 
@@ -112,7 +117,13 @@ namespace HorseRacingML.Services
                 EnrichRaceMetadata(race, snapshots);
                 foreach (var runner in race.Runners)
                 {
-                    ComputeRunnerMetrics(runner, bankroll, filter, commission, slippage, filter.PriceSource);
+                    if (runner.AiProbability.HasValue && !IsValidProbability(runner.AiProbability.Value))
+                    {
+                        runner.AiProbability = null;
+                        runner.AiDecimalOdds = null;
+                    }
+
+                    ComputeRunnerMetrics(runner, bankroll, filter, commission, slippage, filter.PriceSource, kellyMultiplier);
                 }
 
                 model.RecommendationRacesConsidered++;
@@ -125,7 +136,7 @@ namespace HorseRacingML.Services
                 model.RecommendationRacesPassedFilter++;
 
                 var probabilities = race.Runners
-                    .Where(r => r.AiProbability.HasValue && double.IsFinite(r.AiProbability.Value))
+                    .Where(r => IsValidProbability(r.AiProbability))
                     .Select(r => r.AiProbability!.Value)
                     .ToList();
                 if (probabilities.Count < 2 ||
@@ -138,7 +149,8 @@ namespace HorseRacingML.Services
                 var candidates = new List<Candidate>();
                 foreach (var runner in race.Runners)
                 {
-                    if (!runner.AiProbability.HasValue || !runner.DecimalOddsForFilter().HasValue)
+                    if (!IsValidProbability(runner.AiProbability) ||
+                        !runner.DecimalOddsForFilter().HasValue)
                     {
                         continue;
                     }
@@ -158,7 +170,7 @@ namespace HorseRacingML.Services
                         continue;
                     }
 
-                    var probability = Math.Clamp(runner.AiProbability.Value, 1e-9d, 1d - 1e-9d);
+                    var probability = runner.AiProbability!.Value;
                     var marketProbability = 1d / (double)effectiveOdds;
                     var differential = probability - marketProbability;
                     var edge = probability * (double)effectiveOdds - 1d;
@@ -194,7 +206,7 @@ namespace HorseRacingML.Services
                 model.RecommendationRacesWithCandidate++;
                 var betsToPlace = Math.Clamp(filter.BetsPerRace, 1, 10);
                 var maxKelly = Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m);
-                var ordered = OrderCandidates(candidates, filter.SelectionStrategy, maxKelly).Take(betsToPlace);
+                var ordered = OrderCandidates(candidates, filter.SelectionStrategy, maxKelly, kellyMultiplier).Take(betsToPlace);
                 var placedInRace = 0;
                 foreach (var candidate in ordered)
                 {
@@ -204,7 +216,7 @@ namespace HorseRacingML.Services
                         break;
                     }
 
-                    var stake = CalculateStake(bankroll, candidate, filter);
+                    var stake = CalculateStake(bankroll, candidate, filter, kellyMultiplier);
                     if (stake <= 0m)
                     {
                         continue;
@@ -487,20 +499,15 @@ namespace HorseRacingML.Services
             SimulatorFilterRequest filter,
             decimal commission,
             decimal slippage,
-            SimulatorPriceSource priceSource)
+            SimulatorPriceSource priceSource,
+            decimal kellyMultiplier)
         {
             var price = ResolvePrice(runner, priceSource);
-            runner.Edge = null;
             runner.IsRecommended = false;
             runner.RecommendedStake = null;
-            runner.KellyFraction = null;
-            runner.SuggestedStake = null;
+            ClearDerivedMetrics(runner);
             if (!price.HasValue || price.Value <= 1m)
             {
-                runner.EffectiveMarketDecimalOdds = null;
-                runner.CommissionRate = null;
-                runner.MarketProbability = null;
-                runner.Differential = null;
                 return;
             }
 
@@ -522,15 +529,17 @@ namespace HorseRacingML.Services
             runner.EffectiveMarketDecimalOdds = effective;
             runner.CommissionRate = commission;
             runner.MarketProbability = 1d / (double)effective;
-            if (runner.AiProbability.HasValue)
+            if (IsValidProbability(runner.AiProbability))
             {
-                runner.Differential = runner.AiProbability.Value - runner.MarketProbability.Value;
-                runner.Edge = runner.AiProbability.Value * (double)effective - 1d;
+                var probability = runner.AiProbability!.Value;
+                runner.Differential = probability - runner.MarketProbability.Value;
+                runner.Edge = probability * (double)effective - 1d;
                 var maxKelly = Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m);
                 var kelly = BettingMath.CalculateKellyFraction(
-                    runner.AiProbability.Value,
+                    probability,
                     (double)effective,
-                    maxKelly);
+                    maxKelly,
+                    kellyMultiplier);
                 runner.KellyFraction = kelly;
                 if (kelly > 0m && bankroll > 0m)
                 {
@@ -555,6 +564,23 @@ namespace HorseRacingML.Services
                 runner.Differential = null;
             }
         }
+
+        private static void ClearDerivedMetrics(RunnerDayReport runner)
+        {
+            runner.EffectiveMarketDecimalOdds = null;
+            runner.CommissionRate = null;
+            runner.MarketProbability = null;
+            runner.Differential = null;
+            runner.Edge = null;
+            runner.KellyFraction = null;
+            runner.SuggestedStake = null;
+        }
+
+        private static bool IsValidProbability(double? probability) =>
+            probability.HasValue &&
+            double.IsFinite(probability.Value) &&
+            probability.Value > 0d &&
+            probability.Value <= 1d;
 
         private static decimal? ResolvePrice(RunnerDayReport runner, SimulatorPriceSource priceSource)
         {
@@ -674,7 +700,8 @@ namespace HorseRacingML.Services
         private static IEnumerable<Candidate> OrderCandidates(
             IEnumerable<Candidate> candidates,
             SimulatorSelectionStrategy strategy,
-            decimal maxKelly)
+            decimal maxKelly,
+            decimal kellyMultiplier)
         {
             return strategy switch
             {
@@ -685,7 +712,8 @@ namespace HorseRacingML.Services
                     .OrderByDescending(c => BettingMath.CalculateKellyFraction(
                         c.Probability,
                         (double)c.EffectiveDecimalOdds,
-                        maxKelly))
+                        maxKelly,
+                        kellyMultiplier))
                     .ThenByDescending(c => c.Edge),
                 SimulatorSelectionStrategy.ShortestPrice or SimulatorSelectionStrategy.MarketFavourite =>
                     candidates
@@ -700,7 +728,11 @@ namespace HorseRacingML.Services
             };
         }
 
-        private static decimal CalculateStake(decimal bankroll, Candidate candidate, SimulatorFilterRequest filter)
+        private static decimal CalculateStake(
+            decimal bankroll,
+            Candidate candidate,
+            SimulatorFilterRequest filter,
+            decimal kellyMultiplier)
         {
             if (bankroll <= 0m)
             {
@@ -717,7 +749,8 @@ namespace HorseRacingML.Services
                     BettingMath.CalculateKellyFraction(
                         candidate.Probability,
                         (double)candidate.EffectiveDecimalOdds,
-                        Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m)))
+                        Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m),
+                        kellyMultiplier))
             };
             return stake <= 0m ? 0m : Math.Min(stake, bankroll);
         }

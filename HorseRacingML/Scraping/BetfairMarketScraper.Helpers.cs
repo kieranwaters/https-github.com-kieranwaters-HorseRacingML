@@ -488,7 +488,10 @@ namespace HorseRacingML.Scraping
             // Degenerate/near-uniform model output abstains rather than
             // fabricating a distribution from the market.
             var valid = flows
-                .Where(f => f.AiOdds.HasValue && double.IsFinite(f.AiOdds.Value) && f.AiOdds.Value > 0)
+                .Where(f => f.AiOdds.HasValue &&
+                            double.IsFinite(f.AiOdds.Value) &&
+                            f.AiOdds.Value > 0 &&
+                            f.AiOdds.Value <= 1)
                 .ToList();
             var totalRunners = flows.Count;
             var missingCount = totalRunners - valid.Count;
@@ -520,7 +523,10 @@ namespace HorseRacingML.Scraping
                 }
 
                 valid = flows
-                    .Where(f => f.AiOdds.HasValue && double.IsFinite(f.AiOdds.Value) && f.AiOdds.Value > 0)
+                    .Where(f => f.AiOdds.HasValue &&
+                                double.IsFinite(f.AiOdds.Value) &&
+                                f.AiOdds.Value > 0 &&
+                                f.AiOdds.Value <= 1)
                     .ToList();
                 missingCount = flows.Count - valid.Count;
                 if (valid.Count == 0 || missingCount > 0)
@@ -528,15 +534,6 @@ namespace HorseRacingML.Scraping
                     Console.WriteLine("\t\tAbstaining: legacy fallback did not produce a complete field.");
                     return false;
                 }
-
-                minValue = valid.Min(f => f.AiOdds!.Value);
-                maxValue = valid.Max(f => f.AiOdds!.Value);
-            }
-
-            if (maxValue - minValue < minimumSpread)
-            {
-                Console.WriteLine($"\t\tAI probability spread {maxValue - minValue:0.####} is too small to rank runners; abstaining rather than turning a near-uniform vector into longshot bets.");
-                return false;
             }
 
             var sum = valid.Sum(f => f.AiOdds!.Value);
@@ -548,9 +545,31 @@ namespace HorseRacingML.Scraping
                 return false;
             }
 
-            foreach (var flow in valid)
+            // Near-uniform detection must use normalized probabilities: raw
+            // legacy sigmoid scale would otherwise reject confident vectors
+            // that normalize sharply and accept flat vectors whose raw values
+            // happened to be large.
+            var normalized = new double[valid.Count];
+            var normalizedMin = double.PositiveInfinity;
+            var normalizedMax = double.NegativeInfinity;
+            for (int i = 0; i < valid.Count; i++)
             {
-                flow.AiOdds = Math.Max(flow.AiOdds!.Value / sum, 0);
+                var value = Math.Max(valid[i].AiOdds!.Value / sum, 0);
+                normalized[i] = value;
+                if (value < normalizedMin) normalizedMin = value;
+                if (value > normalizedMax) normalizedMax = value;
+            }
+
+            var normalizedSpread = normalizedMax - normalizedMin;
+            if (normalizedSpread < minimumSpread)
+            {
+                Console.WriteLine($"\t\tNormalized AI probability spread {normalizedSpread:0.####} is too small to rank runners; abstaining rather than turning a near-uniform vector into longshot bets.");
+                return false;
+            }
+
+            for (int i = 0; i < valid.Count; i++)
+            {
+                valid[i].AiOdds = normalized[i];
             }
 
             var normalizedSum = valid.Sum(f => f.AiOdds!.Value);
@@ -566,7 +585,10 @@ namespace HorseRacingML.Scraping
 
             const double tolerance = 1e-8;
             var legacyProbabilities = flows
-                .Where(f => f.LegacyProbability.HasValue && double.IsFinite(f.LegacyProbability.Value) && f.LegacyProbability.Value > 0)
+                .Where(f => f.LegacyProbability.HasValue &&
+                            double.IsFinite(f.LegacyProbability.Value) &&
+                            f.LegacyProbability.Value > 0 &&
+                            f.LegacyProbability.Value <= 1)
                 .Select(f => f.LegacyProbability!.Value)
                 .ToList();
 
@@ -584,7 +606,10 @@ namespace HorseRacingML.Scraping
 
             foreach (var flow in flows)
             {
-                if (flow.LegacyProbability.HasValue && double.IsFinite(flow.LegacyProbability.Value) && flow.LegacyProbability.Value > 0)
+                if (flow.LegacyProbability.HasValue &&
+                    double.IsFinite(flow.LegacyProbability.Value) &&
+                    flow.LegacyProbability.Value > 0 &&
+                    flow.LegacyProbability.Value <= 1)
                 {
                     flow.AiOdds = flow.LegacyProbability.Value;
                 }

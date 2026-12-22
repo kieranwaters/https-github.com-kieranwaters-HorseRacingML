@@ -88,6 +88,130 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void Apply_RejectsOutOfRangeProbabilitiesWithoutThrowing()
+        {
+            var race = new RaceDayReport
+            {
+                MarketId = "1.300",
+                RaceTitle = "15:00 Kempton",
+                VenueName = "Kempton",
+                RaceDate = new DateTime(2026, 12, 16),
+                OffTime = new TimeSpan(15, 0, 0),
+                RaceType = "Flat",
+                Class = 4,
+                DistanceYards = 1540,
+                Runners = new List<RunnerDayReport>
+                {
+                    new()
+                    {
+                        HorseName = "Too High",
+                        MarketDecimalOdds = 3m,
+                        AiProbability = 1.2,
+                        AiDecimalOdds = 0.8333m
+                    },
+                    new()
+                    {
+                        HorseName = "NaN",
+                        MarketDecimalOdds = 4m,
+                        AiProbability = double.NaN
+                    },
+                    new()
+                    {
+                        HorseName = "Value",
+                        MarketDecimalOdds = 3m,
+                        AiProbability = 0.5,
+                        AiDecimalOdds = 2m
+                    },
+                    new()
+                    {
+                        HorseName = "Other",
+                        MarketDecimalOdds = 5m,
+                        AiProbability = 0.25,
+                        AiDecimalOdds = 4m
+                    }
+                }
+            };
+            var model = new DayReportViewModel
+            {
+                Bankroll = 200m,
+                Races = new List<RaceDayReport> { race }
+            };
+
+            DayReportRecommendationService.Apply(model, filter: null);
+
+            Assert.Null(race.Runners[0].AiProbability);
+            Assert.Null(race.Runners[0].AiDecimalOdds);
+            Assert.Null(race.Runners[0].Edge);
+            Assert.Null(race.Runners[0].Differential);
+            Assert.False(race.Runners[0].IsRecommended);
+            Assert.Null(race.Runners[1].AiProbability);
+            Assert.Null(race.Runners[1].Edge);
+            Assert.True(race.Runners[2].IsRecommended);
+            Assert.NotNull(race.Runners[2].Edge);
+            Assert.Single(model.Recommendations);
+            Assert.Equal("Value", model.Recommendations[0].HorseName);
+        }
+
+        [Fact]
+        public void Apply_ClearsStaleMarketMetricsWhenCommissionMakesEffectiveOddsInvalid()
+        {
+            var race = new RaceDayReport
+            {
+                MarketId = "1.400",
+                RaceTitle = "15:00 Kempton",
+                VenueName = "Kempton",
+                RaceDate = new DateTime(2026, 12, 16),
+                OffTime = new TimeSpan(15, 0, 0),
+                RaceType = "Flat",
+                Class = 4,
+                DistanceYards = 1540,
+                Runners = new List<RunnerDayReport>
+                {
+                    new()
+                    {
+                        HorseName = "Value",
+                        MarketDecimalOdds = 3m,
+                        AiProbability = 0.5,
+                        AiDecimalOdds = 2m
+                    },
+                    new()
+                    {
+                        HorseName = "Other",
+                        MarketDecimalOdds = 4m,
+                        AiProbability = 0.25,
+                        AiDecimalOdds = 4m
+                    }
+                }
+            };
+            var model = new DayReportViewModel
+            {
+                Bankroll = 200m,
+                Races = new List<RaceDayReport> { race }
+            };
+            var filter = DayReportRecommendationService.CreateRequestedFilter(200m);
+            DayReportRecommendationService.Apply(model, filter);
+            Assert.NotNull(race.Runners[0].EffectiveMarketDecimalOdds);
+            Assert.NotNull(race.Runners[0].MarketProbability);
+            Assert.NotNull(race.Runners[0].Differential);
+            Assert.NotEmpty(model.Recommendations);
+
+            filter.CommissionPercent = 100m;
+            DayReportRecommendationService.Apply(model, filter);
+
+            Assert.Empty(model.Recommendations);
+            Assert.All(race.Runners, runner =>
+            {
+                Assert.Null(runner.EffectiveMarketDecimalOdds);
+                Assert.Null(runner.CommissionRate);
+                Assert.Null(runner.MarketProbability);
+                Assert.Null(runner.Differential);
+                Assert.Null(runner.Edge);
+                Assert.Null(runner.KellyFraction);
+                Assert.Null(runner.SuggestedStake);
+            });
+        }
+
+        [Fact]
         public void CreateRequestedFilter_UsesBetfairBankrollWhenPositive()
         {
             Assert.Equal(425.75m, DayReportRecommendationService.CreateRequestedFilter(425.75m).StartingBankroll);

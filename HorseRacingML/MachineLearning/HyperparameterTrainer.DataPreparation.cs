@@ -309,16 +309,28 @@ namespace HorseRacingML.ML
 
         public class RaceExample
         {
-            public RaceExample(int raceId, DateTime raceDate, List<RunnerExample> runners)
+            public RaceExample(
+                int raceId,
+                DateTime raceDate,
+                List<RunnerExample> runners,
+                string? raceType = null,
+                string? surface = null,
+                int raceClass = 0)
             {
                 RaceId = raceId;
                 RaceDate = raceDate;
                 Runners = runners;
+                RaceType = raceType;
+                Surface = surface;
+                RaceClass = raceClass;
             }
 
             public int RaceId { get; }
             public DateTime RaceDate { get; }
             public List<RunnerExample> Runners { get; }
+            public string? RaceType { get; }
+            public string? Surface { get; }
+            public int RaceClass { get; }
         }
 
         public class RunnerExample
@@ -590,7 +602,7 @@ namespace HorseRacingML.ML
             "MarketDecimalOdds", "MarketMoveEarlyPrice", "MarketMoveLowPrice", "MarketMoveHighPrice",
             "BetfairSelectionId", "BetfairSP", "BetfairPreOffHigh", "BetfairPreOffLow",
             "BetfairLastTradedPrice", "BetfairProjectedSP",
-            "MarketAnchorPrice", "MarketAnchorCapturedUtc",
+            "MarketAnchorPrice", "MarketAnchorCapturedUtc", "MarketPriceSourceCode",
             "BetfairTotalMatched",
             "BetfairMarketId", "BetfairMarketName", "BetfairBspReconciled",
             "HorseName", "JockeyName", "TrainerName", "Title", "RaceMonth", "RaceDayOfWeek", "Season",
@@ -831,7 +843,12 @@ namespace HorseRacingML.ML
                 featureDims["MarketRankMinusWinRateRank"] = 1;
                 featureDims["MarketRankMinusAvgNormRank"] = 1;
                 featureDims["MarketRankMinusClassRank"] = 1;
-                featureDims["MarketPriceSourceCode"] = 1;
+                // MarketPriceSourceCode is kept as row metadata for
+                // calibration/source diagnostics but deliberately excluded
+                // from the model features: live rows use code 2 while
+                // historical rows use 1 (anchor) or 3 (opening), which created
+                // an unseen live category. The aligned binary flags below
+                // carry the same information without that train/serve skew.
                 featureDims["MarketPriceSourceAnchor"] = 1;
                 featureDims["MarketPriceSourceOpening"] = 1;
                 featureDims["MarketAnchorCoverage"] = 1;
@@ -975,6 +992,14 @@ namespace HorseRacingML.ML
             {
                 AddFixedDimensions(featureDims, FeatureBlockCatalog.TroubleInRunning);
             }
+            if (featureBlocks.HasFlag(FeatureBlocks.MarketAdjustedConnections))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.MarketAdjustedConnections);
+            }
+            if (featureBlocks.HasFlag(FeatureBlocks.TripAdjustedPerformance))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.TripAdjustedPerformance);
+            }
         }
 
         private static void AddFixedDimensions(
@@ -1037,6 +1062,36 @@ namespace HorseRacingML.ML
             return accumulator.Build();
         }
 
+        /// <summary>
+        /// True when <paramref name="key"/> is a feature owned by a block that
+        /// is not enabled. Core features and non-feature encoder keys are not
+        /// owned by any block and therefore return false.
+        /// </summary>
+        internal static bool IsFeatureDisabledByBlock(string key, FeatureBlocks featureBlocks)
+        {
+            if (featureBlocks == FeatureBlockNames.All)
+            {
+                return false;
+            }
+
+            bool ownedByBlock = false;
+            foreach (var block in FeatureBlockNames.IndividualBlocks())
+            {
+                if (!IsFeatureInBlock(key, block, includeRetired: true))
+                {
+                    continue;
+                }
+
+                ownedByBlock = true;
+                if (featureBlocks.HasFlag(block))
+                {
+                    return false;
+                }
+            }
+
+            return ownedByBlock;
+        }
+
         internal static bool IsFeatureEnabled(string key, FeatureBlocks featureBlocks)
         {
             if (FeatureBlockCatalog.IsRetired(key))
@@ -1048,6 +1103,31 @@ namespace HorseRacingML.ML
             if (IsTrainerOrAgeFeature(key))
             {
                 return featureBlocks.HasFlag(FeatureBlocks.TrainerForm);
+            }
+
+            if (key.StartsWith("MarketAdjusted", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.MarketAdjustedConnections);
+            }
+
+            if (key.StartsWith("TripAdjustedPerformance", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.TripAdjustedPerformance);
+            }
+
+            if (key.StartsWith("MarketBook", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.MarketBook);
+            }
+
+            if (key.StartsWith("BookmakerOdds", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.BookmakerOddsPanel);
+            }
+
+            if (key.StartsWith("IndependentRating", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.IndependentRatings);
             }
 
             if (key.StartsWith("MarketMove", StringComparison.OrdinalIgnoreCase))
@@ -1170,19 +1250,20 @@ namespace HorseRacingML.ML
 
             return key.StartsWith("Market", StringComparison.OrdinalIgnoreCase) ||
                    key.StartsWith("Betfair", StringComparison.OrdinalIgnoreCase) ||
+                   key.StartsWith("BookmakerOdds", StringComparison.OrdinalIgnoreCase) ||
                    key.StartsWith("BackPrice", StringComparison.OrdinalIgnoreCase) ||
                    key.StartsWith("LayPrice", StringComparison.OrdinalIgnoreCase) ||
                    key.Equals("IsFavourite", StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static bool IsFeatureInBlock(string key, FeatureBlocks block)
+        internal static bool IsFeatureInBlock(string key, FeatureBlocks block, bool includeRetired = false)
         {
             if (block == FeatureBlocks.MarketMovementDetail)
             {
                 return FeatureBlockCatalog.MarketMovementDetail.Contains(key, StringComparer.OrdinalIgnoreCase);
             }
 
-            if (FeatureBlockCatalog.IsRetired(key))
+            if (!includeRetired && FeatureBlockCatalog.IsRetired(key))
             {
                 return false;
             }
@@ -1208,6 +1289,11 @@ namespace HorseRacingML.ML
                 FeatureBlocks.OverseasForm => key.StartsWith("Overseas", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.PaceScenario => key.StartsWith("PaceScenario", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.TroubleInRunning => key.StartsWith("Trouble", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.MarketAdjustedConnections => key.StartsWith("MarketAdjusted", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.TripAdjustedPerformance => key.StartsWith("TripAdjustedPerformance", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.MarketBook => key.StartsWith("MarketBook", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.BookmakerOddsPanel => key.StartsWith("BookmakerOdds", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.IndependentRatings => key.StartsWith("IndependentRating", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.MarketMovementDetail => false,
                 _ => false
             };
@@ -1295,27 +1381,60 @@ namespace HorseRacingML.ML
 
         internal static bool IsLiveAvailableFeature(string key)
         {
-            // Betfair traded volume/BSP is imported from historical files but
-            // there is no live capture yet. Marking it unavailable keeps a
-            // model trained with MarketLiquidity out of live scoring until a
-            // live Betfair API snapshot path exists.
+            // Betfair liquidity/book features are populated live from the
+            // captured MarketBookSnapshot/RunnerFlow data once the first
+            // T-window snapshot exists; before that the explicit missing flags
+            // keep the model neutral.
             if (key.StartsWith("Betfair", StringComparison.OrdinalIgnoreCase))
             {
-                return false;
+                return key switch
+                {
+                    "BetfairMarketMatchedLog" => true,
+                    "BetfairPreOffRangeLog" => true,
+                    "BetfairProjectedSPLog" => true,
+                    "BetfairLiquidityMissing" => true,
+                    "BetfairExchangeRangeMissing" => true,
+                    "BetfairProjectedSPMissing" => true,
+                    "BetfairTotalMatched" => true,
+                    "BetfairPreOffHigh" => true,
+                    "BetfairPreOffLow" => true,
+                    "BetfairProjectedSP" => true,
+                    _ => false
+                };
             }
 
-            // BHA racecard snapshots are only point-in-time safe when captured
-            // before the off; the live upcoming-row builder does not consume
-            // RacecardSnapshot columns yet. Keep models trained with the
-            // Racecard block out of live scoring until that live path exists.
+            // BHA/HRI racecard snapshots are matched to the live upcoming race
+            // by date/course/off time with a pre-off CapturedUtc cutoff.
             if (key.StartsWith("Racecard", StringComparison.OrdinalIgnoreCase))
             {
-                return false;
+                return true;
+            }
+
+            if (key.StartsWith("MarketBook", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("BookmakerOdds", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("IndependentRating", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
             }
 
             // Overseas form is loaded from the imported OverseasRunnerResult
             // history for both historical and live UK/Irish races.
             if (key.StartsWith("Overseas", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Trip-adjusted performance is built exclusively from completed
+            // prior runs on both the historical and live feature-state paths.
+            if (key.StartsWith("TripAdjustedPerformance", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Market-adjusted connection skill is built from prior-run market
+            // probabilities in the same chronological feature state on both
+            // the historical and live paths.
+            if (key.StartsWith("MarketAdjusted", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -1597,8 +1716,23 @@ namespace HorseRacingML.ML
                 raceDateValue is DateTime parsedRaceDate
                     ? parsedRaceDate.Date
                     : DateTime.MinValue;
+            string? raceType = preparedRace.Rows.Count > 0 &&
+                preparedRace.Rows[0].TryGetValue("RaceType", out var raceTypeValue)
+                    ? raceTypeValue?.ToString()
+                    : null;
+            string? surface = preparedRace.Rows.Count > 0 &&
+                preparedRace.Rows[0].TryGetValue("Surface", out var surfaceValue)
+                    ? surfaceValue?.ToString()
+                    : null;
+            int raceClass = 0;
+            if (preparedRace.Rows.Count > 0 &&
+                preparedRace.Rows[0].TryGetValue("Class", out var classValue) &&
+                classValue is not null)
+            {
+                PreparedDataset.TryConvertToInt32(classValue, out raceClass);
+            }
 
-            return new RaceExample(preparedRace.RaceId, raceDate, runners);
+            return new RaceExample(preparedRace.RaceId, raceDate, runners, raceType, surface, raceClass);
         }
 
         private static List<RaceExample> EncodeRaces(
@@ -1652,17 +1786,20 @@ namespace HorseRacingML.ML
 
             private readonly FileStream _stream;
             private readonly BinaryWriter _writer;
+            private readonly FeatureBlocks _featureBlocks;
             private readonly Dictionary<string, int> _keyIds = new(StringComparer.OrdinalIgnoreCase);
             private readonly List<string> _keys = new();
             private readonly Dictionary<string, int> _stringIds = new(StringComparer.Ordinal);
             private readonly List<string> _strings = new();
+            private readonly Dictionary<string, bool> _disabledKeyCache = new(StringComparer.OrdinalIgnoreCase);
             private BinaryReader? _reader;
             private List<string>? _readerKeys;
             private List<string>? _readerStrings;
             private bool _reading;
 
-            public PreparedRaceSpool()
+            public PreparedRaceSpool(FeatureBlocks featureBlocks)
             {
+                _featureBlocks = featureBlocks;
                 string directory = Path.Combine(Path.GetTempPath(), "HorseRacingML");
                 Directory.CreateDirectory(directory);
                 string path = Path.Combine(directory, $"dataset-spool-{Guid.NewGuid():N}.tmp");
@@ -1676,6 +1813,22 @@ namespace HorseRacingML.ML
                 _writer = new BinaryWriter(_stream, Encoding.UTF8, leaveOpen: true);
             }
 
+            private bool ShouldSkipRowKey(string key)
+            {
+                if (_featureBlocks == FeatureBlockNames.All)
+                {
+                    return false;
+                }
+
+                if (!_disabledKeyCache.TryGetValue(key, out bool skip))
+                {
+                    skip = IsFeatureDisabledByBlock(key, _featureBlocks);
+                    _disabledKeyCache[key] = skip;
+                }
+
+                return skip;
+            }
+
             public void WriteRace(PreparedRace race)
             {
                 if (_reading)
@@ -1687,7 +1840,7 @@ namespace HorseRacingML.ML
                     int entryCount = 0;
                     foreach (var pair in row)
                     {
-                        if (pair.Value is not null)
+                        if (pair.Value is not null && !ShouldSkipRowKey(pair.Key))
                         {
                             entryCount++;
                         }
@@ -1696,7 +1849,7 @@ namespace HorseRacingML.ML
                     _writer.Write(entryCount);
                     foreach (var pair in row)
                     {
-                        if (pair.Value is null)
+                        if (pair.Value is null || ShouldSkipRowKey(pair.Key))
                         {
                             continue;
                         }
@@ -1991,7 +2144,8 @@ namespace HorseRacingML.ML
                         metadata.FeatureDimensions,
                         metadata.StringMaps));
                 },
-                requireMarketPrice);
+                requireMarketPrice,
+                fullFeatureSchema: true);
 
             return result;
         }

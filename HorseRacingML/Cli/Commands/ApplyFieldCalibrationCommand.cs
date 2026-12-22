@@ -57,11 +57,17 @@ namespace HorseRacingML.Cli.Commands
             return 0;
         }
 
+        var fieldParametersName = ReadApplyArg(args, "--parameters");
+        if (string.IsNullOrWhiteSpace(fieldParametersName))
+        {
+            fieldParametersName = "FieldBucketParameters";
+        }
+
         var reportDocument = JsonDocument.Parse(File.ReadAllText(reportPath));
-        if (!reportDocument.RootElement.TryGetProperty("FieldBucketParameters", out var fieldParameters) ||
+        if (!reportDocument.RootElement.TryGetProperty(fieldParametersName, out var fieldParameters) ||
             fieldParameters.ValueKind != JsonValueKind.Array)
         {
-            Console.WriteLine("[calibration] report has no FieldBucketParameters");
+            Console.WriteLine($"[calibration] report has no {fieldParametersName}");
             Environment.ExitCode = 1;
             return 0;
         }
@@ -116,7 +122,7 @@ namespace HorseRacingML.Cli.Commands
             calibratedArtifact.Sha256,
             calibratedArtifact.FeatureSchemaHash);
         Console.WriteLine(
-            $"[calibration] applied {buckets.Count} field buckets to row {applyId}; " +
+            $"[calibration] applied {buckets.Count} field buckets from {fieldParametersName} to row {applyId}; " +
             $"active artifact {calibratedArtifact.FileName}");
         return 0;
         }
