@@ -1204,7 +1204,9 @@ calibration after base softening in the order
 `FieldCalibration -> ModelRankBucketCalibration -> RankBucketCalibration ->
 MarketProbabilityCalibration`, renormalising within the race after each stage. The
 model-rank command clears market-rank buckets by default; pass `--keep-market-rank` to
-stack both deliberately. The calibration report
+stack both deliberately. Pass `--exponent <value>` to apply the model-rank buckets
+refitted at that exponent from the report's `ProbabilityExponents` grid and set
+`ProbabilityExponent` on the artifact atomically. The calibration report
 also evaluates a finer Newton/IRLS rank fit (`RefinedRankBucketParameters`) and
 sequential stacks (`RankThenMarketBucketParameters`, `FieldThenRankBucketParameters`,
 `FieldThenRankThenMarketBucketParameters`) on the same frozen confirm window. The

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -87,11 +88,72 @@ namespace HorseRacingML.Cli.Commands
                 parametersName = "ModelRankBucketParameters";
             }
 
+            double? exponentOverride = null;
+            var exponentText = ReadApplyArg(args, "--exponent");
+            if (!string.IsNullOrWhiteSpace(exponentText))
+            {
+                if (!double.TryParse(
+                        exponentText,
+                        NumberStyles.Float,
+                        CultureInfo.InvariantCulture,
+                        out var parsedExponent) ||
+                    parsedExponent <= 0.05d ||
+                    parsedExponent >= 5d)
+                {
+                    Console.WriteLine($"[calibration] invalid --exponent value '{exponentText}'");
+                    Environment.ExitCode = 1;
+                    return 0;
+                }
+
+                exponentOverride = parsedExponent;
+            }
+
             var reportDocument = JsonDocument.Parse(File.ReadAllText(reportPath));
-            if (!reportDocument.RootElement.TryGetProperty(
-                    parametersName,
-                    out var rankParameters) ||
-                rankParameters.ValueKind != JsonValueKind.Array)
+            JsonElement rankParameters = default;
+            string parametersDescription = parametersName;
+            if (exponentOverride.HasValue)
+            {
+                if (!reportDocument.RootElement.TryGetProperty(
+                        "ProbabilityExponents",
+                        out var exponentCandidates) ||
+                    exponentCandidates.ValueKind != JsonValueKind.Array)
+                {
+                    Console.WriteLine("[calibration] report has no ProbabilityExponents grid");
+                    Environment.ExitCode = 1;
+                    return 0;
+                }
+
+                JsonElement? matchedCandidate = null;
+                foreach (var candidate in exponentCandidates.EnumerateArray())
+                {
+                    if (candidate.TryGetProperty("Exponent", out var exponentElement) &&
+                        exponentElement.ValueKind == JsonValueKind.Number &&
+                        Math.Abs(exponentElement.GetDouble() - exponentOverride.Value) < 1e-4d)
+                    {
+                        matchedCandidate = candidate;
+                        break;
+                    }
+                }
+
+                if (!matchedCandidate.HasValue ||
+                    !matchedCandidate.Value.TryGetProperty(
+                        "ModelRankBucketParameters",
+                        out rankParameters) ||
+                    rankParameters.ValueKind != JsonValueKind.Array)
+                {
+                    Console.WriteLine(
+                        $"[calibration] report has no ModelRankBucketParameters for exponent {exponentOverride.Value:0.##}");
+                    Environment.ExitCode = 1;
+                    return 0;
+                }
+
+                parametersDescription =
+                    $"ProbabilityExponents[{exponentOverride.Value.ToString("0.##", CultureInfo.InvariantCulture)}].ModelRankBucketParameters";
+            }
+            else if (!reportDocument.RootElement.TryGetProperty(
+                         parametersName,
+                         out rankParameters) ||
+                     rankParameters.ValueKind != JsonValueKind.Array)
             {
                 Console.WriteLine($"[calibration] report has no {parametersName}");
                 Environment.ExitCode = 1;
@@ -131,6 +193,11 @@ namespace HorseRacingML.Cli.Commands
             applyModel.ModelRankBucketCalibration = buckets
                 .OrderBy(bucket => bucket.MaxMarketRank)
                 .ToList();
+            if (exponentOverride.HasValue)
+            {
+                applyModel.ProbabilityExponent = (float)exponentOverride.Value;
+            }
+
             if (!keepMarketRank)
             {
                 applyModel.RankBucketCalibration = new List<RankBucketCalibrationBucket>();
@@ -147,8 +214,11 @@ namespace HorseRacingML.Cli.Commands
                 calibratedArtifact.Sha256,
                 calibratedArtifact.FeatureSchemaHash);
             Console.WriteLine(
-                $"[calibration] applied {buckets.Count} model-rank buckets from {parametersName} to row {applyId}; " +
-                $"market-rank buckets {(keepMarketRank ? "kept" : "cleared")}; active artifact {calibratedArtifact.FileName}");
+                $"[calibration] applied {buckets.Count} model-rank buckets from {parametersDescription} to row {applyId}" +
+                (exponentOverride.HasValue
+                    ? $"; exponent set to {exponentOverride.Value.ToString("0.##", CultureInfo.InvariantCulture)}"
+                    : string.Empty) +
+                $"; market-rank buckets {(keepMarketRank ? "kept" : "cleared")}; active artifact {calibratedArtifact.FileName}");
             return 0;
         }
     }

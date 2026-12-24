@@ -59,6 +59,7 @@ namespace HorseRacingML.ML
             public double? PairwiseWeight { get; init; }
             public double? SmoothMaxWeight { get; init; }
             public double? PlaceWeight { get; init; }
+            public double? ClosingPriceDistillWeight { get; init; }
             public double? RecencyHalfLifeDays { get; init; }
             public DateTime? MinimumTrainDate { get; init; }
         }
@@ -150,6 +151,26 @@ namespace HorseRacingML.ML
                 {
                     Name = "Place0.10", Group = "RankingLoss",
                     PlaceWeight = 0.10
+                },
+                new()
+                {
+                    Name = "ClosingDistill0.00", Group = "ClosingPriceDistill",
+                    ClosingPriceDistillWeight = 0.00
+                },
+                new()
+                {
+                    Name = "ClosingDistill0.02", Group = "ClosingPriceDistill",
+                    ClosingPriceDistillWeight = 0.02
+                },
+                new()
+                {
+                    Name = "ClosingDistill0.10", Group = "ClosingPriceDistill",
+                    ClosingPriceDistillWeight = 0.10
+                },
+                new()
+                {
+                    Name = "ClosingDistill0.20", Group = "ClosingPriceDistill",
+                    ClosingPriceDistillWeight = 0.20
                 },
                 new()
                 {
@@ -258,6 +279,12 @@ namespace HorseRacingML.ML
                 {
                     overrides["Training:AuxiliaryPlaceLossWeight"] =
                         candidate.PlaceWeight.Value.ToString(
+                            System.Globalization.CultureInfo.InvariantCulture);
+                }
+                if (candidate.ClosingPriceDistillWeight.HasValue)
+                {
+                    overrides["Training:ClosingPriceDistillWeight"] =
+                        candidate.ClosingPriceDistillWeight.Value.ToString(
                             System.Globalization.CultureInfo.InvariantCulture);
                 }
 

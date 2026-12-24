@@ -82,6 +82,8 @@ namespace HorseRacingML.ML
             public double CurrentProbabilityExponent { get; set; } = 1d;
             public List<ProbabilityExponentCandidate> ProbabilityExponents { get; set; } = new();
             public List<SourceCalibrationReport> SourceCalibrations { get; set; } = new();
+            public RaceEvaluationMetrics? ModelRankWithSourceBlendDev { get; set; }
+            public RaceEvaluationMetrics? ModelRankWithSourceBlendTest { get; set; }
             public List<CalibrationBin> DevReliability { get; set; } = new();
             public List<CalibrationBin> TestReliability { get; set; } = new();
             public List<CalibrationBin> DevModelAboveMarket { get; set; } = new();
@@ -120,6 +122,9 @@ namespace HorseRacingML.ML
             public List<PlattParameters> RankBucketParameters { get; set; } = new();
             public RaceEvaluationMetrics? RankCalibratedDev { get; set; }
             public RaceEvaluationMetrics? RankCalibratedTest { get; set; }
+            public List<PlattParameters> ModelRankBucketParameters { get; set; } = new();
+            public RaceEvaluationMetrics? ModelRankCalibratedDev { get; set; }
+            public RaceEvaluationMetrics? ModelRankCalibratedTest { get; set; }
         }
 
         public sealed class SourceCalibrationReport
@@ -136,6 +141,11 @@ namespace HorseRacingML.ML
             public ContextBlendParameters? BlendParameters { get; set; }
             public RaceEvaluationMetrics? BlendDev { get; set; }
             public RaceEvaluationMetrics? BlendTest { get; set; }
+            public RaceEvaluationMetrics? ModelRankBaselineDev { get; set; }
+            public RaceEvaluationMetrics? ModelRankBaselineTest { get; set; }
+            public ContextBlendParameters? ModelRankBlendParameters { get; set; }
+            public RaceEvaluationMetrics? ModelRankBlendDev { get; set; }
+            public RaceEvaluationMetrics? ModelRankBlendTest { get; set; }
         }
 
         /// <summary>
@@ -504,7 +514,9 @@ namespace HorseRacingML.ML
                 log($"[calibration] exponent {exponent.Exponent:0.00} (current {report.CurrentProbabilityExponent:0.00}): " +
                     $"base test race {exponent.BaselineTest?.RaceLogLoss:F6}, runner {exponent.BaselineTest?.RunnerLogLoss:F6}; " +
                     $"rank test race {exponent.RankCalibratedTest?.RaceLogLoss:F6}, runner {exponent.RankCalibratedTest?.RunnerLogLoss:F6}, " +
-                    $"dev runner {exponent.RankCalibratedDev?.RunnerLogLoss:F6}");
+                    $"dev runner {exponent.RankCalibratedDev?.RunnerLogLoss:F6}; " +
+                    $"model-rank test race {exponent.ModelRankCalibratedTest?.RaceLogLoss:F6}, runner {exponent.ModelRankCalibratedTest?.RunnerLogLoss:F6}, " +
+                    $"dev runner {exponent.ModelRankCalibratedDev?.RunnerLogLoss:F6}");
             }
 
             foreach (var source in report.SourceCalibrations)
@@ -513,8 +525,16 @@ namespace HorseRacingML.ML
                     $"baseline test race {source.BaselineTest?.RaceLogLoss:F6}, runner {source.BaselineTest?.RunnerLogLoss:F6}; " +
                     $"source-rank test race {source.RankCalibratedTest?.RaceLogLoss:F6}, runner {source.RankCalibratedTest?.RunnerLogLoss:F6}; " +
                     $"source-blend test race {source.BlendTest?.RaceLogLoss:F6}, runner {source.BlendTest?.RunnerLogLoss:F6} " +
-                    $"(a={source.BlendParameters?.ModelWeight:F3}, b={source.BlendParameters?.MarketWeight:F3})");
+                    $"(a={source.BlendParameters?.ModelWeight:F3}, b={source.BlendParameters?.MarketWeight:F3}); " +
+                    $"model-rank test race {source.ModelRankBaselineTest?.RaceLogLoss:F6}, runner {source.ModelRankBaselineTest?.RunnerLogLoss:F6}; " +
+                    $"model-rank-blend test race {source.ModelRankBlendTest?.RaceLogLoss:F6}, runner {source.ModelRankBlendTest?.RunnerLogLoss:F6} " +
+                    $"(a={source.ModelRankBlendParameters?.ModelWeight:F3}, b={source.ModelRankBlendParameters?.MarketWeight:F3})");
             }
+
+            log($"[calibration] model-rank + source blends dev race {report.ModelRankWithSourceBlendDev?.RaceLogLoss:F6}, " +
+                $"runner {report.ModelRankWithSourceBlendDev?.RunnerLogLoss:F6}; " +
+                $"test race {report.ModelRankWithSourceBlendTest?.RaceLogLoss:F6}, " +
+                $"runner {report.ModelRankWithSourceBlendTest?.RunnerLogLoss:F6}");
             log($"[calibration] explanatory power: dev model R2 {report.BaselineDevInformation?.PseudoR2:F5} vs market {report.BaselineDevInformation?.MarketPseudoR2:F5} (delta {report.BaselineDevInformation?.DeltaR2:+0.00000;-0.00000;0.00000}); " +
                 $"test model R2 {report.BaselineTestInformation?.PseudoR2:F5} vs market {report.BaselineTestInformation?.MarketPseudoR2:F5} (delta {report.BaselineTestInformation?.DeltaR2:+0.00000;-0.00000;0.00000})");
             log($"[calibration] starting-price baseline: dev race LL {report.StartingPriceDev?.RaceLogLoss:F6}, test race LL {report.StartingPriceTest?.RaceLogLoss:F6}; " +
@@ -740,7 +760,12 @@ namespace HorseRacingML.ML
                 test,
                 observation => FieldBucketParametersFor(observation, report.FieldBucketParameters));
 
-            PopulateDiagnosticsAndMarketBuckets(report, dev, test, global);
+            PopulateDiagnosticsAndMarketBuckets(
+                report,
+                dev,
+                test,
+                global,
+                training.Model.ProbabilityExponent > 0f ? training.Model.ProbabilityExponent : 1d);
 
             log($"[seed-cal] baseline fit raceLL {report.BaselineDev.RaceLogLoss:F6}, top1 {report.BaselineDev.Top1Accuracy:P2}, confirm raceLL {report.BaselineTest.RaceLogLoss:F6}, top1 {report.BaselineTest.Top1Accuracy:P2}");
             log($"[seed-cal] global confirm raceLL {report.GlobalPlattTest.RaceLogLoss:F6}, top1 {report.GlobalPlattTest.Top1Accuracy:P2}");
@@ -1783,6 +1808,51 @@ namespace HorseRacingML.ML
             return count == 0 ? double.MaxValue : loss / count;
         }
 
+        private static double[] BlendProbabilities(
+            Observation observation,
+            ContextBlendParameters parameters)
+        {
+            int length = observation.ModelProbabilities.Length;
+            if (length == 0)
+            {
+                return Array.Empty<double>();
+            }
+
+            var logits = new double[length];
+            double max = double.NegativeInfinity;
+            for (int i = 0; i < length; i++)
+            {
+                double pModel = Math.Clamp(observation.ModelProbabilities[i], 1e-12, 1d);
+                double pMarket = Math.Clamp(observation.MarketProbabilities[i], 1e-12, 1d);
+                double value = parameters.ModelWeight * Math.Log(pModel) +
+                               parameters.MarketWeight * Math.Log(pMarket);
+                logits[i] = value;
+                if (value > max)
+                {
+                    max = value;
+                }
+            }
+
+            double sum = 0d;
+            for (int i = 0; i < length; i++)
+            {
+                logits[i] = Math.Exp(logits[i] - max);
+                sum += logits[i];
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                return Array.Empty<double>();
+            }
+
+            for (int i = 0; i < length; i++)
+            {
+                logits[i] /= sum;
+            }
+
+            return logits;
+        }
+
         private static RaceEvaluationMetrics EvaluateWithBlend(
             IReadOnlyList<Observation> observations,
             Func<Observation, ContextBlendParameters> parametersFor)
@@ -2108,8 +2178,47 @@ namespace HorseRacingML.ML
                 candidate.RankCalibratedTest = EvaluateWithCalibration(
                     scaledTest,
                     observation => RankBucketParametersFor(observation, candidateRankParams));
+
+                var scaledModelRanksDev = BuildModelRanks(scaledDev);
+                var scaledModelRanksTest = BuildModelRanks(scaledTest);
+                foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
+                {
+                    candidate.ModelRankBucketParameters.Add(FitPlattRefined(
+                        scaledDev,
+                        (observation, runnerIndex) =>
+                            RankBucketForRank(scaledModelRanksDev[observation][runnerIndex]) == bucket,
+                        $"exp-{exponent:0.00}-model-rank-{bucket}",
+                        fallback: global));
+                }
+
+                candidate.ModelRankCalibratedDev = EvaluateWithCalibration(
+                    scaledDev,
+                    observation => RankBucketParametersForRanks(
+                        observation,
+                        scaledModelRanksDev[observation],
+                        candidate.ModelRankBucketParameters));
+                candidate.ModelRankCalibratedTest = EvaluateWithCalibration(
+                    scaledTest,
+                    observation => RankBucketParametersForRanks(
+                        observation,
+                        scaledModelRanksTest[observation],
+                        candidate.ModelRankBucketParameters));
+
                 report.ProbabilityExponents.Add(candidate);
             }
+
+            var modelRankDevProbabilities = BuildPipelineProbabilities(
+                dev,
+                observation => RankBucketParametersForRanks(
+                    observation,
+                    modelRanksDev[observation],
+                    report.ModelRankBucketParameters));
+            var modelRankTestProbabilities = BuildPipelineProbabilities(
+                test,
+                observation => RankBucketParametersForRanks(
+                    observation,
+                    modelRanksTest[observation],
+                    report.ModelRankBucketParameters));
 
             // Per-market-source calibration and model-vs-market blend.
             var sourceCodes = dev.Concat(test)
@@ -2133,7 +2242,13 @@ namespace HorseRacingML.ML
                     DevRaces = sourceDev.Count,
                     TestRaces = sourceTest.Count,
                     BaselineDev = sourceDev.Count > 0 ? Evaluate(sourceDev) : null,
-                    BaselineTest = sourceTest.Count > 0 ? Evaluate(sourceTest) : null
+                    BaselineTest = sourceTest.Count > 0 ? Evaluate(sourceTest) : null,
+                    ModelRankBaselineDev = sourceDev.Count > 0
+                        ? EvaluateProbabilities(sourceDev, modelRankDevProbabilities)
+                        : null,
+                    ModelRankBaselineTest = sourceTest.Count > 0
+                        ? EvaluateProbabilities(sourceTest, modelRankTestProbabilities)
+                        : null
                 };
                 if (sourceDev.Count > 0)
                 {
@@ -2174,11 +2289,87 @@ namespace HorseRacingML.ML
                         {
                             sourceReport.BlendTest = EvaluateWithBlend(sourceTest, _ => blendParameters);
                         }
+
+                        var modelRankSourceDev = sourceDev
+                            .Select(observation => CloneObservationWithProbabilities(
+                                observation,
+                                modelRankDevProbabilities[observation]))
+                            .ToList();
+                        var modelRankSourceTest = sourceTest
+                            .Select(observation => CloneObservationWithProbabilities(
+                                observation,
+                                modelRankTestProbabilities[observation]))
+                            .ToList();
+                        var modelRankBlend = FitBlend(
+                            modelRankSourceDev,
+                            _ => true,
+                            $"model-rank-source-{code}",
+                            globalFallback: null,
+                            shrinkage: 0d);
+                        sourceReport.ModelRankBlendParameters = modelRankBlend;
+                        sourceReport.ModelRankBlendDev = EvaluateWithBlend(
+                            modelRankSourceDev,
+                            _ => modelRankBlend);
+                        if (modelRankSourceTest.Count > 0)
+                        {
+                            sourceReport.ModelRankBlendTest = EvaluateWithBlend(
+                                modelRankSourceTest,
+                                _ => modelRankBlend);
+                        }
                     }
                 }
 
                 report.SourceCalibrations.Add(sourceReport);
             }
+
+            // Combined model-rank calibration with each source's fitted blend.
+            var sourceBlendByCode = report.SourceCalibrations
+                .Where(source => source.ModelRankBlendParameters is not null)
+                .ToDictionary(
+                    source => source.SourceCode,
+                    source => source.ModelRankBlendParameters!);
+            var combinedDev = new Dictionary<Observation, double[]>(dev.Count);
+            foreach (var observation in dev)
+            {
+                var modelRankProbabilities = modelRankDevProbabilities[observation];
+                if (sourceBlendByCode.TryGetValue(observation.MarketSourceCode, out var blend))
+                {
+                    var calibratedObservation = CloneObservationWithProbabilities(
+                        observation,
+                        modelRankProbabilities);
+                    var blended = BlendProbabilities(calibratedObservation, blend);
+                    combinedDev[observation] = blended.Length == observation.ModelProbabilities.Length
+                        ? blended
+                        : modelRankProbabilities;
+                }
+                else
+                {
+                    combinedDev[observation] = modelRankProbabilities;
+                }
+            }
+
+            var combinedTest = new Dictionary<Observation, double[]>(test.Count);
+            foreach (var observation in test)
+            {
+                var modelRankProbabilities = modelRankTestProbabilities[observation];
+                if (sourceBlendByCode.TryGetValue(observation.MarketSourceCode, out var blend))
+                {
+                    var calibratedObservation = CloneObservationWithProbabilities(
+                        observation,
+                        modelRankProbabilities);
+                    var blended = BlendProbabilities(calibratedObservation, blend);
+                    combinedTest[observation] = blended.Length == observation.ModelProbabilities.Length
+                        ? blended
+                        : modelRankProbabilities;
+                }
+                else
+                {
+                    combinedTest[observation] = modelRankProbabilities;
+                }
+            }
+
+            report.ModelRankWithSourceBlendDev = EvaluateProbabilities(dev, combinedDev);
+            report.ModelRankWithSourceBlendTest = EvaluateProbabilities(test, combinedTest);
         }
 
         internal static RaceInformationMetrics EvaluateInformation(IReadOnlyList<Observation> observations)
