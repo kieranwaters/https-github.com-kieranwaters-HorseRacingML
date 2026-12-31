@@ -32,7 +32,7 @@ namespace HorseRacingML.Services
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            if (!(_configuration.GetValue<bool?>("BetfairBookCapture:Enabled") ?? true))
+            if (!(_configuration.GetValue<bool?>("BetfairBookCapture:Enabled") ?? false))
             {
                 return;
             }

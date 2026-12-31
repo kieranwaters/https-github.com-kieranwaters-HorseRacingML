@@ -87,6 +87,7 @@
     var applied = Model.RecommendationFilter;
     var isLay = applied.BetSide == SimulatorBetSide.Lay;
     var isBoth = applied.BetSide == SimulatorBetSide.Both;
+
     var showLayColumns = isLay || isBoth;
     var isPortfolio = applied.HasPortfolio;
     var portfolioLegs = (applied.PortfolioFilters ?? new List<SimulatorFilterRequest>())
@@ -112,9 +113,18 @@
         .ThenBy(race => race.RaceTitle ?? string.Empty, StringComparer.CurrentCultureIgnoreCase)
         .ToList();
     var passedFilterRaces = orderedRaces.Where(race => race.PassedRaceFilter).ToList();
+    var dayReportMessage = TempData["DayReportMessage"] as string;
+    var dayReportMessageKind = TempData["DayReportMessageKind"] as string;
 }
 
 <div class="day-report">
+    @if (!string.IsNullOrWhiteSpace(dayReportMessage))
+    {
+        <div class="alert @(dayReportMessageKind == "danger" ? "alert-danger" : "alert-success") alert-dismissible fade show" role="alert">
+            @dayReportMessage
+            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>
+    }
     <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3">
         <div>
             <h1 class="mb-1">Day Report</h1>
@@ -688,6 +698,9 @@
                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                     </div>
                     <div class="modal-body">
+                        <div class="alert alert-info small py-2 px-3 mb-3">
+                            <strong>Betfair prefill:</strong> each qualifying runner has Back and Lay buttons (one race at a time), or use <strong>All Back</strong> / <strong>All Lay</strong> in a race to add every qualifying runner in that race to the bet slip. This opens the race directly in the bot's Betfair Chrome window, fills the odds required to satisfy the active filter's thresholds (minimum back odds / maximum lay odds from AI probability, min edge, commission, slippage and Min/Max odds) and a £1 stake (for lay bets the liability is capped at your available balance), and leaves the bet slip open. It never clicks Place bet — review and submit the bet yourself. Background Betfair book captures pause while the manual slip is open so race tabs are not reopened over it.
+                        </div>
                         @foreach (var race in passedFilterRaces)
                         {
                             var modalHeading = !string.IsNullOrWhiteSpace(race.RaceTitle)
@@ -713,6 +726,32 @@
                                 .ToList();
                             var modalShowDraw = modalRunners.Any(r => r.Draw.HasValue);
                             var modalHasBet = modalRunners.Any(r => r.IsRecommended);
+                            var modalDefaultBackRunner = BetfairBetSlipPlanner.SelectDefaultRunner(race, applied, SimulatorBetSide.Back);
+                            var modalDefaultBackOdds = modalDefaultBackRunner is null
+                                ? null
+                                : BetfairBetSlipPlanner.CalculateRequiredBackOdds(race, modalDefaultBackRunner, applied);
+                            var modalDefaultLayRunner = BetfairBetSlipPlanner.SelectDefaultRunner(race, applied, SimulatorBetSide.Lay);
+                            var modalDefaultLayOdds = modalDefaultLayRunner is null
+                                ? null
+                                : BetfairBetSlipPlanner.CalculateRequiredLayOdds(race, modalDefaultLayRunner, applied);
+                            var modalHeaderPrefills = new List<(SimulatorBetSide Side, RunnerDayReport Runner, decimal Odds)>();
+                            if (modalDefaultBackRunner is not null && modalDefaultBackOdds.HasValue)
+                            {
+                                modalHeaderPrefills.Add((SimulatorBetSide.Back, modalDefaultBackRunner, modalDefaultBackOdds.Value));
+                            }
+                            if (modalDefaultLayRunner is not null && modalDefaultLayOdds.HasValue)
+                            {
+                                modalHeaderPrefills.Add((SimulatorBetSide.Lay, modalDefaultLayRunner, modalDefaultLayOdds.Value));
+                            }
+                            var modalCanPrefillRace = !string.IsNullOrWhiteSpace(Model.ReportKey) &&
+                                                      !string.IsNullOrWhiteSpace(race.MarketUrl) &&
+                                                      modalHeaderPrefills.Count > 0;
+                            var modalBackPrefillCount = modalRunners.Count(runner =>
+                                (!string.IsNullOrWhiteSpace(runner.SelectionId) || !string.IsNullOrWhiteSpace(runner.HorseName)) &&
+                                BetfairBetSlipPlanner.CalculateRequiredBackOdds(race, runner, applied).HasValue);
+                            var modalLayPrefillCount = modalRunners.Count(runner =>
+                                (!string.IsNullOrWhiteSpace(runner.SelectionId) || !string.IsNullOrWhiteSpace(runner.HorseName)) &&
+                                BetfairBetSlipPlanner.CalculateRequiredLayOdds(race, runner, applied).HasValue);
 
                             <div class="card mb-3">
                                 <div class="card-header bg-light d-flex justify-content-between align-items-baseline flex-wrap gap-2">
@@ -723,9 +762,51 @@
                                             <div class="small text-muted mt-1">@string.Join(" · ", modalMetaParts)</div>
                                         }
                                     </div>
-                                    <span class="badge @(modalHasBet ? "bg-success" : "bg-secondary")">
-                                        @(modalHasBet ? (isLay ? "Recommended lay" : isBoth ? "Recommended bet" : "Recommended bet") : "No qualifying bet")
-                                    </span>
+                                    <div class="d-flex align-items-center gap-2 flex-wrap">
+                                        <span class="badge @(modalHasBet ? "bg-success" : "bg-secondary")">
+                                            @(modalHasBet ? (isLay ? "Recommended lay" : isBoth ? "Recommended bet" : "Recommended bet") : "No qualifying bet")
+                                        </span>
+                                        @if (modalCanPrefillRace)
+                                        {
+                                            @foreach (var prefill in modalHeaderPrefills)
+                                            {
+                                                var isPrefillLay = prefill.Side == SimulatorBetSide.Lay;
+                                                var prefillSideName = isPrefillLay ? "Lay" : "Back";
+                                                var prefillButtonClass = isPrefillLay ? "btn-warning text-dark" : "btn-success";
+                                                <form method="post" asp-area="" asp-controller="Home" asp-action="PrepareBetfairBackBet" class="d-inline race-action-form prepare-betfair-form">
+                                                    @Html.AntiForgeryToken()
+                                                    <input type="hidden" name="reportKey" value="@Model.ReportKey" />
+                                                    <input type="hidden" name="marketId" value="@race.MarketId" />
+                                                    <input type="hidden" name="betSide" value="@((int)prefill.Side)" />
+                                                    <input type="hidden" name="selectionId" value="@(prefill.Runner.SelectionId ?? string.Empty)" />
+                                                    <input type="hidden" name="horseName" value="@(prefill.Runner.HorseName ?? string.Empty)" />
+                                                    <button type="submit" class="btn btn-sm @prefillButtonClass" title="@prefillSideName @(prefill.Runner.HorseName ?? prefill.Runner.SelectionId) at the filter-required odds of @prefill.Odds.ToString("0.00", culture), with a £1 stake (capped at balance), left unsubmitted for you to review.">@prefillSideName £1 &#64; @prefill.Odds.ToString("0.00", culture)</button>
+                                                </form>
+                                            }
+                                            @if (modalBackPrefillCount > 0)
+                                            {
+                                                <form method="post" asp-area="" asp-controller="Home" asp-action="PrepareBetfairBackBet" class="d-inline race-action-form prepare-betfair-form">
+                                                    @Html.AntiForgeryToken()
+                                                    <input type="hidden" name="reportKey" value="@Model.ReportKey" />
+                                                    <input type="hidden" name="marketId" value="@race.MarketId" />
+                                                    <input type="hidden" name="betSide" value="@((int)SimulatorBetSide.Back)" />
+                                                    <input type="hidden" name="allSelections" value="true" />
+                                                    <button type="submit" class="btn btn-sm btn-outline-success" title="Add all @modalBackPrefillCount qualifying Back bets in this race to the Betfair bet slip, each at its filter-required odds with a £1 stake (total capped at balance), without submitting them.">All Back (@modalBackPrefillCount)</button>
+                                                </form>
+                                            }
+                                            @if (modalLayPrefillCount > 0)
+                                            {
+                                                <form method="post" asp-area="" asp-controller="Home" asp-action="PrepareBetfairBackBet" class="d-inline race-action-form prepare-betfair-form">
+                                                    @Html.AntiForgeryToken()
+                                                    <input type="hidden" name="reportKey" value="@Model.ReportKey" />
+                                                    <input type="hidden" name="marketId" value="@race.MarketId" />
+                                                    <input type="hidden" name="betSide" value="@((int)SimulatorBetSide.Lay)" />
+                                                    <input type="hidden" name="allSelections" value="true" />
+                                                    <button type="submit" class="btn btn-sm btn-outline-warning" title="Add all @modalLayPrefillCount qualifying Lay bets in this race to the Betfair bet slip, each at its filter-required odds with a £1 stake (total liability capped at balance), without submitting them.">All Lay (@modalLayPrefillCount)</button>
+                                                </form>
+                                            }
+                                        }
+                                    </div>
                                 </div>
                                 <div class="card-body p-0">
                                     @if (!string.IsNullOrWhiteSpace(race.AiWarning))
@@ -765,6 +846,7 @@
                                                         <th class="text-end" title="@(isBoth ? "Value differential for the evaluated side (positive = value)" : isLay ? "Market win probability minus model win probability (positive = lay value)" : "Model probability minus market probability")">Diff</th>
                                                         <th class="text-end" title="@(isBoth ? "Kelly fraction of bankroll risked as at-risk stake for the evaluated side (capped by the filter's max Kelly)" : isLay ? "Kelly fraction of bankroll risked as liability (capped by the filter's max Kelly)" : "Kelly stake fraction (capped by the filter's max Kelly)")">Kelly %</th>
                                                         <th class="text-end" title="@(isBoth ? "Recommended at-risk stake for highlighted bets; Back stake or Lay liability; otherwise Kelly estimate" : isLay ? "Liability for highlighted bets; otherwise the Kelly-suggested liability" : "Recommended stake for highlighted bets; otherwise the Kelly-suggested stake")">@(isLay ? "Liability" : isBoth ? "Stake / liability" : "Stake")</th>
+                                                        <th class="text-end" title="Prefill this runner as a Back or Lay bet in Betfair without submitting it">Betfair</th>
                                                     </tr>
                                                 </thead>
                                                 <tbody>
@@ -787,6 +869,8 @@
                                                     var modalStake = FormatStake(runner.IsRecommended ? runner.RecommendedStake : runner.SuggestedStake);
                                                     var modalExchangeStake = runner.IsRecommended ? runner.RecommendedExchangeStake : runner.SuggestedExchangeStake;
                                                     var modalEdgeClass = runner.Edge.HasValue && runner.Edge.Value > 0 ? "text-success" : null;
+                                                    var modalRunnerBackOdds = BetfairBetSlipPlanner.CalculateRequiredBackOdds(race, runner, applied);
+                                                    var modalRunnerLayOdds = BetfairBetSlipPlanner.CalculateRequiredLayOdds(race, runner, applied);
 
                                                     <tr class="@(runner.IsRecommended ? "table-success" : null)">
                                                         <td class="text-end num">@modalCloth</td>
@@ -833,6 +917,44 @@
                                                             @if (showLayColumns && runner.BetSide == SimulatorBetSide.Lay && modalExchangeStake.HasValue && modalExchangeStake.Value > 0m)
                                                             {
                                                                 <div class="small text-muted">lay @modalExchangeStake.Value.ToString("0.00", culture)</div>
+                                                            }
+                                                        </td>
+                                                        <td class="text-end">
+                                                            @if (!string.IsNullOrWhiteSpace(Model.ReportKey) &&
+                                                                 !string.IsNullOrWhiteSpace(race.MarketUrl) &&
+                                                                 (modalRunnerBackOdds.HasValue || modalRunnerLayOdds.HasValue) &&
+                                                                 (!string.IsNullOrWhiteSpace(runner.SelectionId) || !string.IsNullOrWhiteSpace(runner.HorseName)))
+                                                            {
+                                                                <div class="d-inline-flex flex-column gap-1 align-items-end">
+                                                                    @if (modalRunnerBackOdds.HasValue)
+                                                                    {
+                                                                        <form method="post" asp-area="" asp-controller="Home" asp-action="PrepareBetfairBackBet" class="d-inline race-action-form prepare-betfair-form">
+                                                                            @Html.AntiForgeryToken()
+                                                                            <input type="hidden" name="reportKey" value="@Model.ReportKey" />
+                                                                            <input type="hidden" name="marketId" value="@race.MarketId" />
+                                                                            <input type="hidden" name="betSide" value="@((int)SimulatorBetSide.Back)" />
+                                                                            <input type="hidden" name="selectionId" value="@(runner.SelectionId ?? string.Empty)" />
+                                                                            <input type="hidden" name="horseName" value="@(runner.HorseName ?? string.Empty)" />
+                                                                            <button type="submit" class="btn btn-sm btn-outline-success py-0" title="Open this runner in Betfair, add a Back selection at the filter-required odds of @modalRunnerBackOdds.GetValueOrDefault().ToString("0.00", culture) with a £1 stake (capped at balance), and leave it unsubmitted for you to review.">Back &#64; @modalRunnerBackOdds.GetValueOrDefault().ToString("0.00", culture)</button>
+                                                                        </form>
+                                                                    }
+                                                                    @if (modalRunnerLayOdds.HasValue)
+                                                                    {
+                                                                        <form method="post" asp-area="" asp-controller="Home" asp-action="PrepareBetfairBackBet" class="d-inline race-action-form prepare-betfair-form">
+                                                                            @Html.AntiForgeryToken()
+                                                                            <input type="hidden" name="reportKey" value="@Model.ReportKey" />
+                                                                            <input type="hidden" name="marketId" value="@race.MarketId" />
+                                                                            <input type="hidden" name="betSide" value="@((int)SimulatorBetSide.Lay)" />
+                                                                            <input type="hidden" name="selectionId" value="@(runner.SelectionId ?? string.Empty)" />
+                                                                            <input type="hidden" name="horseName" value="@(runner.HorseName ?? string.Empty)" />
+                                                                            <button type="submit" class="btn btn-sm btn-outline-warning py-0" title="Open this runner in Betfair, add a Lay selection at the filter-required odds of @modalRunnerLayOdds.GetValueOrDefault().ToString("0.00", culture) with a £1 stake (liability capped at balance), and leave it unsubmitted for you to review.">Lay &#64; @modalRunnerLayOdds.GetValueOrDefault().ToString("0.00", culture)</button>
+                                                                        </form>
+                                                                    }
+                                                                </div>
+                                                            }
+                                                            else
+                                                            {
+                                                                <span class="text-muted small" title="No Back or Lay odds can make this runner pass the active filter.">-</span>
                                                             }
                                                         </td>
                                                     </tr>

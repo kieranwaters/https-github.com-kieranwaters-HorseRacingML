@@ -1750,9 +1750,12 @@ dotnet run --project HorseRacingML -c Release -- --sync-hri-racecards `
   --from 2026-12-20 --to 2026-12-27
 ```
 
-The hosted schedulers `BetfairBookCapture`, `OddsPanelCapture`,
-`HriRacecardCapture` and the existing `RacecardCapture` run when the web app is
-started, using the same T-window settings in `appsettings.json`. The live
+The hosted schedulers `OddsPanelCapture`, `HriRacecardCapture` and the existing
+`RacecardCapture` run when the web app is started, using the same T-window
+settings in `appsettings.json`. `BetfairBookCapture` is disabled by default
+because it uses the shared Betfair browser session and opens a tab for every
+race; set `BetfairBookCapture:Enabled=true` if you want it to run (it is also
+skipped for 12 hours after a manual bet-slip prefill). The live
 `--probe-betfair-book` command is a diagnostic that writes the current row/header
 DOM to `%LOCALAPPDATA%\HorseRacingML\probes` without exposing credentials.
 
@@ -1829,3 +1832,23 @@ explicit `Betting:AllowAutomatedBetExecution=true` opt-in (default `false`). Wit
 the job fails before opening the browser with a message explaining how to enable it.
 Enable bet execution only when you intend the app to place real money bets; enabling
 the snapshot scheduler alone never places bets.
+
+### Manual Betfair bet-slip prefill
+
+Inside the Day Report's **passed filter** modal, each race and runner has **Back** and
+**Lay** prefills buttons (one race at a time), including when the active filter is a
+portfolio/union filter. Each race also has **All Back** / **All Lay** buttons that add every
+qualifying runner for that side in the race to the bet slip; the total back stake or lay
+liability is capped sequentially by the available balance. For a back bet it fills the
+minimum back odds required to satisfy the active filter's value thresholds; for a lay bet it
+fills the maximum lay odds that still satisfies them (calculated from the runner's AI
+probability, filter min edge, commission, slippage and Min/Max odds, rounded up/down to a
+valid Betfair odds tick). The stake is £1 capped at the available balance; for lay bets the
+backer's stake is capped so the liability fits the available balance. It opens the market
+directly in the bot's Betfair Chrome window, adds the selection(s) to the bet slip and
+leaves it open for you to review and submit yourself. Runners where no odds can satisfy the
+thresholds for a side show no button for that side. While a manual bet slip is active
+(12 hours after a prefill click) background Betfair book capture is skipped so it does not
+reopen every race tab over it.
+It never clicks Place bet/confirm and does not require `AllowAutomatedBetExecution`.
+Nothing is recorded as a placed bet.

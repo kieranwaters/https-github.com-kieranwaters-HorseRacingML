@@ -408,6 +408,212 @@ namespace HorseRacingML.Controllers
 
         [HttpPost]
         [ValidateAntiForgeryToken]
+        public async Task<IActionResult> PrepareBetfairBackBet(
+            [FromServices] BetfairNavigationService betfair,
+            string reportKey,
+            string marketId,
+            string? selectionId,
+            string? horseName,
+            SimulatorBetSide betSide = SimulatorBetSide.Back,
+            bool allSelections = false)
+        {
+            var state = DayReportStateStore.Get(reportKey);
+            if (state is null)
+            {
+                _status.Update("Day report session expired; generate the Day Report again.");
+                return RedirectToAction(nameof(Index));
+            }
+
+            if (betSide != SimulatorBetSide.Back && betSide != SimulatorBetSide.Lay)
+            {
+                return DayReportWithMessage(
+                    state,
+                    "Choose either Back or Lay to prefill a Betfair bet.",
+                    isError: true);
+            }
+
+            RaceDayReport? race;
+            string? marketUrl;
+            var items = new List<BetfairBetSlipItem>();
+            string? errorMessage = null;
+            lock (state.SyncRoot)
+            {
+                race = state.Report.Races.FirstOrDefault(candidate =>
+                    string.Equals(candidate.MarketId, marketId, StringComparison.OrdinalIgnoreCase));
+                if (race is null)
+                {
+                    return DayReportWithMessage(
+                        state,
+                        $"Race {marketId} was not found in the saved Day Report.",
+                        isError: true);
+                }
+
+                marketUrl = race.MarketUrl;
+                if (string.IsNullOrWhiteSpace(marketUrl))
+                {
+                    return DayReportWithMessage(
+                        state,
+                        "This race has no captured Betfair market URL; regenerate the Day Report first.",
+                        isError: true);
+                }
+
+                if (allSelections)
+                {
+                    foreach (var raceRunner in race.Runners)
+                    {
+                        if (string.IsNullOrWhiteSpace(raceRunner.SelectionId) &&
+                            string.IsNullOrWhiteSpace(raceRunner.HorseName))
+                        {
+                            continue;
+                        }
+
+                        var requiredOdds = BetfairBetSlipPlanner.CalculateRequiredOdds(
+                            race,
+                            raceRunner,
+                            state.Filter,
+                            betSide);
+                        if (!requiredOdds.HasValue)
+                        {
+                            continue;
+                        }
+
+                        items.Add(new BetfairBetSlipItem
+                        {
+                            SelectionId = raceRunner.SelectionId,
+                            HorseName = raceRunner.HorseName,
+                            RequiredOdds = requiredOdds.Value
+                        });
+                    }
+
+                    if (items.Count == 0)
+                    {
+                        errorMessage =
+                            $"No {betSide} bets in {race.RaceTitle ?? race.MarketId} can satisfy the current filter thresholds.";
+                    }
+                }
+                else
+                {
+                    var runner = FindRunnerForBetSlip(race, selectionId, horseName);
+                    if (runner is null)
+                    {
+                        return DayReportWithMessage(
+                            state,
+                            $"The selected runner was not found in {race.RaceTitle ?? race.MarketId}.",
+                            isError: true);
+                    }
+
+                    var requiredOdds = BetfairBetSlipPlanner.CalculateRequiredOdds(
+                        race,
+                        runner,
+                        state.Filter,
+                        betSide);
+                    if (!requiredOdds.HasValue)
+                    {
+                        errorMessage =
+                            $"No {betSide} odds can make {runner.HorseName ?? runner.SelectionId ?? "this runner"} pass the current filter. Check the filter's bet side, AI probability limits, Min/Max odds and Max edge.";
+                    }
+                    else
+                    {
+                        items.Add(new BetfairBetSlipItem
+                        {
+                            SelectionId = runner.SelectionId,
+                            HorseName = runner.HorseName,
+                            RequiredOdds = requiredOdds.Value
+                        });
+                    }
+                }
+            }
+
+            if (errorMessage is not null)
+            {
+                return DayReportWithMessage(state, errorMessage, isError: true);
+            }
+
+            try
+            {
+                var result = await betfair.PrepareBetSlipAsync(
+                    new BetfairBetSlipPreparation
+                    {
+                        MarketId = race.MarketId,
+                        MarketUrl = marketUrl,
+                        BetSide = betSide,
+                        Items = items
+                    },
+                    HttpContext.RequestAborted);
+
+                lock (state.SyncRoot)
+                {
+                    if (result.Bankroll.HasValue && result.Bankroll.Value > 0m)
+                    {
+                        state.Report.Bankroll = result.Bankroll.Value;
+                        state.Filter.StartingBankroll = result.Bankroll.Value;
+                        DayReportRecommendationService.Apply(state.Report, state.Filter, state.Snapshots);
+                    }
+                }
+
+                _status.Update(result.Message);
+                TempData["DayReportMessage"] = result.Message;
+                TempData["DayReportMessageKind"] = result.Success ? "success" : "danger";
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to prepare a Betfair bet slip for market {MarketId}.", marketId);
+                var message =
+                    $"Could not prepare the Betfair {betSide} bet slip for {race.RaceTitle ?? marketId}: {ex.Message}";
+                _status.Update(message);
+                TempData["DayReportMessage"] = message;
+                TempData["DayReportMessageKind"] = "danger";
+            }
+
+            return View("DayReport", state.Report);
+        }
+
+        private static RunnerDayReport? FindRunnerForBetSlip(
+            RaceDayReport race,
+            string? selectionId,
+            string? horseName)
+        {
+            if (!string.IsNullOrWhiteSpace(selectionId))
+            {
+                var bySelectionId = race.Runners.FirstOrDefault(candidate =>
+                    !string.IsNullOrWhiteSpace(candidate.SelectionId) &&
+                    string.Equals(candidate.SelectionId.Trim(), selectionId.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (bySelectionId is not null)
+                {
+                    return bySelectionId;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(horseName))
+            {
+                var byHorseName = race.Runners.FirstOrDefault(candidate =>
+                    !string.IsNullOrWhiteSpace(candidate.HorseName) &&
+                    string.Equals(candidate.HorseName.Trim(), horseName.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (byHorseName is not null)
+                {
+                    return byHorseName;
+                }
+            }
+
+            return string.IsNullOrWhiteSpace(selectionId) && string.IsNullOrWhiteSpace(horseName)
+                ? BetfairBetSlipPlanner.SelectDefaultBackRunner(race)
+                : null;
+        }
+
+        private IActionResult DayReportWithMessage(DayReportState state, string message, bool isError)
+        {
+            if (isError)
+            {
+                _status.Update(message);
+            }
+
+            TempData["DayReportMessage"] = message;
+            TempData["DayReportMessageKind"] = isError ? "danger" : "success";
+            return View("DayReport", state.Report);
+        }
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public async Task<IActionResult> OptimizeDayReportFilter(
             string reportKey,
             [FromServices] BettingSimulatorStore simulatorStore,

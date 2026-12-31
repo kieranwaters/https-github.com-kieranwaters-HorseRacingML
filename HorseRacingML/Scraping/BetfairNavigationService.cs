@@ -1,7 +1,8 @@
-﻿using HorseRacingML.Configuration;
+using HorseRacingML.Configuration;
 using HorseRacingML.Data;
 using HorseRacingML.ML;
 using HorseRacingML.Models;
+using HorseRacingML.Services;
 using Microsoft.Extensions.Configuration;
 using OpenQA.Selenium;
 using OpenQA.Selenium.Chrome;
@@ -559,7 +560,7 @@ namespace HorseRacingML.Scraping
                             el.getAttribute('title')
                         ].filter(Boolean).join(' ').toLowerCase();
                     };
-                    const currencyPattern = /(?:£|€|\$)\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:GBP|EUR|USD)/i;
+                    const currencyPattern = /(?:�|�|\$)\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:GBP|EUR|USD)/i;
                     const numericOnlyPattern = /^(?:\d{1,3}(?:,\d{3})*|\d+)\.\d{2}$/;
                     const exactContext = /balance|wallet|funds|account/i;
                     const looseContext = /balanc|wallet|funds|available|account/i;
@@ -595,7 +596,7 @@ namespace HorseRacingML.Scraping
                             }
 
                             // Balance may be rendered as a separate numeric element
-                            // inside a labelled parent, e.g. <span>£</span><span>123.45</span>.
+                            // inside a labelled parent, e.g. <span>�</span><span>123.45</span>.
                             if (text && text.length <= 24 && /^\d[\d,]*(?:\.\d+)?$/.test(text)) {
                                 let ancestorAttrs = '';
                                 let ancestorText = '';
@@ -719,10 +720,10 @@ namespace HorseRacingML.Scraping
             }
 
             // Balance widgets frequently include surrounding labels such as
-            // "Available balance: £1,234.56" or "1,234.56 GBP".
+            // "Available balance: �1,234.56" or "1,234.56 GBP".
             var currencyMatch = Regex.Match(
                 trimmed,
-                @"(?:£|€|\$)\s*(?<amount>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)|(?<amount>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:GBP|EUR|USD)",
+                @"(?:�|�|\$)\s*(?<amount>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)|(?<amount>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:GBP|EUR|USD)",
                 RegexOptions.IgnoreCase);
             var amountText = currencyMatch.Success
                 ? currencyMatch.Groups["amount"].Value
@@ -806,7 +807,8 @@ namespace HorseRacingML.Scraping
         /// </summary>
         public async Task<T> LoginOpenRaceTabsAndRunAsync<T>(
             Func<IWebDriver, T> action,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            bool skipWhenManualBetSlipActive = false)
         {
             if (action is null)
             {
@@ -815,9 +817,17 @@ namespace HorseRacingML.Scraping
 
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             string? baseHandle = null;
+            var touchedDriver = false;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (skipWhenManualBetSlipActive && HasActiveManualBetSlipLease)
+                {
+                    Console.WriteLine("\t[Betfair] Skipping background race-tab scan while a manual bet slip is open.");
+                    return default!;
+                }
+
+                touchedDriver = true;
                 await LoginCoreAsync().ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 try
@@ -834,13 +844,16 @@ namespace HorseRacingML.Scraping
             }
             finally
             {
-                try
+                if (touchedDriver)
                 {
-                    CloseAllTabsExcept(Driver, baseHandle);
-                }
-                catch
-                {
-                    // Tab cleanup must not mask the capture result.
+                    try
+                    {
+                        CloseAllTabsExcept(Driver, baseHandle);
+                    }
+                    catch
+                    {
+                        // Tab cleanup must not mask the capture result.
+                    }
                 }
                 _gate.Release();
             }
@@ -1042,6 +1055,842 @@ namespace HorseRacingML.Scraping
                 d.Url.Contains("horse-racing", StringComparison.OrdinalIgnoreCase) ||
                 d.Url.Contains("horse-racing-betting-7", StringComparison.OrdinalIgnoreCase));
         }
+        private long _manualBetSlipLeaseUntilTicks;
+
+        /// <summary>
+        /// True while the user has a manually prepared Betfair bet slip open.
+        /// Background book captures check this so they do not navigate the
+        /// shared browser away or open every race tab over the manual slip.
+        /// </summary>
+        public bool HasActiveManualBetSlipLease =>
+            DateTime.UtcNow.Ticks < Interlocked.Read(ref _manualBetSlipLeaseUntilTicks);
+
+        private void ExtendManualBetSlipLease(TimeSpan? duration = null)
+        {
+            var until = DateTime.UtcNow.Add(duration ?? TimeSpan.FromHours(12));
+            Interlocked.Exchange(ref _manualBetSlipLeaseUntilTicks, until.Ticks);
+        }
+
+        private async Task EnsureLoggedInAsync()
+        {
+            bool hasActiveSession = false;
+            try
+            {
+                if (_driver is not null)
+                {
+                    var url = _driver.Url ?? string.Empty;
+                    var onBetfair = url.Contains("betfair.com", StringComparison.OrdinalIgnoreCase);
+                    var onLoginPage =
+                        url.Contains("login", StringComparison.OrdinalIgnoreCase) ||
+                        url.Contains("identitysso", StringComparison.OrdinalIgnoreCase);
+
+                    if (onBetfair && !onLoginPage)
+                    {
+                        if (_driver.PageSource.Contains("My Account", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasActiveSession = true;
+                        }
+                        else
+                        {
+                            // Betfair market pages often omit the "My Account"
+                            // text; the authenticated header/navigation widgets
+                            // are enough to know the session is still live.
+                            try
+                            {
+                                hasActiveSession = _driver.FindElements(By.CssSelector(
+                                    "bf-ssc-header, bf-navigation-lhm, #ssc-wallet-balance-value, #header_wallet_balance, [data-testid='balance'], [data-testid*='balance']")).Count > 0;
+                            }
+                            catch
+                            {
+                                hasActiveSession = false;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                hasActiveSession = false;
+            }
+
+            if (!hasActiveSession)
+            {
+                await LoginCoreAsync().ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Opens a single race in the Betfair browser window, adds the chosen
+        /// runner to the bet slip as a Back or Lay selection, and fills the
+        /// filter-required odds and an affordable stake (default �1, capped at
+        /// the available balance; for lay bets the liability is capped instead).
+        /// This is deliberately non-submitting: it never clicks a Place bet or
+        /// confirm control, and leaves the race tab and bet slip open for the
+        /// user to review and submit manually.
+        /// </summary>
+        public async Task<BetfairBetSlipPreparationResult> PrepareBetSlipAsync(
+            BetfairBetSlipPreparation request,
+            CancellationToken cancellationToken = default)
+        {
+            if (request is null)
+            {
+                throw new ArgumentNullException(nameof(request));
+            }
+
+            var isLay = request.BetSide == SimulatorBetSide.Lay;
+            var sideLabel = isLay ? "Lay" : "Back";
+            var priceSideKey = isLay ? "lay" : "back";
+
+            if (string.IsNullOrWhiteSpace(request.MarketUrl))
+            {
+                return new BetfairBetSlipPreparationResult
+                {
+                    Success = false,
+                    BetSide = request.BetSide,
+                    Message = "This race has no captured Betfair market URL; regenerate the Day Report first."
+                };
+            }
+
+            if (request.Items is null || request.Items.Count == 0)
+            {
+                return new BetfairBetSlipPreparationResult
+                {
+                    Success = false,
+                    BetSide = request.BetSide,
+                    Message = "No selections were supplied to prefill."
+                };
+            }
+
+            var items = request.Items
+                .Where(item => item is not null && item.RequiredOdds > 1m)
+                .ToList();
+            if (items.Count == 0)
+            {
+                return new BetfairBetSlipPreparationResult
+                {
+                    Success = false,
+                    BetSide = request.BetSide,
+                    Message = $"No {sideLabel} selections had valid filter-required odds."
+                };
+            }
+
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await EnsureLoggedInAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var driver = Driver;
+                CloseAllTabsExcept(driver, driver.CurrentWindowHandle);
+                ExtendManualBetSlipLease();
+                driver.Navigate().GoToUrl(request.MarketUrl.Trim());
+
+                var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(30))
+                {
+                    PollingInterval = TimeSpan.FromMilliseconds(300)
+                };
+
+                try
+                {
+                    wait.Until(d => d.FindElements(By.CssSelector(".runner-line")).Count > 0);
+                }
+                catch (WebDriverTimeoutException)
+                {
+                    return new BetfairBetSlipPreparationResult
+                    {
+                        Success = false,
+                        BetSide = request.BetSide,
+                        Message = "Timed out waiting for the Betfair race page to load."
+                    };
+                }
+
+                var refreshedBankroll = TryRefreshBankrollFromPage(timeoutSeconds: 6);
+                if (refreshedBankroll.HasValue && refreshedBankroll.Value >= 0m)
+                {
+                    _bankroll = refreshedBankroll.Value;
+                }
+
+                var bankroll = refreshedBankroll
+                    ?? (_bankroll > 0m ? _bankroll : _configuredBankroll);
+                if (bankroll <= 0m)
+                {
+                    return new BetfairBetSlipPreparationResult
+                    {
+                        Success = false,
+                        BetSide = request.BetSide,
+                        Bankroll = bankroll,
+                        Message = $"Available Betfair balance ({bankroll.ToString("0.00", CultureInfo.InvariantCulture)}) is too low to prefill a {sideLabel.ToLowerInvariant()} bet."
+                    };
+                }
+
+                var js = (IJavaScriptExecutor)driver;
+                var rows = driver.FindElements(By.CssSelector(".runner-line")).ToList();
+
+                var existingSlipSelections = FindBetSlipStakeInputs(driver).Count;
+                if (existingSlipSelections > 0)
+                {
+                    TryClearBetSlip(js);
+                    var clearWait = new WebDriverWait(driver, TimeSpan.FromSeconds(3))
+                    {
+                        PollingInterval = TimeSpan.FromMilliseconds(200)
+                    };
+                    try
+                    {
+                        clearWait.Until(d => FindBetSlipStakeInputs(d).Count == 0);
+                    }
+                    catch (WebDriverTimeoutException)
+                    {
+                        // Fall through and target the newest slip selection.
+                    }
+
+                    existingSlipSelections = FindBetSlipStakeInputs(driver).Count;
+                }
+
+                var filled = new List<(string Label, decimal Stake, decimal? Odds, decimal? Liability)>();
+                var skipped = new List<string>();
+                var remainingBankroll = bankroll;
+                string? lastFailure = null;
+
+                foreach (var item in items)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var label = FormatRunnerLabel(item);
+                    var row = FindRunnerRow(js, rows, item.SelectionId, item.HorseName);
+                    if (row is null)
+                    {
+                        lastFailure = $"Could not find {label} on the Betfair race page.";
+                        skipped.Add(label);
+                        continue;
+                    }
+
+                    decimal plannedStake;
+                    if (isLay)
+                    {
+                        plannedStake = BettingMath.CalculateAffordableLayStake(remainingBankroll, item.RequiredOdds, 1.00m);
+                        if (plannedStake <= 0m)
+                        {
+                            lastFailure = $"Available Betfair balance ({remainingBankroll.ToString("0.00", CultureInfo.InvariantCulture)}) is too low to cover a lay liability for {label} at {item.RequiredOdds.ToString("0.##", CultureInfo.InvariantCulture)}.";
+                            skipped.Add(label);
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        plannedStake = BettingMath.CalculateAffordableBackStake(remainingBankroll, 1.00m);
+                        if (plannedStake <= 0m)
+                        {
+                            lastFailure = $"Available Betfair balance ({remainingBankroll.ToString("0.00", CultureInfo.InvariantCulture)}) is too low to prefill {label}.";
+                            skipped.Add(label);
+                            continue;
+                        }
+                    }
+
+                    var priceButton = js.ExecuteScript(
+                        FindFirstPriceButtonScript,
+                        row,
+                        priceSideKey) as IWebElement;
+                    if (priceButton is null)
+                    {
+                        lastFailure = $"Could not find a {sideLabel} price for {label} on the Betfair race page.";
+                        skipped.Add(label);
+                        continue;
+                    }
+
+                    MarkExistingBetSlipInputs(js);
+                    try
+                    {
+                        js.ExecuteScript("arguments[0].scrollIntoView({block:'center'});", priceButton);
+                        priceButton.Click();
+                    }
+                    catch (Exception)
+                    {
+                        try
+                        {
+                            js.ExecuteScript("arguments[0].click();", priceButton);
+                        }
+                        catch (Exception ex)
+                        {
+                            lastFailure = $"Could not add {label} to the Betfair bet slip: {ex.Message}";
+                            skipped.Add(label);
+                            continue;
+                        }
+                    }
+
+                    try
+                    {
+                        wait.Until(d => FindBetSlipStakeInputs(d).Count > existingSlipSelections);
+                    }
+                    catch (WebDriverTimeoutException)
+                    {
+                        lastFailure = $"Betfair did not add {label} to the bet slip.";
+                        skipped.Add(label);
+                        continue;
+                    }
+
+                    existingSlipSelections = FindBetSlipStakeInputs(driver).Count;
+                    var populated = PopulateLatestBetSlipSelection(
+                        js,
+                        plannedStake,
+                        item.RequiredOdds,
+                        item.HorseName ?? label);
+                    if (!populated.StakeSet)
+                    {
+                        lastFailure = $"{label} was added to the Betfair bet slip, but the stake input could not be prefilled. Nothing was submitted.";
+                        skipped.Add(label);
+                        continue;
+                    }
+
+                    var resolvedStake = populated.StakeValue ?? plannedStake;
+                    var resolvedOdds = populated.OddsSet && populated.OddsValue.HasValue
+                        ? populated.OddsValue
+                        : item.RequiredOdds;
+                    var resolvedLiability = isLay && resolvedOdds.HasValue && resolvedOdds.Value > 1m
+                        ? decimal.Round(resolvedStake * (resolvedOdds.Value - 1m), 2, MidpointRounding.AwayFromZero)
+                        : (decimal?)null;
+
+                    if (isLay)
+                    {
+                        remainingBankroll -= resolvedLiability
+                            ?? decimal.Round(plannedStake * (item.RequiredOdds - 1m), 2, MidpointRounding.AwayFromZero);
+                    }
+                    else
+                    {
+                        remainingBankroll -= resolvedStake;
+                    }
+
+                    if (remainingBankroll < 0m)
+                    {
+                        remainingBankroll = 0m;
+                    }
+
+                    filled.Add((label, resolvedStake, resolvedOdds, resolvedLiability));
+                }
+
+                if (filled.Count == 0)
+                {
+                    return new BetfairBetSlipPreparationResult
+                    {
+                        Success = false,
+                        BetSide = request.BetSide,
+                        Bankroll = bankroll,
+                        Message = lastFailure ?? $"Could not prefill any {sideLabel} selections in the Betfair bet slip. Nothing was submitted."
+                    };
+                }
+
+                var totalStake = filled.Sum(entry => entry.Stake);
+                var totalLiability = isLay
+                    ? filled.Where(entry => entry.Liability.HasValue).Sum(entry => entry.Liability!.Value)
+                    : (decimal?)null;
+                string message;
+                if (filled.Count == 1)
+                {
+                    var single = filled[0];
+                    var oddsText = single.Odds.HasValue && single.Odds.Value > 1m
+                        ? single.Odds.Value.ToString("0.##", CultureInfo.InvariantCulture)
+                        : "the current price";
+                    var capNote = single.Stake < 1.00m
+                        ? " (capped at your available balance)"
+                        : string.Empty;
+                    var liabilityText = single.Liability.HasValue
+                        ? $" (liability �{single.Liability.Value.ToString("0.00", CultureInfo.InvariantCulture)})"
+                        : string.Empty;
+                    message =
+                        $"Betfair bet slip prefilled: {sideLabel} {single.Label} at {oddsText} (filter-required odds) for �{single.Stake.ToString("0.00", CultureInfo.InvariantCulture)} stake{liabilityText}{capNote}. " +
+                        "Nothing was submitted � review and place the bet yourself in the Betfair window.";
+                }
+                else
+                {
+                    var names = string.Join(", ", filled.Take(6).Select(entry => entry.Label));
+                    if (filled.Count > 6)
+                    {
+                        names += $", +{filled.Count - 6} more";
+                    }
+
+                    var capNote = filled.Any(entry => entry.Stake < 1.00m)
+                        ? " (capped by available balance)"
+                        : string.Empty;
+                    var liabilityText = totalLiability.HasValue
+                        ? $" (total liability �{totalLiability.Value.ToString("0.00", CultureInfo.InvariantCulture)})"
+                        : string.Empty;
+                    message =
+                        $"Betfair bet slip prefilled: {filled.Count} {sideLabel} bets for {names} at filter-required odds, total �{totalStake.ToString("0.00", CultureInfo.InvariantCulture)} stake{liabilityText}{capNote}. " +
+                        "Nothing was submitted � review and submit the bets yourself in the Betfair window.";
+                }
+
+                if (skipped.Count > 0)
+                {
+                    message += $" Skipped {skipped.Count} selection(s): {string.Join(", ", skipped.Take(4))}{(skipped.Count > 4 ? ", ..." : string.Empty)}.";
+                }
+
+                Console.WriteLine($"\t[Betfair] {message}");
+                return new BetfairBetSlipPreparationResult
+                {
+                    Success = true,
+                    Message = message,
+                    HorseName = filled.Count == 1 ? filled[0].Label : null,
+                    BetSide = request.BetSide,
+                    SelectionCount = filled.Count,
+                    Stake = totalStake,
+                    Odds = filled.Count == 1 ? filled[0].Odds : null,
+                    Bankroll = bankroll,
+                    Liability = totalLiability
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new BetfairBetSlipPreparationResult
+                {
+                    Success = false,
+                    BetSide = request.BetSide,
+                    Message = $"Could not prepare the Betfair bet slip: {ex.Message}"
+                };
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        private static string FormatRunnerLabel(BetfairBetSlipItem item)
+        {
+            if (!string.IsNullOrWhiteSpace(item.HorseName))
+            {
+                return item.HorseName.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.SelectionId))
+            {
+                return $"selection {item.SelectionId.Trim()}";
+            }
+
+            return "the selected runner";
+        }
+
+        private static decimal? ParseLivePrice(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return null;
+            }
+
+            var match = Regex.Match(text, @"\d+(?:\.\d+)?");
+            if (!match.Success)
+            {
+                return null;
+            }
+
+            return decimal.TryParse(
+                       match.Value,
+                       NumberStyles.Number,
+                       CultureInfo.InvariantCulture,
+                       out var value) &&
+                   value > 1m
+                ? value
+                : null;
+        }
+
+        private static IWebElement? FindRunnerRow(
+            IJavaScriptExecutor js,
+            IReadOnlyList<IWebElement> rows,
+            string? selectionId,
+            string? horseName)
+        {
+            if (rows.Count == 0)
+            {
+                return null;
+            }
+
+            var wantedSelectionId = selectionId?.Trim();
+            var wantedHorse = NormalizeRunnerName(horseName);
+            IWebElement? horseMatch = null;
+
+            foreach (var row in rows)
+            {
+                IDictionary<string, object>? data = null;
+                try
+                {
+                    data = js.ExecuteScript(BetfairBookExtraction.RunnerScript, row) as IDictionary<string, object>;
+                }
+                catch
+                {
+                    // Keep checking other rows if a row re-renders mid-scan.
+                }
+
+                string? rowSelectionId = null;
+                string? rowHorse = null;
+                if (data is not null)
+                {
+                    if (data.TryGetValue("selectionId", out var selectionObj))
+                    {
+                        rowSelectionId = selectionObj?.ToString();
+                    }
+
+                    if (data.TryGetValue("horse", out var horseObj))
+                    {
+                        rowHorse = horseObj?.ToString();
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(wantedSelectionId) &&
+                    !string.IsNullOrWhiteSpace(rowSelectionId) &&
+                    string.Equals(rowSelectionId.Trim(), wantedSelectionId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return row;
+                }
+
+                if (horseMatch is null &&
+                    !string.IsNullOrEmpty(wantedHorse) &&
+                    string.Equals(NormalizeRunnerName(rowHorse), wantedHorse, StringComparison.Ordinal))
+                {
+                    horseMatch = row;
+                }
+            }
+
+            return horseMatch;
+        }
+
+        private static string NormalizeRunnerName(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            var withoutBrackets = Regex.Replace(value, @"\s*[\(\[][^\)\]]*[\)\]]\s*", " ");
+            return Regex.Replace(withoutBrackets.Trim().ToLowerInvariant(), "[^a-z0-9]+", " ").Trim();
+        }
+
+        private static IReadOnlyList<IWebElement> FindBetSlipStakeInputs(IWebDriver driver)
+        {
+            var selectors = new[]
+            {
+                "input.betslip-size-input",
+                "input[data-testid='betslip-stake-input']",
+                "input[data-testid='bet-slip-input']",
+                "input[data-testid='size-input']",
+                "div.betslip-selection input[type='text']"
+            };
+
+            foreach (var selector in selectors)
+            {
+                try
+                {
+                    var found = driver
+                        .FindElements(By.CssSelector(selector))
+                        .Where(e => e.Displayed)
+                        .ToList();
+
+                    if (found.Count > 0)
+                    {
+                        return found;
+                    }
+                }
+                catch (NoSuchElementException)
+                {
+                }
+                catch (StaleElementReferenceException)
+                {
+                }
+            }
+
+            return Array.Empty<IWebElement>();
+        }
+
+        private static void MarkExistingBetSlipInputs(IJavaScriptExecutor js)
+        {
+            try
+            {
+                js.ExecuteScript(@"
+                    const isVisible = el => {
+                        if (!el) { return false; }
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden') { return false; }
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                    };
+                    const isTextInput = el => {
+                        const type = (el.getAttribute('type') || 'text').toLowerCase();
+                        return type === 'text' || type === 'number' || type === '';
+                    };
+                    Array.from(document.querySelectorAll('input'))
+                        .filter(isVisible)
+                        .filter(isTextInput)
+                        .forEach(el => el.setAttribute('data-hr-seen', '1'));
+                ");
+            }
+            catch
+            {
+                // Best effort marking only helps identify the newly added row.
+            }
+        }
+
+        private static bool TryClearBetSlip(IJavaScriptExecutor js)
+        {
+            try
+            {
+                var result = js.ExecuteScript(@"
+                    const selectors = ['bf-betslip', '[data-testid*=""betslip""]', '.betslip', '#betslip', 'div.betslip', 'div.bets-container', '[class*=""bets-container""]'];
+                    const roots = [];
+                    for (const selector of selectors) {
+                        document.querySelectorAll(selector).forEach(el => {
+                            if (!roots.includes(el)) roots.push(el);
+                        });
+                    }
+                    if (!roots.length) roots.push(document);
+                    for (const root of roots) {
+                        const controls = Array.from(root.querySelectorAll('button, a, [role=""button""], [ng-click]'));
+                        for (const el of controls) {
+                            const text = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim().toLowerCase();
+                            if (text === 'clear' || text === 'clear all' || text === 'clear betslip' || text.includes('clear bet') ||
+                                text === 'cancel all selections' || text === 'cancel all' || text === 'remove all') {
+                                el.click();
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                ");
+                return result is bool cleared && cleared;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private readonly record struct BetSlipPopulateResult(
+            bool StakeSet,
+            bool OddsSet,
+            decimal? StakeValue,
+            decimal? OddsValue);
+
+        private static BetSlipPopulateResult PopulateLatestBetSlipSelection(
+            IJavaScriptExecutor js,
+            decimal stake,
+            decimal? odds,
+            string? runnerName)
+        {
+            var stakeText = stake.ToString("0.##", CultureInfo.InvariantCulture);
+            var oddsText = odds.HasValue && odds.Value > 1m
+                ? odds.Value.ToString("0.##", CultureInfo.InvariantCulture)
+                : null;
+
+            var raw = js.ExecuteScript(
+                PopulateBetSlipScript,
+                stakeText,
+                oddsText,
+                runnerName ?? string.Empty) as IDictionary<string, object>;
+            if (raw is null)
+            {
+                return new BetSlipPopulateResult(false, false, null, null);
+            }
+
+            bool ReadBool(string key) =>
+                raw.TryGetValue(key, out var value) && value is bool flag && flag;
+
+            decimal? ReadDecimal(string key)
+            {
+                if (!raw.TryGetValue(key, out var value) || value is null)
+                {
+                    return null;
+                }
+
+                return decimal.TryParse(
+                    value.ToString(),
+                    NumberStyles.Number,
+                    CultureInfo.InvariantCulture,
+                    out var parsed)
+                    ? parsed
+                    : null;
+            }
+
+            return new BetSlipPopulateResult(
+                ReadBool("stakeSet"),
+                ReadBool("oddsSet"),
+                ReadDecimal("stakeValue"),
+                ReadDecimal("oddsValue"));
+        }
+
+        private const string FindFirstPriceButtonScript = @"
+            const row = arguments[0];
+            const side = ((arguments[1] || 'back') + '').toLowerCase();
+            if (!row) { return null; }
+            const isVisible = el => {
+                if (!el) { return false; }
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') { return false; }
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            };
+            let buttons = Array.from(row.querySelectorAll('ours-price-button'))
+                .filter(el => (el.getAttribute('type') || '').toLowerCase() === side);
+            if (!buttons.length) {
+                const cells = Array.from(row.querySelectorAll('.bet-buttons.' + side + '-cell, .' + side + '-cell'));
+                for (const cell of cells) {
+                    buttons.push(...Array.from(cell.querySelectorAll('ours-price-button, button')));
+                }
+            }
+            if (!buttons.length) {
+                buttons = Array.from(row.querySelectorAll('button')).filter(el => {
+                    const cls = ((el.className || '') + ' ' + ((el.parentElement && el.parentElement.className) || '')).toString().toLowerCase();
+                    return cls.includes(side) && !cls.includes(side + ' all');
+                });
+            }
+            buttons = buttons.filter(isVisible);
+            if (!buttons.length) { return null; }
+            const first = buttons[0];
+            return first.querySelector('button') || first;
+        ";
+
+        private const string ReadPriceTextScript = @"
+            const el = arguments[0];
+            if (!el) { return ''; }
+            const labels = Array.from(el.querySelectorAll('label, .bet-button-price, span'))
+                .map(node => (node.textContent || '').trim())
+                .filter(Boolean);
+            for (const label of labels) {
+                if (/^\d+(?:\.\d+)?$/.test(label)) { return label; }
+            }
+            const match = (el.textContent || '').match(/\d+(?:\.\d+)?/);
+            return match ? match[0] : '';
+        ";
+
+        private const string PopulateBetSlipScript = @"
+            const stakeText = arguments[0];
+            const oddsText = arguments[1];
+            const runnerName = ((arguments[2] || '') + '').trim().toLowerCase();
+            const normalize = value => ((value || '') + '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+            const isVisible = el => {
+                if (!el) { return false; }
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') { return false; }
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            };
+            const isTextInput = el => {
+                const type = (el.getAttribute('type') || 'text').toLowerCase();
+                return type === 'text' || type === 'number' || type === '';
+            };
+            const visibleTextInputs = root => Array.from(root.querySelectorAll('input'))
+                .filter(isVisible)
+                .filter(isTextInput);
+
+            const unseen = visibleTextInputs(document)
+                .filter(el => el.getAttribute('data-hr-seen') !== '1');
+            const hasExactlyNewRow = unseen.length === 2;
+
+            const containers = Array.from(document.querySelectorAll(
+                'section.betslip__editable-bet, bf-betslip-editable-bet, div.betslip-selection, bf-betslip-selection, [data-testid=""betslip-selection""], [class*=""betslip-selection""], [class*=""betslip__selection""]'
+            )).filter(isVisible);
+
+            let targetContainer = null;
+            if (hasExactlyNewRow) {
+                targetContainer = containers.find(container => unseen.every(input => container.contains(input))) || null;
+            }
+            if (!targetContainer && containers.length) {
+                const wanted = normalize(runnerName);
+                if (wanted) {
+                    targetContainer = containers.find(container =>
+                        normalize(container.textContent).includes(wanted)) || null;
+                }
+            }
+            if (!targetContainer && containers.length) {
+                targetContainer = containers[containers.length - 1];
+            }
+
+            let inputs = [];
+            if (targetContainer) {
+                inputs = visibleTextInputs(targetContainer);
+            } else if (hasExactlyNewRow) {
+                inputs = unseen;
+            } else {
+                const all = visibleTextInputs(document);
+                inputs = all.slice(Math.max(0, all.length - 2));
+            }
+
+            const attrText = el => [
+                el.className,
+                el.id,
+                el.name,
+                el.placeholder,
+                el.getAttribute('aria-label'),
+                el.getAttribute('data-testid')
+            ].filter(Boolean).join(' ').toLowerCase();
+
+            let stakeInput = inputs.find(el =>
+                el.matches && el.matches('input.betslip-size-input, input[data-testid=""betslip-stake-input""], input[data-testid=""bet-slip-input""], input[data-testid=""size-input""]')) || null;
+            if (!stakeInput) {
+                stakeInput = inputs.find(el => /stake|size|amount/.test(attrText(el))) || null;
+            }
+
+            let oddsInput = inputs.find(el =>
+                el !== stakeInput &&
+                el.matches && el.matches('input.betslip-price-ladder__input, input.betslip-odds-input, input[data-testid=""betslip-odds-input""], input[data-testid=""bet-slip-odds-input""], input[data-testid=""odds-input""], input[data-testid=""price-input""]')) || null;
+            if (!oddsInput) {
+                oddsInput = inputs.find(el =>
+                    el !== stakeInput &&
+                    /odds|price/.test(attrText(el)) &&
+                    !/stake|size|amount/.test(attrText(el))) || null;
+            }
+
+            if (!oddsInput && !stakeInput && inputs.length >= 2) {
+                oddsInput = inputs[0];
+                stakeInput = inputs[1];
+            } else {
+                if (!oddsInput && inputs.length > 1) {
+                    const remaining = inputs.filter(el => el !== stakeInput);
+                    oddsInput = remaining.length ? remaining[0] : null;
+                }
+                if (!stakeInput && inputs.length > 1) {
+                    const remaining = inputs.filter(el => el !== oddsInput);
+                    stakeInput = remaining.length ? remaining[remaining.length - 1] : null;
+                }
+                if (!stakeInput && inputs.length === 1) {
+                    stakeInput = inputs[0];
+                }
+            }
+
+            const setValue = (el, value) => {
+                if (!el) { return; }
+                el.focus();
+                const proto = Object.getPrototypeOf(el);
+                const descriptor = Object.getOwnPropertyDescriptor(proto, 'value') ||
+                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                const setter = descriptor && descriptor.set;
+                if (setter) { setter.call(el, value); } else { el.value = value; }
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Unidentified' }));
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+                if (typeof el.blur === 'function') { el.blur(); }
+            };
+
+            let oddsSet = false;
+            if (oddsInput && oddsText) {
+                setValue(oddsInput, oddsText);
+                oddsSet = true;
+            }
+            if (stakeInput) {
+                setValue(stakeInput, stakeText);
+            }
+            if (oddsInput && oddsInput.scrollIntoView) {
+                oddsInput.scrollIntoView({ block: 'center' });
+            } else if (stakeInput && stakeInput.scrollIntoView) {
+                stakeInput.scrollIntoView({ block: 'center' });
+            }
+
+            return {
+                stakeSet: !!stakeInput,
+                oddsSet: oddsSet,
+                stakeValue: stakeInput ? (stakeInput.value || '') : '',
+                oddsValue: oddsInput ? (oddsInput.value || '') : ''
+            };
+        ";
+
         /// <summary>
         /// Re-opens a single Day Report market on Betfair and re-parses its
         /// live odds, features and AI probabilities.
@@ -1062,25 +1911,7 @@ namespace HorseRacingML.Scraping
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                bool hasActiveSession = false;
-                try
-                {
-                    if (_driver is not null)
-                    {
-                        hasActiveSession =
-                            _driver.Url.Contains("betfair.com", StringComparison.OrdinalIgnoreCase) &&
-                            _driver.PageSource.Contains("My Account", StringComparison.OrdinalIgnoreCase);
-                    }
-                }
-                catch
-                {
-                    hasActiveSession = false;
-                }
-
-                if (!hasActiveSession)
-                {
-                    await LoginCoreAsync().ConfigureAwait(false);
-                }
+                await EnsureLoggedInAsync().ConfigureAwait(false);
 
                 var driver = Driver;
                 CloseAllTabsExcept(driver, driver.CurrentWindowHandle);

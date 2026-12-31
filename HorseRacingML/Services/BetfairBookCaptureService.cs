@@ -56,6 +56,12 @@ namespace HorseRacingML.Services
                 try { log?.Invoke(message); } catch { }
             }
 
+            if (_navigation.HasActiveManualBetSlipLease)
+            {
+                Log("Betfair book capture skipped while a manual bet slip is open.");
+                return summary;
+            }
+
             string connectionString = _configuration.GetConnectionString("HorseRacingDb")
                 ?? throw new InvalidOperationException("Connection string 'HorseRacingDb' is not configured.");
             var racingRepository = new RacingRepository(connectionString);
@@ -352,7 +358,7 @@ namespace HorseRacingML.Services
                 }
 
                 return true;
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken, skipWhenManualBetSlipActive: true).ConfigureAwait(false);
 
             Log($"[betfair-book] captured {summary.MarketsCaptured}/{summary.MarketsRead} markets, " +
                 $"{summary.MarketBookSnapshotsInserted} snapshots, {summary.Warnings} warnings.");

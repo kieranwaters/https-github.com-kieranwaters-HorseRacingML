@@ -220,6 +220,50 @@ namespace HorseRacingML.Services
             return result;
         }
 
+        /// <summary>
+        /// Returns the stake to prefill for a manual Betfair back bet: the
+        /// requested stake (default £1) capped at the available account
+        /// balance, rounded down to whole pence so it can never exceed the
+        /// balance.
+        /// </summary>
+        public static decimal CalculateAffordableBackStake(decimal bankroll, decimal requestedStake = 1m)
+        {
+            if (bankroll <= 0m || requestedStake <= 0m)
+            {
+                return 0m;
+            }
+
+            var stake = Math.Min(requestedStake, bankroll);
+            return decimal.Round(stake, 2, MidpointRounding.ToZero);
+        }
+
+        /// <summary>
+        /// Returns the backer's stake to prefill for a manual Betfair lay bet:
+        /// the requested stake (default £1) capped so the liability
+        /// (stake × (odds − 1)) does not exceed the available balance, rounded
+        /// down to whole pence.
+        /// </summary>
+        public static decimal CalculateAffordableLayStake(
+            decimal bankroll,
+            decimal decimalOdds,
+            decimal requestedStake = 1m)
+        {
+            if (bankroll <= 0m || requestedStake <= 0m || decimalOdds <= 1m)
+            {
+                return 0m;
+            }
+
+            var liabilityPerUnit = decimalOdds - 1m;
+            if (liabilityPerUnit <= 0m)
+            {
+                return 0m;
+            }
+
+            var maxAffordableStake = bankroll / liabilityPerUnit;
+            var stake = Math.Min(requestedStake, maxAffordableStake);
+            return decimal.Round(stake, 2, MidpointRounding.ToZero);
+        }
+
         public static decimal CalculateSequentialStake(decimal bankroll, decimal kellyFraction)
         {
             if (bankroll <= 0m || kellyFraction <= 0m)
