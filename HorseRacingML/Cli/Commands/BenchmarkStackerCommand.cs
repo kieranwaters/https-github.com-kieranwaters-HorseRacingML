@@ -37,6 +37,21 @@ namespace HorseRacingML.Cli.Commands
             int seed = int.TryParse(ReadOption(args, "--seed"), out var parsedSeed)
                 ? parsedSeed
                 : 42;
+            var lgbIterationsText = ReadOption(args, "--iterations");
+            if (int.TryParse(lgbIterationsText, out var lgbIterations) && lgbIterations > 0)
+            {
+                context.Configuration["Training:LightGbmIterations"] = lgbIterations.ToString();
+            }
+            var maxTrainRacesText = ReadOption(args, "--max-train-races");
+            if (int.TryParse(maxTrainRacesText, out var maxTrainRaces) && maxTrainRaces > 0)
+            {
+                context.Configuration["Training:StackerMaxTrainRaces"] = maxTrainRaces.ToString();
+            }
+            var minDateText = ReadOption(args, "--min-date");
+            if (DateTime.TryParse(minDateText, out var minDate))
+            {
+                context.Configuration["Training:StackerMinimumRaceDate"] = minDate.ToString("yyyy-MM-dd");
+            }
             string outputPath = ReadOption(args, "--output") ?? Path.Combine(
                 Path.GetTempPath(),
                 $"stacker-{templateId}-{DateTime.Now:yyyyMMdd-HHmmss}.json");

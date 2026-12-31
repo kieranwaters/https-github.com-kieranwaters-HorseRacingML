@@ -112,7 +112,7 @@ WITH windows AS
     WHERE CourseId = @CourseId
       AND WeatherDate < @RaceDate
       AND YEAR(WeatherDate) >= YEAR(@RaceDate) - @Years
-      AND ((DATEPART(dayofyear, WeatherDate) - DATEPART(dayofyear, @RaceDate) + 3650) % 3650) BETWEEN 1 AND 14
+      AND ((DATEPART(dayofyear, @RaceDate) - DATEPART(dayofyear, WeatherDate) + 3650) % 3650) BETWEEN 1 AND 14
     GROUP BY YEAR(WeatherDate)
 )
 SELECT AVG(Rain14d) AS Rain14d, AVG(SoilMoisture) AS SoilMoisture
@@ -268,7 +268,10 @@ WHEN NOT MATCHED THEN
                   WHERE CourseId = @CourseId
                     AND (@FromDate IS NULL OR RaceDate >= @FromDate)
                     AND (@ToDate IS NULL OR RaceDate <= @ToDate)
-                  ORDER BY RaceDate, ScheduledOff, RaceId",
+                  ORDER BY RaceDate,
+                           CASE WHEN ScheduledOff IS NULL THEN 1 ELSE 0 END,
+                           ScheduledOff,
+                           RaceId",
                 new { CourseId = courseId, FromDate = fromDate?.Date, ToDate = toDate?.Date }).ToList();
         }
 

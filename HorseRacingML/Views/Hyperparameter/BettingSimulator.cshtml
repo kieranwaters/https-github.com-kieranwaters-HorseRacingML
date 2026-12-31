@@ -1,6 +1,7 @@
 @model HorseRacingML.Models.BettingSimulatorViewModel
 @using System.Globalization
 @using System.Text.Json
+@using HorseRacingML.Services
 @{
     ViewData["Title"] = "Betting Simulator";
 
@@ -88,6 +89,7 @@
                         <option value="@months">@months @(months == 1 ? "month" : "months")</option>
                     }
                 </select>
+                <div class="form-text">1&ndash;@SimulatorRunRequest.MaximumMonths months, or set an exact date window below.</div>
             </div>
             <div class="col-sm-4 col-md-2">
                 <label asp-for="Run.FromDate" class="form-label">From (optional)</label>
@@ -253,9 +255,296 @@
 {
     <div class="card mt-3">
         <div class="card-body">
+            <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
+                <div>
+                    <h5 class="card-title mb-1">Optimise filter (tune then confirm)</h5>
+                    <p class="text-muted small mb-0">
+                        Exhaustively searches the core filter grid on the tune window, then validates the strongest
+                        unique bet selections on the later confirm window. Candidates are ranked by confirm-window
+                        ending bankroll adjusted for drawdown and bootstrap confidence. Filters do not need to select
+                        a bet in every eligible race.
+                    </p>
+                </div>
+                <button type="button" id="optimizeFilterButton" class="btn btn-primary">Find optimal filter</button>
+            </div>
+            <div class="row g-2 align-items-end mt-2">
+                <div class="col-auto">
+                    <label for="optimizerMode" class="form-label small mb-1">Mode</label>
+                    <select id="optimizerMode" name="OptimizerMultiFilterMode" class="form-select form-select-sm"
+                            data-optimizer-field="1">
+                        @if (Model.Filter.OptimizerMultiFilterMode)
+                        {
+                            <option value="false">Single filter</option>
+                            <option value="true" selected>Multiple filters (union)</option>
+                        }
+                        else
+                        {
+                            <option value="false" selected>Single filter</option>
+                            <option value="true">Multiple filters (union)</option>
+                        }
+                    </select>
+                </div>
+                <div class="col-auto">
+                    <label for="optimizerFilterCount" class="form-label small mb-1">Filters to combine</label>
+                    <input id="optimizerFilterCount" name="OptimizerFilterCount" class="form-control form-control-sm"
+                           type="number" min="2" max="10" step="1"
+                           value="@(Model.Filter.OptimizerFilterCount < 2 ? 2 : Model.Filter.OptimizerFilterCount)"
+                           data-optimizer-field="1" />
+                </div>
+                <div class="col-auto">
+                    <label for="optimizerMinBets" class="form-label small mb-1">Min tune bets</label>
+                    <input id="optimizerMinBets" name="OptimizerMinimumBets" class="form-control form-control-sm"
+                           type="number" min="1" max="10000" step="1" placeholder="auto"
+                           value="@Model.Filter.OptimizerMinimumBets" data-optimizer-field="1" />
+                </div>
+                <div class="col-auto">
+                    <label for="optimizerMinConfirmBets" class="form-label small mb-1">Min confirm bets</label>
+                    <input id="optimizerMinConfirmBets" name="OptimizerMinimumConfirmBets" class="form-control form-control-sm"
+                           type="number" min="1" max="10000" step="1" placeholder="auto"
+                           value="@Model.Filter.OptimizerMinimumConfirmBets" data-optimizer-field="1" />
+                </div>
+                <div class="col">
+                    <div class="form-text mt-0">
+                        Multi mode merges several filters into one deduplicated union and also lists each filter separately.
+                        Leave sample boxes blank for automatic thresholds (full snapshots: 50 tune / 16 confirm bets).
+                    </div>
+                </div>
+            </div>
+            <form id="optimizeFilterForm" method="post" action="@Url.Action("SimulatorOptimizeFilter")" class="d-none">
+                @Html.AntiForgeryToken()
+            </form>
+
+            @if (Model.Optimization is not null)
+            {
+                var optimization = Model.Optimization;
+                <div class="small text-muted mt-3 mb-2">
+                    Snapshot <strong class="text-body">@optimization.SnapshotKey</strong>
+                    &middot; @optimization.ValidationStart.ToString("yyyy-MM-dd") to
+                    @optimization.ValidationEnd.ToString("yyyy-MM-dd")
+                    &middot; tune @optimization.TuneStart.ToString("yyyy-MM-dd") to @optimization.TuneEnd.ToString("yyyy-MM-dd")
+                    &middot; confirm @optimization.ConfirmStart.ToString("yyyy-MM-dd") to @optimization.ConfirmEnd.ToString("yyyy-MM-dd")
+                    (@optimization.ConfirmPercent.ToString("0.#")% out-of-sample)
+                    @if (optimization.MultiFilterMode)
+                    {
+                        <span class="badge bg-info text-dark ms-1">Multi-filter union</span>
+                        <span class="ms-1">requested @optimization.RequestedFilterCount, combined @optimization.ActualFilterCount</span>
+                    }
+                    <br />
+                    @optimization.EvaluatedCombinations.ToString("N0") combinations evaluated
+                    (@optimization.SearchSpaceCombinations.ToString("N0") in core grid@(optimization.ExhaustiveSearchCompleted ? ", complete" : string.Empty))
+                    &middot; @optimization.UniqueBetSets.ToString("N0") unique tune bet sets
+                    &middot; @optimization.ConfirmCandidatesEvaluated.ToString("N0") confirm candidates evaluated
+                    &middot; thresholds: tune &ge; @optimization.MinimumBets bets over &ge; @optimization.MinimumBetDays day(s),
+                    confirm &ge; @optimization.MinimumConfirmBets bets over &ge; @optimization.MinimumConfirmDays day(s),
+                    across &ge; @optimization.MinimumCourses meeting(s)
+                    @if (!string.IsNullOrWhiteSpace(optimization.SearchNote))
+                    {
+                        <br />
+                        <span class="text-muted">@optimization.SearchNote</span>
+                    }
+                </div>
+                @if (optimization.Combinations.Count == 0)
+                {
+                    <div class="alert alert-warning mb-0 py-2 px-3 small">
+                        @(optimization.Message ?? "No filter combinations met the sample requirements on this snapshot.")
+                    </div>
+                }
+                else
+                {
+                    var canCombineCombinations = optimization.Combinations.Count > 1;
+                    <div class="table-responsive mt-2">
+                        <table class="table table-sm table-striped align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    @if (canCombineCombinations)
+                                    {
+                                        <th title="Select combinations to merge into a combined union filter">Use</th>
+                                    }
+                                    <th>Filter combination</th>
+                                    <th class="text-end">Tune bank</th>
+                                    <th class="text-end">Confirm bank</th>
+                                    <th class="text-end">Robust score</th>
+                                    <th class="text-end">Confirm ROI</th>
+                                    <th class="text-end">Tune / Confirm bets</th>
+                                    <th class="text-end">Confirm strike</th>
+                                    <th class="text-end">Confirm max DD</th>
+                                    <th class="text-end">Profit confidence low</th>
+                                    <th></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                            @for (int index = 0; index < optimization.Combinations.Count; index++)
+                            {
+                                var combination = optimization.Combinations[index];
+                                var combinationJson = JsonSerializer.Serialize(combination.Filter);
+                                <tr class="@(index == 0 ? "table-success" : null)">
+                                    @if (canCombineCombinations)
+                                    {
+                                        <td>
+                                            <input type="checkbox" class="form-check-input" form="applySimulatorUnionForm"
+                                                   name="filterJson" value="@combinationJson"
+                                                   aria-label="Select filter combination for combined union" />
+                                        </td>
+                                    }
+                                    <td>
+                                        @if (index == 0)
+                                        {
+                                            <span class="badge bg-success me-1">@(combination.IsPortfolio ? "Combined" : "Best")</span>
+                                        }
+                                        @if (combination.SmallSample)
+                                        {
+                                            <span class="badge bg-warning text-dark me-1" title="@combination.Warning">Small sample</span>
+                                        }
+                                        <span class="small">@combination.Summary</span>
+                                        @if (!string.IsNullOrWhiteSpace(combination.Warning))
+                                        {
+                                            <div class="small text-warning-emphasis">@combination.Warning</div>
+                                        }
+                                    </td>
+                                    <td class="text-end small">
+                                        @Money(combination.TuneEndingBankroll)
+                                        <div class="text-muted">@Money(combination.TuneProfit) &middot; @combination.TuneBetCount bets</div>
+                                    </td>
+                                    <td class="text-end fw-semibold">
+                                        @Money(combination.ConfirmEndingBankroll)
+                                        <div class="small @(combination.ConfirmProfit >= 0m ? "text-success" : "text-danger")">@Money(combination.ConfirmProfit)</div>
+                                    </td>
+                                    <td class="text-end">@Money(combination.RobustScore)</td>
+                                    <td class="text-end @(combination.ConfirmProfit >= 0m ? "text-success" : "text-danger")">@combination.ConfirmRoi.ToString("P1")</td>
+                                    <td class="text-end">
+                                        @combination.TuneBetCount / @combination.ConfirmBetCount
+                                        <div class="small text-muted">@combination.ConfirmDistinctRaceDays day(s), @combination.ConfirmDistinctCourses course(s)</div>
+                                    </td>
+                                    <td class="text-end">@combination.ConfirmStrikeRate.ToString("P1")</td>
+                                    <td class="text-end">@combination.ConfirmMaxDrawdownPercent.ToString("P1")</td>
+                                    <td class="text-end">
+                                        @Money(combination.ConfirmProfitConfidenceLow)
+                                        <div class="small text-muted">ROI low @combination.ConfirmRoiConfidenceLow.ToString("P1")</div>
+                                    </td>
+                                    <td class="text-end">
+                                        <form method="post" action="@Url.Action("SimulatorApplyOptimizedFilter")" class="d-inline">
+                                            @Html.AntiForgeryToken()
+                                            <input type="hidden" name="filterJson" value="@combinationJson" />
+                                            <button type="submit" class="btn btn-sm btn-success">
+                                                @(combination.IsPortfolio ? "Use combined filter" : "Use this filter")
+                                            </button>
+                                        </form>
+                                    </td>
+                                </tr>
+                            }
+                            </tbody>
+                        </table>
+                    </div>
+                    @if (canCombineCombinations)
+                    {
+                        <form id="applySimulatorUnionForm" method="post" action="@Url.Action("SimulatorApplyOptimizedFilterUnion")"
+                              class="d-flex flex-wrap align-items-center gap-2 mt-2">
+                            @Html.AntiForgeryToken()
+                            <input type="hidden" name="snapshotKey" value="@Model.SelectedSnapshotKey" />
+                            <button type="submit" name="saveAsDefault" value="false" class="btn btn-sm btn-success">Use selected as combined filter</button>
+                            <button type="submit" name="saveAsDefault" value="true" class="btn btn-sm btn-outline-success">Use selected &amp; save Day Report default</button>
+                            <span class="small text-muted">Tick multiple combinations to merge them into one deduplicated union filter.</span>
+                        </form>
+                    }
+                    @if (optimization.MultiFilterMode && optimization.PortfolioLegs.Count > 0)
+                    {
+                        <h6 class="mt-3 mb-2">Individual filters in this portfolio</h6>
+                        <div class="table-responsive">
+                            <table class="table table-sm table-striped align-middle mb-0">
+                                <thead>
+                                    <tr>
+                                        <th>Filter</th>
+                                        <th class="text-end">Tune bank</th>
+                                        <th class="text-end">Confirm bank</th>
+                                        <th class="text-end">Confirm ROI</th>
+                                        <th class="text-end">Tune / Confirm bets</th>
+                                        <th class="text-end">Confirm strike</th>
+                                        <th class="text-end">Confirm max DD</th>
+                                        <th></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                @foreach (var leg in optimization.PortfolioLegs)
+                                {
+                                    var legJson = JsonSerializer.Serialize(leg.Filter);
+                                    <tr>
+                                        <td>
+                                            @if (leg.SmallSample)
+                                            {
+                                                <span class="badge bg-warning text-dark me-1" title="@leg.Warning">Small sample</span>
+                                            }
+                                            <span class="small">@leg.Summary</span>
+                                            @if (!string.IsNullOrWhiteSpace(leg.Warning))
+                                            {
+                                                <div class="small text-warning-emphasis">@leg.Warning</div>
+                                            }
+                                        </td>
+                                        <td class="text-end small">
+                                            @Money(leg.TuneEndingBankroll)
+                                            <div class="text-muted">@leg.TuneBetCount bets</div>
+                                        </td>
+                                        <td class="text-end fw-semibold">
+                                            @Money(leg.ConfirmEndingBankroll)
+                                            <div class="small @(leg.ConfirmProfit >= 0m ? "text-success" : "text-danger")">@Money(leg.ConfirmProfit)</div>
+                                        </td>
+                                        <td class="text-end @(leg.ConfirmProfit >= 0m ? "text-success" : "text-danger")">@leg.ConfirmRoi.ToString("P1")</td>
+                                        <td class="text-end">
+                                            @leg.TuneBetCount / @leg.ConfirmBetCount
+                                            <div class="small text-muted">@leg.ConfirmDistinctRaceDays day(s), @leg.ConfirmDistinctCourses course(s)</div>
+                                        </td>
+                                        <td class="text-end">@leg.ConfirmStrikeRate.ToString("P1")</td>
+                                        <td class="text-end">@leg.ConfirmMaxDrawdownPercent.ToString("P1")</td>
+                                        <td class="text-end">
+                                            <form method="post" action="@Url.Action("SimulatorApplyOptimizedFilter")" class="d-inline">
+                                                @Html.AntiForgeryToken()
+                                                <input type="hidden" name="filterJson" value="@legJson" />
+                                                <button type="submit" class="btn btn-sm btn-outline-success">Use this filter</button>
+                                            </form>
+                                        </td>
+                                    </tr>
+                                }
+                                </tbody>
+                            </table>
+                        </div>
+                    }
+                }
+            }
+        </div>
+    </div>
+}
+
+@if (Model.Snapshot is not null)
+{
+    <div class="card mt-3">
+        <div class="card-body">
             <h5 class="card-title">2. Betting filters</h5>
+            @if (Model.Filter.HasPortfolio)
+            {
+                var portfolioLegs = Model.Filter.PortfolioFilters
+                    .Where(leg => leg is not null)
+                    .ToList();
+                <div class="alert alert-info small" role="status">
+                    <strong>Combined union filter active (@portfolioLegs.Count filter@(portfolioLegs.Count == 1 ? string.Empty : "s")).</strong>
+                    The legs below are combined and deduplicated for selection; global execution, price and staking fields still come from the form below, while the single-filter race/value fields are ignored while the union is active. You can save this union as the Day Report default with the button below.
+                    <ul class="mb-0 mt-1 ps-3">
+                        @foreach (var leg in portfolioLegs)
+                        {
+                            <li>@SimulatorFilterOptimizer.DescribeFilter(leg)</li>
+                        }
+                    </ul>
+                </div>
+            }
             <form asp-action="SimulatorApply" method="get" id="filterForm">
                 <input type="hidden" asp-for="Filter.SnapshotKey" />
+                @if (Model.Filter.HasPortfolio)
+                {
+                    <partial name="_PortfolioFilterHiddenFields"
+                             model="@(new PortfolioFilterHiddenFieldsViewModel
+                             {
+                                 Prefix = "Filter.PortfolioFilters",
+                                 Filters = Model.Filter.PortfolioFilters.Where(leg => leg is not null).ToList()
+                             })" />
+                }
                 <div asp-validation-summary="All" class="text-danger"></div>
 
                 <h6 class="mt-3">Race conditions</h6>
@@ -400,6 +689,14 @@
                         <select asp-for="Filter.PriceSource" asp-items="Html.GetEnumSelectList<SimulatorPriceSource>()" class="form-select"></select>
                     </div>
                     <div class="col-sm-6 col-md-2">
+                        <label asp-for="Filter.BetSide" class="form-label">Bet side</label>
+                        <select asp-for="Filter.BetSide" class="form-select">
+                            <option value="@((int)SimulatorBetSide.Back)" selected="@(Model.Filter.BetSide != SimulatorBetSide.Lay)">Back</option>
+                            <option value="@((int)SimulatorBetSide.Lay)" selected="@(Model.Filter.BetSide == SimulatorBetSide.Lay)">Lay</option>
+                        </select>
+                        <div class="form-text">Day Report defaults to Both.</div>
+                    </div>
+                    <div class="col-sm-6 col-md-2">
                         <label asp-for="Filter.PriceSlippagePercent" class="form-label">Price slippage %</label>
                         <input asp-for="Filter.PriceSlippagePercent" class="form-control" type="number" step="any" min="0" max="50" />
                         <div class="form-text">Worse fill than the quoted price.</div>
@@ -413,6 +710,12 @@
                         <label asp-for="Filter.BetsPerRace" class="form-label">Bets per race</label>
                         <input asp-for="Filter.BetsPerRace" class="form-control" type="number" min="1" max="10" step="1" />
                     </div>
+                </div>
+                <div class="form-text mt-2">
+                    <strong>Lay betting:</strong> the lay price is derived from the selected back price via
+                    the inverse implied win probability (the back price itself is the fair lay price when no
+                    lay ladder exists). For lay bets, stake fields and caps refer to the <strong>liability at risk</strong>;
+                    each bet also shows the backer stake to enter on the Betfair lay side.
                 </div>
 
                 <h6 class="mt-4">Staking and risk</h6>
@@ -488,7 +791,11 @@
                     <button type="submit" class="btn btn-success">Apply filters</button>
                     <a asp-action="BettingSimulator" asp-route-snapshotKey="@Model.SelectedSnapshotKey" class="btn btn-outline-secondary">Reset filters</a>
                     <button type="submit" formaction="@Url.Action("SimulatorExport")" formmethod="get" class="btn btn-outline-primary">Download CSV</button>
+                    <button type="button" id="setDayReportDefaultButton" class="btn btn-outline-success">Use as Day Report default</button>
                 </div>
+            </form>
+            <form id="setDayReportDefaultForm" method="post" action="@Url.Action("SimulatorSetDayReportDefault")" class="d-none">
+                @Html.AntiForgeryToken()
             </form>
         </div>
     </div>
@@ -504,6 +811,7 @@ else
 @if (Model.Result is not null)
 {
     var result = Model.Result;
+    var isLay = result.BetSide == SimulatorBetSide.Lay;
     <div class="row row-cols-1 row-cols-sm-2 row-cols-xl-4 g-3 mt-1">
         <div class="col">
             <div class="card h-100">
@@ -532,7 +840,7 @@ else
                 <div class="card-body">
                     <div class="text-muted small">Bets / strike rate</div>
                     <div class="fs-3 fw-semibold">@result.BetCount</div>
-                    <div class="small">@result.WinCount wins, @result.LossCount losses &middot; @result.StrikeRate.ToString("P1")</div>
+                    <div class="small">@result.WinCount @(isLay ? "lay wins" : "wins"), @result.LossCount @(isLay ? "lay losses" : "losses") &middot; @result.StrikeRate.ToString("P1")</div>
                     <div class="small">Break-even @result.BreakEvenStrikeRate.ToString("P1") &middot; selection @result.SelectionRate.ToString("P1")</div>
                 </div>
             </div>
@@ -543,11 +851,21 @@ else
                     <div class="text-muted small">Expected vs realised</div>
                     <div class="fs-3 fw-semibold @(result.Profit >= result.ExpectedProfit ? "text-success" : "text-warning")">@Money(result.Profit)</div>
                     <div class="small">Expected @Money(result.ExpectedProfit) &middot; t-stat @result.TStatistic.ToString("0.00")</div>
-                    <div class="small">Expected wins @result.ExpectedWins.ToString("0.0") vs actual @result.WinCount</div>
+                    <div class="small">Expected @(isLay ? "lay " : string.Empty)wins @result.ExpectedWins.ToString("0.0") vs actual @result.WinCount</div>
                 </div>
             </div>
         </div>
     </div>
+
+    @if (isLay)
+    {
+        <div class="alert alert-info mt-3 mb-0 small">
+            <strong>Lay simulation:</strong> lay prices are derived from the selected back price via the inverse
+            implied win probability (the back price is the fair lay price when no lay ladder is available).
+            Stake is the liability at risk; the lay stake to enter on Betfair is shown separately. A lay bet wins
+            when the horse loses and loses its full liability when the horse wins.
+        </div>
+    }
 
     <div class="card mt-3">
         <div class="card-body">
@@ -721,7 +1039,7 @@ else
                 <dd class="col-sm-8">@Money(result.RealisedProfitPerBet) realised &middot; @Money(result.ExpectedProfitPerBet) expected</dd>
                 <dt class="col-sm-4">Average AI / market probability</dt>
                 <dd class="col-sm-8">@result.AverageAiProbability.ToString("P2") / @result.AverageMarketProbability.ToString("P2")</dd>
-                <dt class="col-sm-4">Average odds / net odds</dt>
+                <dt class="col-sm-4">@(isLay ? "Average lay odds / net odds on liability" : "Average odds / net odds")</dt>
                 <dd class="col-sm-8">@result.AverageOdds.ToString("0.00") / @result.AverageEffectiveOdds.ToString("0.00")</dd>
                 <dt class="col-sm-4">Longest win / loss streak</dt>
                 <dd class="col-sm-8">@result.LongestWinStreak / @result.LongestLosingStreak</dd>
@@ -803,16 +1121,21 @@ else
                                 <th scope="col">Race</th>
                                 <th scope="col">Course</th>
                                 <th scope="col">Horse</th>
+                                <th scope="col">Side</th>
                                 <th scope="col">Type</th>
                                 <th scope="col" class="text-end">Runners</th>
-                                <th scope="col" class="text-end">Odds</th>
-                                <th scope="col" class="text-end">Net</th>
+                                <th scope="col" class="text-end" title="@(isLay ? "Lay odds derived from the selected back price" : "Selected odds")">Odds</th>
+                                <th scope="col" class="text-end" title="@(isLay ? "Effective odds on the liability after commission" : "Odds after commission")">Net</th>
                                 <th scope="col" class="text-end">BSP</th>
                                 <th scope="col" class="text-end">AI %</th>
                                 <th scope="col" class="text-end">Mkt %</th>
                                 <th scope="col" class="text-end">Edge</th>
                                 <th scope="col" class="text-end">CLV</th>
-                                <th scope="col" class="text-end">Stake</th>
+                                <th scope="col" class="text-end" title="@(isLay ? "Liability at risk" : "Stake")">@(isLay ? "Liability" : "Stake")</th>
+                                @if (isLay)
+                                {
+                                    <th scope="col" class="text-end" title="Backer stake to enter on the Betfair lay side">Lay stake</th>
+                                }
                                 <th scope="col" class="text-end">Exp. P/L</th>
                                 <th scope="col" class="text-end">P/L</th>
                                 <th scope="col" class="text-end">Bankroll</th>
@@ -827,6 +1150,7 @@ else
                                     <td>@(string.IsNullOrWhiteSpace(bet.RaceTitle) ? $"Race {bet.RaceId}" : bet.RaceTitle)</td>
                                     <td>@(string.IsNullOrWhiteSpace(bet.CourseName) ? "—" : bet.CourseName)</td>
                                     <td>@(string.IsNullOrWhiteSpace(bet.HorseName) ? "—" : bet.HorseName)</td>
+                                    <td>@bet.BetSide</td>
                                     <td>@(string.IsNullOrWhiteSpace(bet.RaceType) ? "—" : bet.RaceType)</td>
                                     <td class="text-end">@bet.RunnerCount</td>
                                     <td class="text-end">@bet.DecimalOdds.ToString("0.00")</td>
@@ -837,10 +1161,14 @@ else
                                     <td class="text-end">@bet.Edge.ToString("P2")</td>
                                     <td class="text-end">@bet.ClvPercent.ToString("P2")</td>
                                     <td class="text-end">@Money(bet.Stake)</td>
+                                    @if (isLay)
+                                    {
+                                        <td class="text-end">@Money(bet.ExchangeStake)</td>
+                                    }
                                     <td class="text-end">@Money(bet.ExpectedProfit)</td>
                                     <td class="text-end @(bet.Profit >= 0 ? "text-success" : "text-danger")">@Money(bet.Profit)</td>
                                     <td class="text-end">@Money(bet.BankrollAfter)</td>
-                                    <td>@(bet.Won ? "Won" : "Lost")</td>
+                                    <td>@(bet.BetSide == SimulatorBetSide.Lay ? (bet.Won ? "Won (horse lost)" : "Lost (horse won)") : (bet.Won ? "Won" : "Lost"))</td>
                                 </tr>
                             }
                         </tbody>
@@ -1073,6 +1401,7 @@ else
                         if (!element.name ||
                             element.name === '__RequestVerificationToken' ||
                             element.name === 'Filter.SnapshotKey' ||
+                            element.dataset.portfolioField ||
                             element.type === 'submit' ||
                             element.type === 'button' ||
                             element.type === 'reset' ||
@@ -1285,6 +1614,7 @@ else
                     if (!element.name ||
                         element.name === '__RequestVerificationToken' ||
                         element.name === 'Filter.SnapshotKey' ||
+                        element.dataset.portfolioField ||
                         element.type === 'submit' ||
                         element.type === 'button' ||
                         element.type === 'reset' ||
@@ -1328,6 +1658,85 @@ else
                 }
                 courseSelect.focus();
             });
+        })();
+    </script>
+
+    <script>
+        (function () {
+            const filterForm = document.getElementById('filterForm');
+            if (!filterForm) {
+                return;
+            }
+
+            function wireCopySubmit(buttonId, formId) {
+                const targetFormId = formId;
+                const button = document.getElementById(buttonId);
+                const targetForm = document.getElementById(formId);
+                if (!button || !targetForm) {
+                    return;
+                }
+
+                button.addEventListener('click', function () {
+                    for (const existing of Array.from(targetForm.querySelectorAll('input[data-filter-field], input[data-optimizer-field], select[data-optimizer-field]'))) {
+                        existing.remove();
+                    }
+
+                    for (const element of filterForm.elements) {
+                        if (!element.name ||
+                            element.name === '__RequestVerificationToken' ||
+                            element.type === 'submit' ||
+                            element.type === 'button' ||
+                            element.type === 'reset' ||
+                            element.type === 'file') {
+                            continue;
+                        }
+
+                        if (element.type === 'checkbox' && !element.checked) {
+                            continue;
+                        }
+
+                        if (element.dataset.portfolioField && targetFormId === 'optimizeFilterForm') {
+                            continue;
+                        }
+
+                        if (element.multiple) {
+                            for (const option of element.selectedOptions) {
+                                const hidden = document.createElement('input');
+                                hidden.type = 'hidden';
+                                hidden.name = element.name;
+                                hidden.value = option.value;
+                                hidden.dataset.filterField = '1';
+                                targetForm.appendChild(hidden);
+                            }
+                        } else {
+                            const hidden = document.createElement('input');
+                            hidden.type = 'hidden';
+                            hidden.name = element.name;
+                            hidden.value = element.value;
+                            hidden.dataset.filterField = '1';
+                            targetForm.appendChild(hidden);
+                        }
+                    }
+
+                    for (const element of Array.from(document.querySelectorAll('input[data-optimizer-field], select[data-optimizer-field]'))) {
+                        if (!element.name || element.value === '') {
+                            continue;
+                        }
+
+                        const hidden = document.createElement('input');
+                        hidden.type = 'hidden';
+                        hidden.name = element.name;
+                        hidden.value = element.value;
+                        hidden.dataset.optimizerField = '1';
+                        targetForm.appendChild(hidden);
+                    }
+
+                    targetForm.submit();
+                });
+            }
+
+            wireCopySubmit('setDayReportDefaultButton', 'setDayReportDefaultForm');
+            wireCopySubmit('optimizeFilterButton', 'optimizeFilterForm');
         })();
     </script>
 }

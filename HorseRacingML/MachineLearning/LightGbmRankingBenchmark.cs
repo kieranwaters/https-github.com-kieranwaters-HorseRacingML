@@ -53,6 +53,18 @@ namespace HorseRacingML.ML
             public double DevSpTop1Accuracy { get; init; }
             public double TestSpRaceLogLoss { get; init; }
             public double TestSpTop1Accuracy { get; init; }
+            public double CalibrationTemperature { get; init; }
+            public double CalibrationMarketWeight { get; init; }
+            public double DevTemperatureOnlyRaceLogLoss { get; init; }
+            public double TestTemperatureOnlyRaceLogLoss { get; init; }
+            public double DevCalibratedRaceLogLoss { get; init; }
+            public double DevCalibratedRunnerLogLoss { get; init; }
+            public double DevCalibratedTop1Accuracy { get; init; }
+            public double DevCalibratedTop3Accuracy { get; init; }
+            public double TestCalibratedRaceLogLoss { get; init; }
+            public double TestCalibratedRunnerLogLoss { get; init; }
+            public double TestCalibratedTop1Accuracy { get; init; }
+            public double TestCalibratedTop3Accuracy { get; init; }
         }
 
         private sealed class RankingRow
@@ -159,6 +171,10 @@ namespace HorseRacingML.ML
                 BuildRows(testView.ValidationRaces),
                 schema);
 
+            int iterations = Math.Clamp(
+                configuration.GetValue<int?>("Training:LightGbmIterations") ?? 200,
+                20,
+                2000);
             var options = new LightGbmRankingTrainer.Options
             {
                 LabelColumnName = "Label",
@@ -167,12 +183,60 @@ namespace HorseRacingML.ML
                 NumberOfLeaves = 31,
                 MinimumExampleCountPerLeaf = 50,
                 LearningRate = 0.05,
-                NumberOfIterations = 200,
+                NumberOfIterations = iterations,
                 MaximumBinCountPerFeature = 255
             };
 
-            log($"[lightgbm] training on {devView.TrainingRaces.Sum(r => r.Runners.Count)} rows, {full.FeatureCount} features");
+            log($"[lightgbm] training on {devView.TrainingRaces.Sum(r => r.Runners.Count)} rows, {full.FeatureCount} features, {iterations} iterations");
             var model = ml.Ranking.Trainers.LightGbm(options).Fit(trainData);
+
+            var devRawScores = LightGbmRankingModel.PredictScores(
+                ml,
+                model,
+                devView.ValidationRaces);
+            var testRawScores = LightGbmRankingModel.PredictScores(
+                ml,
+                model,
+                testView.ValidationRaces);
+            Flatten(devView.ValidationRaces, out var devRaceIdsFlat, out var devLabelsFlat, out var devExamplesFlat);
+            Flatten(testView.ValidationRaces, out var testRaceIdsFlat, out var testLabelsFlat, out var testExamplesFlat);
+
+            var calibration = LightGbmCalibration.Fit(
+                devRawScores,
+                devRaceIdsFlat,
+                devLabelsFlat,
+                devExamplesFlat,
+                fitMarketWeight: true);
+            var temperatureOnly = LightGbmCalibration.Fit(
+                devRawScores,
+                devRaceIdsFlat,
+                devLabelsFlat,
+                devExamplesFlat,
+                fitMarketWeight: false);
+            var devCalibrated = LightGbmCalibration.Apply(
+                devRawScores,
+                devRaceIdsFlat,
+                devExamplesFlat,
+                calibration);
+            var testCalibrated = LightGbmCalibration.Apply(
+                testRawScores,
+                testRaceIdsFlat,
+                testExamplesFlat,
+                calibration);
+            var devTempOnly = LightGbmCalibration.Apply(
+                devRawScores,
+                devRaceIdsFlat,
+                devExamplesFlat,
+                temperatureOnly);
+            var testTempOnly = LightGbmCalibration.Apply(
+                testRawScores,
+                testRaceIdsFlat,
+                testExamplesFlat,
+                temperatureOnly);
+            var devCalibratedMetrics = RaceMetrics.Compute(devRaceIdsFlat, devCalibrated, devLabelsFlat);
+            var testCalibratedMetrics = RaceMetrics.Compute(testRaceIdsFlat, testCalibrated, testLabelsFlat);
+            var devTempOnlyMetrics = RaceMetrics.Compute(devRaceIdsFlat, devTempOnly, devLabelsFlat);
+            var testTempOnlyMetrics = RaceMetrics.Compute(testRaceIdsFlat, testTempOnly, testLabelsFlat);
 
             var devMetrics = Evaluate(
                 ml,
@@ -192,11 +256,16 @@ namespace HorseRacingML.ML
             var testSp = EvaluateSpMarket(testView.ValidationRaces, commission);
 
             log(
-                $"[lightgbm] dev race LL {devMetrics.RaceLogLoss:F4} (fair {devFair.RaceLogLoss:F4}, SP {devSp.RaceLogLoss:F4}), " +
+                $"[lightgbm] raw dev race LL {devMetrics.RaceLogLoss:F4} (fair {devFair.RaceLogLoss:F4}, SP {devSp.RaceLogLoss:F4}), " +
                 $"top1 {devMetrics.Top1Accuracy:P2}, top3 {devMetrics.Top3Accuracy:P2}");
             log(
-                $"[lightgbm] test race LL {testMetrics.RaceLogLoss:F4} (fair {testFair.RaceLogLoss:F4}, SP {testSp.RaceLogLoss:F4}), " +
+                $"[lightgbm] raw test race LL {testMetrics.RaceLogLoss:F4} (fair {testFair.RaceLogLoss:F4}, SP {testSp.RaceLogLoss:F4}), " +
                 $"top1 {testMetrics.Top1Accuracy:P2}, top3 {testMetrics.Top3Accuracy:P2}");
+            log(
+                $"[lightgbm] calibration T={calibration.Temperature:F4}, marketWeight={calibration.MarketWeight:F4}, " +
+                $"dev race LL {devCalibratedMetrics.RaceLogLoss:F4} (temp-only {devTempOnlyMetrics.RaceLogLoss:F4}), " +
+                $"test race LL {testCalibratedMetrics.RaceLogLoss:F4} (temp-only {testTempOnlyMetrics.RaceLogLoss:F4}), " +
+                $"test top1 {testCalibratedMetrics.Top1Accuracy:P2}, top3 {testCalibratedMetrics.Top3Accuracy:P2}");
 
             return new Report
             {
@@ -226,8 +295,40 @@ namespace HorseRacingML.ML
                 DevSpRaceLogLoss = devSp.RaceLogLoss,
                 DevSpTop1Accuracy = devSp.Top1Accuracy,
                 TestSpRaceLogLoss = testSp.RaceLogLoss,
-                TestSpTop1Accuracy = testSp.Top1Accuracy
+                TestSpTop1Accuracy = testSp.Top1Accuracy,
+                CalibrationTemperature = calibration.Temperature,
+                CalibrationMarketWeight = calibration.MarketWeight,
+                DevTemperatureOnlyRaceLogLoss = devTempOnlyMetrics.RaceLogLoss,
+                TestTemperatureOnlyRaceLogLoss = testTempOnlyMetrics.RaceLogLoss,
+                DevCalibratedRaceLogLoss = devCalibratedMetrics.RaceLogLoss,
+                DevCalibratedRunnerLogLoss = devCalibratedMetrics.RunnerLogLoss,
+                DevCalibratedTop1Accuracy = devCalibratedMetrics.Top1Accuracy,
+                DevCalibratedTop3Accuracy = devCalibratedMetrics.Top3Accuracy,
+                TestCalibratedRaceLogLoss = testCalibratedMetrics.RaceLogLoss,
+                TestCalibratedRunnerLogLoss = testCalibratedMetrics.RunnerLogLoss,
+                TestCalibratedTop1Accuracy = testCalibratedMetrics.Top1Accuracy,
+                TestCalibratedTop3Accuracy = testCalibratedMetrics.Top3Accuracy
             };
+        }
+
+        private static void Flatten(
+            IReadOnlyList<HyperparameterTrainer.RaceExample> races,
+            out List<int> raceIds,
+            out List<float> labels,
+            out List<HyperparameterTrainer.RunnerExample> examples)
+        {
+            raceIds = new List<int>();
+            labels = new List<float>();
+            examples = new List<HyperparameterTrainer.RunnerExample>();
+            foreach (var race in races)
+            {
+                foreach (var runner in race.Runners)
+                {
+                    raceIds.Add(race.RaceId);
+                    labels.Add(runner.Label);
+                    examples.Add(runner);
+                }
+            }
         }
 
         private static List<RankingRow> BuildRows(IReadOnlyList<HyperparameterTrainer.RaceExample> races)

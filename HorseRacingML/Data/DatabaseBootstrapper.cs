@@ -147,6 +147,10 @@ END;";
                 try
                 {
                     ExecuteScript(connection, LoadEmbeddedScript(resourceName), tx);
+                    if (version == 27)
+                    {
+                        BhaRacecardRepository.ReconcileRacecardPersonLinks(connection, tx);
+                    }
 
                     using (var record = connection.CreateCommand())
                     {

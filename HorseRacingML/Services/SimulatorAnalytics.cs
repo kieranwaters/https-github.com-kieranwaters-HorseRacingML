@@ -139,13 +139,14 @@ namespace HorseRacingML.Services
 
             decimal stake = Math.Max(1m, decimal.Round(filter.StartingBankroll * 0.01m, 2));
             var rows = new List<SimulatorBaselineRow>();
+            var verb = filter.BetSide == SimulatorBetSide.Lay ? "Lay" : "Back";
 
             var favouriteFilter = BuildBaselineFilter(
                 filter,
                 stake,
                 SimulatorSelectionStrategy.MarketFavourite);
             rows.Add(ToBaselineRow(
-                "Back the market favourite",
+                $"{verb} the market favourite",
                 "Shortest priced runner in every eligible race.",
                 BettingSimulationEngine.Simulate(snapshot, favouriteFilter)));
 
@@ -154,8 +155,8 @@ namespace HorseRacingML.Services
                 stake,
                 SimulatorSelectionStrategy.ModelTopPick);
             rows.Add(ToBaselineRow(
-                "Back the model top pick",
-                "Highest AI probability, ignoring price value.",
+                $"{verb} the model top pick",
+                "Highest AI win probability, ignoring price value.",
                 BettingSimulationEngine.Simulate(snapshot, topPickFilter)));
 
             var positiveEvFilter = filter.Clone();
@@ -174,7 +175,9 @@ namespace HorseRacingML.Services
             positiveEvFilter.MinEdgePercent = 0m;
             positiveEvFilter.MinProbabilitySpread = Math.Min(filter.MinProbabilitySpread, 0.01m);
             rows.Add(ToBaselineRow(
-                "All positive-EV bets (flat)",
+                verb == "Lay"
+                    ? "All positive-EV lay bets (flat)"
+                    : "All positive-EV bets (flat)",
                 "Highest differential per race with no edge cut-off.",
                 BettingSimulationEngine.Simulate(snapshot, positiveEvFilter)));
 

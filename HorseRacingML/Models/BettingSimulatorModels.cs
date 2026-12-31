@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.Linq;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc.ModelBinding.Validation;
 
 namespace HorseRacingML.Models
@@ -79,6 +80,18 @@ namespace HorseRacingML.Models
         BetfairSp = 1,
         LastTraded = 2,
         BestAvailable = 3
+    }
+
+    public enum SimulatorBetSide
+    {
+        Back = 0,
+        Lay = 1,
+        /// <summary>
+        /// Day Report mode: evaluate both Back and Lay on every runner and
+        /// recommend whichever side qualifies. Historical simulator snapshots
+        /// still simulate one side at a time.
+        /// </summary>
+        Both = 2
     }
 
     /// <summary>
@@ -179,6 +192,24 @@ namespace HorseRacingML.Models
         [Range(0, 100, ErrorMessage = "Commission must be between 0% and 100%.")]
         public decimal CommissionPercent { get; set; } = 5m;
 
+        /// <summary>
+        /// Uncertainty shrinkage strength. Zero disables it (historical
+        /// behaviour). When positive and a snapshot row has a non-zero
+        /// ensemble-member standard deviation, the model probability is shrunk
+        /// toward the decision-time market prior by
+        /// clamp(scale * memberStdDev / max(probability, 0.01), 0, 0.95).
+        /// </summary>
+        [Range(0, 10, ErrorMessage = "Uncertainty shrink scale must be between 0 and 10.")]
+        public decimal UncertaintyShrinkScale { get; set; }
+
+        /// <summary>
+        /// Lower-confidence-bound multiplier on the member standard deviation.
+        /// Zero disables it. When positive, edge, filters and Kelly staking use
+        /// max(0, adjustedProbability - z * memberStdDev).
+        /// </summary>
+        [Range(0, 5, ErrorMessage = "Uncertainty z-score must be between 0 and 5.")]
+        public decimal UncertaintyZScore { get; set; }
+
         public SimulatorStakeMode StakeMode { get; set; } = SimulatorStakeMode.Kelly;
 
         [Range(0, 100, ErrorMessage = "Maximum Kelly must be between 0% and 100%.")]
@@ -234,6 +265,16 @@ namespace HorseRacingML.Models
         public SimulatorPriceSource PriceSource { get; set; } = SimulatorPriceSource.StartingPrice;
 
         /// <summary>
+        /// Back (default) or lay. Historical snapshots do not carry a lay
+        /// ladder, so a lay bet derives its lay odds from the selected back
+        /// price via the inverse implied win probability; the derived fair
+        /// lay price is the same decimal price as the back price. For lay
+        /// bets <see cref="SimulatorStakeMode"/> and the stake fields refer to
+        /// the liability at risk, matching the exchange's max-loss amount.
+        /// </summary>
+        public SimulatorBetSide BetSide { get; set; } = SimulatorBetSide.Back;
+
+        /// <summary>
         /// Price haircut applied to the selected odds before commission. Use
         /// 1-3% to model exchange spread or a worse-than-SP fill.
         /// </summary>
@@ -251,6 +292,39 @@ namespace HorseRacingML.Models
         public int BootstrapSamples { get; set; } = 1_000;
 
         public int BootstrapSeed { get; set; } = 12_345;
+
+        /// <summary>
+        /// Optional minimum tune-window bet count for the filter optimiser.
+        /// Blank/zero uses the automatic snapshot-size-scaled threshold.
+        /// </summary>
+        [Range(1, 10000, ErrorMessage = "Optimiser minimum tune bets must be between 1 and 10,000.")]
+        public int? OptimizerMinimumBets { get; set; }
+
+        /// <summary>
+        /// Optional minimum confirm-window bet count for the filter optimiser.
+        /// Blank/zero uses the automatic threshold derived from the tune
+        /// minimum.
+        /// </summary>
+        [Range(1, 10000, ErrorMessage = "Optimiser minimum confirm bets must be between 1 and 10,000.")]
+        public int? OptimizerMinimumConfirmBets { get; set; }
+
+        /// <summary>
+        /// When true the optimiser builds a union portfolio of several filters
+        /// instead of returning only a single best filter.
+        /// </summary>
+        public bool OptimizerMultiFilterMode { get; set; }
+
+        /// <summary>Number of distinct filters requested for a multi-filter portfolio.</summary>
+        [Range(2, 10, ErrorMessage = "Optimiser filter count must be between 2 and 10.")]
+        public int OptimizerFilterCount { get; set; } = 2;
+
+        /// <summary>
+        /// Additional filters when this request represents a combined union
+        /// portfolio. Empty for a normal single-filter request.
+        /// </summary>
+        public List<SimulatorFilterRequest> PortfolioFilters { get; set; } = new();
+
+        public bool HasPortfolio => PortfolioFilters is { Count: > 0 };
 
         /// <summary>1-based page number for the displayed bet list.</summary>
         [Range(1, 1_000_000, ErrorMessage = "Page must be at least 1.")]
@@ -327,6 +401,11 @@ namespace HorseRacingML.Models
             {
                 yield return new ValidationResult("Unknown price source.", new[] { nameof(PriceSource) });
             }
+
+            if (!Enum.IsDefined(typeof(SimulatorBetSide), BetSide))
+            {
+                yield return new ValidationResult("Unknown bet side.", new[] { nameof(BetSide) });
+            }
         }
 
         /// <summary>
@@ -336,6 +415,12 @@ namespace HorseRacingML.Models
         {
             var clone = (SimulatorFilterRequest)MemberwiseClone();
             clone.Courses = Courses is null ? new List<string>() : new List<string>(Courses);
+            clone.PortfolioFilters = PortfolioFilters is null
+                ? new List<SimulatorFilterRequest>()
+                : PortfolioFilters
+                    .Where(filter => filter is not null)
+                    .Select(filter => filter.Clone())
+                    .ToList();
             return clone;
         }
     }
@@ -346,6 +431,7 @@ namespace HorseRacingML.Models
         public SimulatorFilterRequest Filter { get; set; } = new();
         public BettingSimulationSnapshotSummary? Snapshot { get; set; }
         public SimulatorPrepareJobViewModel? PrepareJob { get; set; }
+        public DayReportFilterOptimizationResult? Optimization { get; set; }
         public BettingSimulationResult? Result { get; set; }
         public SimulatorComparison? Comparison { get; set; }
         public IReadOnlyList<SimulatorBaselineRow> Baselines { get; set; } =
@@ -412,6 +498,13 @@ namespace HorseRacingML.Models
         /// the engine falls back to <see cref="Runners"/>.
         /// </summary>
         public List<SimulatorRace> Races { get; set; } = new();
+
+        /// <summary>
+        /// Internal fast-path marker used by subset snapshots created by the
+        /// filter optimiser, which are already sorted by date and race id.
+        /// </summary>
+        [JsonIgnore]
+        public bool RacesPreSorted { get; set; }
     }
 
     /// <summary>
@@ -505,6 +598,20 @@ namespace HorseRacingML.Models
         public decimal? BetfairSp { get; set; }
         public decimal? BetfairLastTradedPrice { get; set; }
 
+        /// <summary>
+        /// No-vig decision-time market probability, when the snapshot builder
+        /// captured it. Zero on older snapshots; the uncertainty engine then
+        /// falls back to the selected price's implied probability.
+        /// </summary>
+        public double MarketProbability { get; set; }
+
+        /// <summary>
+        /// Population standard deviation of ensemble-member probabilities for
+        /// this runner within the race. Zero when unknown (single model or an
+        /// older snapshot), which makes uncertainty adjustments no-ops.
+        /// </summary>
+        public double MemberProbabilityStdDev { get; set; }
+
         /// <summary>Probability after normalising within the race.</summary>
         public double Probability { get; set; }
 
@@ -556,10 +663,23 @@ namespace HorseRacingML.Models
         public double TStatistic { get; init; }
         public int BootstrapSamples { get; init; }
         public SimulatorPriceSource PriceSource { get; init; }
+        public SimulatorBetSide BetSide { get; init; } = SimulatorBetSide.Back;
         public string? SnapshotKey { get; init; }
 
         public IReadOnlyList<SimulatorBet> Bets { get; init; } = Array.Empty<SimulatorBet>();
         public IReadOnlyList<SimulatorEquityPoint> EquityCurve { get; init; } = Array.Empty<SimulatorEquityPoint>();
+
+        /// <summary>
+        /// Stable signature of the selected bets (race + runner), used to
+        /// deduplicate filter combinations that select the same wagers.
+        /// </summary>
+        public string SelectionSignature { get; init; } = string.Empty;
+
+        /// <summary>Distinct race dates among the selected bets.</summary>
+        public int DistinctBetDays { get; init; }
+
+        /// <summary>Distinct courses/meetings among the selected bets.</summary>
+        public int DistinctCourses { get; init; }
 
         public decimal Roi => TotalStaked <= 0 ? 0 : Profit / TotalStaked;
         public double ExpectedRoi => TotalStaked <= 0 ? 0d : (double)(ExpectedProfit / TotalStaked);
@@ -677,6 +797,7 @@ namespace HorseRacingML.Models
         public string? DistanceText { get; init; }
         public int RunnerCount { get; init; }
         public int? FinishPosition { get; init; }
+        public SimulatorBetSide BetSide { get; init; } = SimulatorBetSide.Back;
         public decimal DecimalOdds { get; init; }
         public decimal EffectiveDecimalOdds { get; init; }
         public decimal? BetfairSp { get; init; }
@@ -684,10 +805,22 @@ namespace HorseRacingML.Models
         public SimulatorPriceSource PriceSource { get; init; }
         public double ClvPercent { get; init; }
         public double AiProbability { get; init; }
+        /// <summary>
+        /// Probability that the bet wins after uncertainty adjustments:
+        /// equals <see cref="AiProbability"/> for a back bet and one minus the
+        /// model win probability for a lay bet when adjustments are off.
+        /// </summary>
+        public double AdjustedProbability { get; init; }
+        public double MemberProbabilityStdDev { get; init; }
         public double MarketProbability { get; init; }
         public double Differential { get; init; }
         public double Edge { get; init; }
+        // Stake is the amount at risk deducted from bankroll. For a back bet
+        // this is the backer stake; for a lay bet it is the liability.
         public decimal Stake { get; init; }
+        // Amount to enter on the exchange: identical to Stake for a back bet;
+        // for a lay bet the backer stake (Stake / (lay odds - 1)).
+        public decimal ExchangeStake { get; init; }
         public bool Won { get; init; }
         public decimal Profit { get; init; }
         public decimal ExpectedProfit { get; init; }

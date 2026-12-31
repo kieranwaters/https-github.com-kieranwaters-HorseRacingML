@@ -261,6 +261,14 @@ namespace HorseRacingML.Services
                         "Training:SimulatorMaxTrainingRaces in appsettings.", null);
                 }
 
+                report("Checking the retrain size", 24);
+                int estimatedRows = CountEncodedRunnerRows(trainingStart, validationStart.AddDays(-1)) +
+                                    CountEncodedRunnerRows(validationStart, validationEnd);
+                if (estimatedRows > _maxRunners)
+                {
+                    return (false, BuildRunnerLimitError(estimatedRows, validationStart, cutoff, latestRaceDate), null);
+                }
+
                 var dataset = await RunWithHeartbeatAsync(
                     report,
                     $"Encoding features for {trainingRaceIds.Count:N0} training races and " +
@@ -283,13 +291,7 @@ namespace HorseRacingML.Services
 
                 if (dataset.RowCount > _maxRunners)
                 {
-                    var cutoffHint = cutoff.HasValue
-                        ? $" Start the window after {cutoff.Value:yyyy-MM-dd} so the active model can score it directly, or raise"
-                        : " Raise";
-                    return (false,
-                        $"This window needs {dataset.RowCount:N0} runner rows to retrain before " +
-                        $"{validationStart:yyyy-MM-dd}, above the safety limit of {_maxRunners:N0}." +
-                        $"{cutoffHint} Training:SimulatorMaxRunners in appsettings.", null);
+                    return (false, BuildRunnerLimitError(dataset.RowCount, validationStart, cutoff, latestRaceDate), null);
                 }
 
                 trainingRaceCount = dataset.TrainingRaces.Count;
@@ -566,6 +568,35 @@ namespace HorseRacingML.Services
             elapsed.TotalMinutes >= 1
                 ? $"{elapsed.TotalMinutes:0.0} min elapsed"
                 : $"{elapsed.TotalSeconds:0} s elapsed";
+
+        private int CountEncodedRunnerRows(DateTime startInclusive, DateTime endInclusive)
+        {
+            if (endInclusive < startInclusive)
+            {
+                return 0;
+            }
+
+            return _repository.CountRunnerRowsBetweenDates(
+                startInclusive,
+                endInclusive,
+                _requirePreOffPrice,
+                requireMarketPrice: !_keepUnpricedRunners);
+        }
+
+        private string BuildRunnerLimitError(
+            int rowCount,
+            DateTime validationStart,
+            DateTime? cutoff,
+            DateTime latestRaceDate)
+        {
+            var cutoffHint = cutoff.HasValue && cutoff.Value.Date < latestRaceDate.Date
+                ? $" Start the window after {cutoff.Value:yyyy-MM-dd} so the active model can score it directly, or raise"
+                : " Raise";
+            return
+                $"This window needs {rowCount:N0} runner rows to retrain before " +
+                $"{validationStart:yyyy-MM-dd}, above the safety limit of {_maxRunners:N0}." +
+                $"{cutoffHint} Training:SimulatorMaxRunners in appsettings.";
+        }
 
         private List<int> GetRaceIds(DateTime startInclusive, DateTime endInclusive)
         {

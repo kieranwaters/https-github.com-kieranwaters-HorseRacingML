@@ -29,54 +29,124 @@ namespace HorseRacingML.Services
             decimal? startingBankroll = null,
             BettingOptions? betting = null)
         {
-            var commissionRate = betting is null ? 0.02m : betting.CommissionRate;
-            var commissionPercent = Math.Clamp(commissionRate, 0m, 1m) * 100m;
-            var maxKellyFraction = betting is null
-                ? 0.10m
-                : betting.MaxKellyFraction ?? 1m;
-            var maxKellyPercent = Math.Clamp(maxKellyFraction, 0m, 1m) * 100m;
-            var kellyMultiplier = betting is null
-                ? 0.25m
-                : Math.Clamp(betting.KellyMultiplier, 0m, 1m);
-
-            return new SimulatorFilterRequest
+            // Keep this aligned with the Day Report default filter shown in
+            // the UI: Allweather, 800-1700y, max 16 runners, >=10% edge,
+            // 1.01-9.99 odds, HighestEdge, Kelly (100% max, 1.0 multiplier).
+            var filter = new SimulatorFilterRequest
             {
                 StartingBankroll = startingBankroll.HasValue && startingBankroll.Value > 0m
                     ? startingBankroll.Value
                     : DefaultStartingBankroll,
-                RaceType = "Flat",
-                Surface = "Any",
+                RaceType = "Any",
+                Surface = "Allweather",
                 Going = "Any",
                 AgeRestriction = "Any",
-                ClassMin = 4,
-                MinDistanceYards = 700,
-                MaxDistanceYards = 1760,
-                MinEdgePercent = 5m,
+                MinRunners = null,
+                MaxRunners = 16,
+                ClassMin = null,
+                ClassMax = null,
+                MinDistanceYards = 800,
+                MaxDistanceYards = 1700,
+                FromDate = null,
+                ToDate = null,
+                Courses = null,
+                CourseContains = null,
+                MinEdgePercent = 10m,
                 MaxEdgePercent = null,
                 MinOdds = 1.01m,
-                MaxOdds = 109m,
+                MaxOdds = 9.99m,
                 MinAiProbabilityPercent = 0m,
                 MaxAiProbabilityPercent = null,
                 MinProbabilitySpread = 0.01m,
-                CommissionPercent = commissionPercent,
+                CommissionPercent = 2.00m,
                 PriceSlippagePercent = 0m,
                 PriceSource = SimulatorPriceSource.BetfairSp,
-                SelectionStrategy = SimulatorSelectionStrategy.HighestDifferential,
+                // The Day Report evaluates both sides by default and recommends
+                // whichever side (Back or Lay) has value.
+                BetSide = SimulatorBetSide.Both,
+                SelectionStrategy = SimulatorSelectionStrategy.HighestEdge,
                 BetsPerRace = 1,
-                StakeMode = SimulatorStakeMode.BankrollPercent,
-                MaxKellyPercent = maxKellyPercent,
-                KellyMultiplier = kellyMultiplier,
+                StakeMode = SimulatorStakeMode.Kelly,
+                MaxKellyPercent = 100m,
+                KellyMultiplier = 1m,
                 FlatStake = 1m,
                 BankrollPercent = 1m,
-                MaxStakePercent = 10m,
+                MaxStakePercent = 100m,
                 MaxStakeAmount = null,
                 MinStake = 0m,
                 MaxDailyStakePercent = 100m,
                 MaxDailyLossPercent = 100m,
-                ConfirmPercent = 0m,
+                ConfirmPercent = 1m,
                 BootstrapSamples = 1000,
+                Page = 1,
                 PageSize = 100
             };
+
+            if (betting is not null)
+            {
+                filter.CommissionPercent = Math.Clamp(betting.CommissionRate, 0m, 1m) * 100m;
+                var maxKellyFraction = betting.MaxKellyFraction ?? 1m;
+                filter.MaxKellyPercent = Math.Clamp(maxKellyFraction, 0m, 1m) * 100m;
+                filter.KellyMultiplier = Math.Clamp(betting.KellyMultiplier, 0m, 1m);
+            }
+
+            return filter;
+        }
+
+        /// <summary>
+        /// Builds a combined union portfolio from the supplied filters. Nested
+        /// portfolios are flattened into individual legs so the result can be
+        /// replayed by both the simulator and the live Day Report.
+        /// </summary>
+        public static SimulatorFilterRequest CreateCombinedPortfolio(
+            SimulatorFilterRequest? baseline,
+            IEnumerable<SimulatorFilterRequest?>? filters,
+            decimal? startingBankroll = null)
+        {
+            var combined = (baseline ?? new SimulatorFilterRequest()).Clone();
+            var legs = new List<SimulatorFilterRequest>();
+
+            void AddLeg(SimulatorFilterRequest? candidate)
+            {
+                if (candidate is null)
+                {
+                    return;
+                }
+
+                if (candidate.PortfolioFilters is { Count: > 0 })
+                {
+                    foreach (var nested in candidate.PortfolioFilters)
+                    {
+                        AddLeg(nested);
+                    }
+                    return;
+                }
+
+                var leg = candidate.Clone();
+                leg.PortfolioFilters = new List<SimulatorFilterRequest>();
+                legs.Add(leg);
+            }
+
+            if (filters is not null)
+            {
+                foreach (var filter in filters)
+                {
+                    AddLeg(filter);
+                }
+            }
+
+            combined.PortfolioFilters = legs;
+            combined.FromDate = null;
+            combined.ToDate = null;
+            combined.ConfirmPercent = 0m;
+            combined.BootstrapSamples = 0;
+            combined.Page = 1;
+            if (startingBankroll.HasValue && startingBankroll.Value > 0m)
+            {
+                combined.StartingBankroll = startingBankroll.Value;
+            }
+
+            return combined;
         }
 
         public static void Apply(
@@ -97,6 +167,7 @@ namespace HorseRacingML.Services
             model.RecommendationRacesWithBet = 0;
 
             var snapshots = bhaSnapshots ?? Array.Empty<RacecardSnapshot>();
+            var evaluatedSides = ResolveEvaluatedSides(filter.BetSide);
             var commission = Math.Clamp(filter.CommissionPercent / 100m, 0m, 1m);
             var slippage = Math.Clamp(filter.PriceSlippagePercent / 100m, 0m, 0.90m);
             var minEdge = filter.MinEdgePercent / 100m;
@@ -110,11 +181,15 @@ namespace HorseRacingML.Services
             var kellyMultiplier = Math.Clamp(filter.KellyMultiplier, 0m, 1m);
             var bankroll = Math.Max(0m, filter.StartingBankroll);
             var dayStaked = 0m;
+            var portfolioLegs = filter.PortfolioFilters is { Count: > 0 }
+                ? filter.PortfolioFilters.Where(leg => leg is not null).ToList()
+                : null;
 
             foreach (var race in model.Races)
             {
                 race.PassedRaceFilter = false;
                 EnrichRaceMetadata(race, snapshots);
+                var raceRunnerCandidates = new List<Candidate>();
                 foreach (var runner in race.Runners)
                 {
                     if (runner.AiProbability.HasValue && !IsValidProbability(runner.AiProbability.Value))
@@ -123,79 +198,155 @@ namespace HorseRacingML.Services
                         runner.AiDecimalOdds = null;
                     }
 
-                    ComputeRunnerMetrics(runner, bankroll, filter, commission, slippage, filter.PriceSource, kellyMultiplier);
+                    raceRunnerCandidates.AddRange(ComputeRunnerMetrics(
+                        runner,
+                        bankroll,
+                        filter,
+                        commission,
+                        slippage,
+                        filter.PriceSource,
+                        kellyMultiplier,
+                        evaluatedSides));
                 }
 
                 model.RecommendationRacesConsidered++;
-                if (!PassesRaceFilter(race, filter))
-                {
-                    continue;
-                }
-
-                race.PassedRaceFilter = true;
-                model.RecommendationRacesPassedFilter++;
-
                 var probabilities = race.Runners
                     .Where(r => IsValidProbability(r.AiProbability))
                     .Select(r => r.AiProbability!.Value)
                     .ToList();
-                if (probabilities.Count < 2 ||
-                    probabilities.Max() - probabilities.Min() < (double)filter.MinProbabilitySpread)
+                var hasSpreadSample = probabilities.Count >= 2;
+                var probabilitySpread = hasSpreadSample
+                    ? probabilities.Max() - probabilities.Min()
+                    : 0d;
+
+                List<SimulatorFilterRequest>? eligibleLegs = null;
+                if (portfolioLegs is null)
                 {
-                    model.RecommendationRacesSkippedLowSpread++;
-                    continue;
+                    if (!PassesRaceFilter(race, filter))
+                    {
+                        continue;
+                    }
+
+                    race.PassedRaceFilter = true;
+                    model.RecommendationRacesPassedFilter++;
+                    if (!hasSpreadSample ||
+                        probabilitySpread < (double)filter.MinProbabilitySpread)
+                    {
+                        model.RecommendationRacesSkippedLowSpread++;
+                        continue;
+                    }
+                }
+                else
+                {
+                    if (!PassesOuterDateFilter(race, filter))
+                    {
+                        continue;
+                    }
+
+                    bool anyPassedRaceFilter = false;
+                    foreach (var leg in portfolioLegs)
+                    {
+                        if (!PassesRaceFilter(race, race.Runners.Count, leg))
+                        {
+                            continue;
+                        }
+
+                        anyPassedRaceFilter = true;
+                        if (!hasSpreadSample ||
+                            probabilitySpread < (double)leg.MinProbabilitySpread)
+                        {
+                            continue;
+                        }
+
+                        eligibleLegs ??= new List<SimulatorFilterRequest>();
+                        eligibleLegs.Add(leg);
+                    }
+
+                    if (!anyPassedRaceFilter)
+                    {
+                        continue;
+                    }
+
+                    race.PassedRaceFilter = true;
+                    model.RecommendationRacesPassedFilter++;
+                    if (eligibleLegs is null)
+                    {
+                        model.RecommendationRacesSkippedLowSpread++;
+                        continue;
+                    }
                 }
 
                 var candidates = new List<Candidate>();
-                foreach (var runner in race.Runners)
+                foreach (var candidate in raceRunnerCandidates)
                 {
-                    if (!IsValidProbability(runner.AiProbability) ||
-                        !runner.DecimalOddsForFilter().HasValue)
+                    var probability = candidate.ModelWinProbability;
+                    var edge = candidate.Edge;
+                    var adjustedOdds = candidate.DecimalOdds;
+
+                    bool eligible;
+                    if (portfolioLegs is null)
                     {
-                        continue;
+                        eligible =
+                            edge >= (double)minEdge &&
+                            (!maxEdge.HasValue || edge <= (double)maxEdge.Value) &&
+                            (decimal)probability >= minAiProb &&
+                            (!maxAiProb.HasValue || (decimal)probability <= maxAiProb.Value) &&
+                            adjustedOdds >= filter.MinOdds &&
+                            (!filter.MaxOdds.HasValue || adjustedOdds <= filter.MaxOdds.Value);
+                    }
+                    else
+                    {
+                        eligible = false;
+                        foreach (var leg in eligibleLegs!)
+                        {
+                            var legMinEdge = leg.MinEdgePercent / 100m;
+                            var legMaxEdge = leg.MaxEdgePercent.HasValue
+                                ? leg.MaxEdgePercent.Value / 100m
+                                : (decimal?)null;
+                            var legMinAiProb = Math.Clamp(leg.MinAiProbabilityPercent / 100m, 0m, 1m);
+                            var legMaxAiProb = leg.MaxAiProbabilityPercent.HasValue
+                                ? Math.Clamp(leg.MaxAiProbabilityPercent.Value / 100m, 0m, 1m)
+                                : (decimal?)null;
+
+                            if (edge < (double)legMinEdge)
+                            {
+                                continue;
+                            }
+
+                            if (legMaxEdge.HasValue && edge > (double)legMaxEdge.Value)
+                            {
+                                continue;
+                            }
+
+                            if ((decimal)probability < legMinAiProb)
+                            {
+                                continue;
+                            }
+
+                            if (legMaxAiProb.HasValue && (decimal)probability > legMaxAiProb.Value)
+                            {
+                                continue;
+                            }
+
+                            if (adjustedOdds < leg.MinOdds)
+                            {
+                                continue;
+                            }
+
+                            if (leg.MaxOdds.HasValue && adjustedOdds > leg.MaxOdds.Value)
+                            {
+                                continue;
+                            }
+
+                            eligible = true;
+                            break;
+                        }
                     }
 
-                    var rawOdds = runner.DecimalOddsForFilter()!.Value;
-                    var adjustedOdds = slippage <= 0m
-                        ? rawOdds
-                        : 1m + (rawOdds - 1m) * (1m - slippage);
-                    if (adjustedOdds <= 1m)
+                    if (eligible)
                     {
-                        continue;
+                        candidates.Add(candidate);
                     }
-
-                    var effectiveOdds = BettingMath.CalculateEffectiveDecimalOdds(adjustedOdds, commission);
-                    if (effectiveOdds <= 1m)
-                    {
-                        continue;
-                    }
-
-                    var probability = runner.AiProbability!.Value;
-                    var marketProbability = 1d / (double)effectiveOdds;
-                    var differential = probability - marketProbability;
-                    var edge = probability * (double)effectiveOdds - 1d;
-                    runner.Edge = edge;
-
-                    if (edge < (double)minEdge ||
-                        (maxEdge.HasValue && edge > (double)maxEdge.Value) ||
-                        (decimal)probability < minAiProb ||
-                        (maxAiProb.HasValue && (decimal)probability > maxAiProb.Value) ||
-                        adjustedOdds < filter.MinOdds ||
-                        (filter.MaxOdds.HasValue && adjustedOdds > filter.MaxOdds.Value))
-                    {
-                        continue;
-                    }
-
-                    candidates.Add(new Candidate
-                    {
-                        Runner = runner,
-                        Probability = probability,
-                        MarketProbability = marketProbability,
-                        Differential = differential,
-                        Edge = edge,
-                        DecimalOdds = adjustedOdds,
-                        EffectiveDecimalOdds = effectiveOdds
-                    });
                 }
 
                 if (candidates.Count == 0)
@@ -208,12 +359,18 @@ namespace HorseRacingML.Services
                 var maxKelly = Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m);
                 var ordered = OrderCandidates(candidates, filter.SelectionStrategy, maxKelly, kellyMultiplier).Take(betsToPlace);
                 var placedInRace = 0;
+                var selectedRunners = new HashSet<RunnerDayReport>();
                 foreach (var candidate in ordered)
                 {
                     if (maxDailyStakePercent > 0m &&
                         dayStaked >= bankroll * maxDailyStakePercent)
                     {
                         break;
+                    }
+
+                    if (selectedRunners.Contains(candidate.Runner))
+                    {
+                        continue;
                     }
 
                     var stake = CalculateStake(bankroll, candidate, filter, kellyMultiplier);
@@ -248,8 +405,18 @@ namespace HorseRacingML.Services
 
                     dayStaked += stake;
                     placedInRace++;
+                    selectedRunners.Add(candidate.Runner);
                     candidate.Runner.IsRecommended = true;
                     candidate.Runner.RecommendedStake = stake;
+                    ApplyCandidateMetricsToRunner(candidate.Runner, candidate, commission);
+                    var exchangeStake = decimal.Round(
+                        BettingMath.CalculateExchangeStake(
+                            stake,
+                            candidate.DecimalOdds,
+                            candidate.Side),
+                        2,
+                        MidpointRounding.ToZero);
+                    candidate.Runner.RecommendedExchangeStake = exchangeStake;
                     model.Recommendations.Add(new DayReportRecommendation
                     {
                         MarketId = race.MarketId,
@@ -264,13 +431,15 @@ namespace HorseRacingML.Services
                         DistanceText = race.DistanceText,
                         SelectionId = candidate.Runner.SelectionId,
                         HorseName = candidate.Runner.HorseName,
+                        BetSide = candidate.Side,
                         DecimalOdds = candidate.DecimalOdds,
                         EffectiveDecimalOdds = candidate.EffectiveDecimalOdds,
-                        AiProbability = candidate.Probability,
-                        MarketProbability = candidate.MarketProbability,
+                        AiProbability = candidate.ModelWinProbability,
+                        MarketProbability = candidate.MarketWinProbability,
                         Edge = candidate.Edge,
                         Differential = candidate.Differential,
-                        Stake = stake
+                        Stake = stake,
+                        ExchangeStake = exchangeStake
                     });
                 }
 
@@ -493,8 +662,82 @@ namespace HorseRacingML.Services
             return Regex.Replace(value, @"[^A-Za-z0-9]+", " ").Trim();
         }
 
-        private static void ComputeRunnerMetrics(
+        private static List<SimulatorBetSide> ResolveEvaluatedSides(SimulatorBetSide betSide)
+        {
+            if (betSide == SimulatorBetSide.Both)
+            {
+                return new List<SimulatorBetSide>
+                {
+                    SimulatorBetSide.Back,
+                    SimulatorBetSide.Lay
+                };
+            }
+
+            return new List<SimulatorBetSide>
+            {
+                betSide == SimulatorBetSide.Lay
+                    ? SimulatorBetSide.Lay
+                    : SimulatorBetSide.Back
+            };
+        }
+
+        private static List<Candidate> ComputeRunnerMetrics(
             RunnerDayReport runner,
+            decimal bankroll,
+            SimulatorFilterRequest filter,
+            decimal commission,
+            decimal slippage,
+            SimulatorPriceSource priceSource,
+            decimal kellyMultiplier,
+            IReadOnlyList<SimulatorBetSide> evaluatedSides)
+        {
+            runner.IsRecommended = false;
+            runner.RecommendedStake = null;
+            ClearDerivedMetrics(runner);
+
+            var candidates = new List<Candidate>(evaluatedSides.Count);
+            Candidate? displayCandidate = null;
+            foreach (var side in evaluatedSides)
+            {
+                var candidate = BuildSideCandidate(
+                    runner,
+                    side,
+                    bankroll,
+                    filter,
+                    commission,
+                    slippage,
+                    priceSource,
+                    kellyMultiplier);
+                if (candidate is null)
+                {
+                    continue;
+                }
+
+                if (side == SimulatorBetSide.Lay)
+                {
+                    // Keep the lay price visible in Both mode even when the
+                    // displayed metrics come from the Back evaluation.
+                    runner.LayDecimalOddsUsed = candidate.DecimalOdds;
+                }
+
+                candidates.Add(candidate);
+                if (displayCandidate is null || candidate.Edge > displayCandidate.Edge)
+                {
+                    displayCandidate = candidate;
+                }
+            }
+
+            if (displayCandidate is not null)
+            {
+                ApplyCandidateMetricsToRunner(runner, displayCandidate, commission);
+            }
+
+            return candidates;
+        }
+
+        private static Candidate? BuildSideCandidate(
+            RunnerDayReport runner,
+            SimulatorBetSide side,
             decimal bankroll,
             SimulatorFilterRequest filter,
             decimal commission,
@@ -502,71 +745,142 @@ namespace HorseRacingML.Services
             SimulatorPriceSource priceSource,
             decimal kellyMultiplier)
         {
+            if (!IsValidProbability(runner.AiProbability))
+            {
+                return null;
+            }
+
             var price = ResolvePrice(runner, priceSource);
-            runner.IsRecommended = false;
-            runner.RecommendedStake = null;
-            ClearDerivedMetrics(runner);
             if (!price.HasValue || price.Value <= 1m)
             {
-                return;
+                return null;
             }
 
-            var adjusted = slippage <= 0m
-                ? price.Value
-                : 1m + (price.Value - 1m) * (1m - slippage);
-            if (adjusted <= 1m)
+            decimal selectedOdds;
+            decimal effective;
+            if (side == SimulatorBetSide.Lay)
             {
-                return;
-            }
-
-            var effective = BettingMath.CalculateEffectiveDecimalOdds(adjusted, commission);
-            if (effective <= 1m)
-            {
-                return;
-            }
-
-            runner.MarketDecimalOdds = price.Value;
-            runner.EffectiveMarketDecimalOdds = effective;
-            runner.CommissionRate = commission;
-            runner.MarketProbability = 1d / (double)effective;
-            if (IsValidProbability(runner.AiProbability))
-            {
-                var probability = runner.AiProbability!.Value;
-                runner.Differential = probability - runner.MarketProbability.Value;
-                runner.Edge = probability * (double)effective - 1d;
-                var maxKelly = Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m);
-                var kelly = BettingMath.CalculateKellyFraction(
-                    probability,
-                    (double)effective,
-                    maxKelly,
-                    kellyMultiplier);
-                runner.KellyFraction = kelly;
-                if (kelly > 0m && bankroll > 0m)
+                var adjustedLayOdds = ResolveAdjustedLayOdds(runner, price.Value, slippage);
+                if (!adjustedLayOdds.HasValue || adjustedLayOdds.Value <= 1m)
                 {
-                    var suggested = BettingMath.CalculateSequentialStake(bankroll, kelly);
-                    var maxStakePercent = Math.Clamp(filter.MaxStakePercent, 0m, 100m) / 100m;
-                    if (maxStakePercent > 0m)
-                    {
-                        suggested = Math.Min(suggested, bankroll * maxStakePercent);
-                    }
-                    if (filter.MaxStakeAmount.HasValue)
-                    {
-                        suggested = Math.Min(suggested, Math.Max(0m, filter.MaxStakeAmount.Value));
-                    }
-                    if (suggested > 0m && suggested >= filter.MinStake)
-                    {
-                        runner.SuggestedStake = suggested;
-                    }
+                    return null;
+                }
+
+                selectedOdds = adjustedLayOdds.Value;
+                effective = BettingMath.CalculateEffectiveLayDecimalOdds(selectedOdds, commission);
+                if (effective <= 1m)
+                {
+                    return null;
                 }
             }
             else
             {
-                runner.Differential = null;
+                selectedOdds = BettingMath.ApplyPriceSlippage(
+                    price.Value,
+                    slippage,
+                    SimulatorBetSide.Back);
+                if (selectedOdds <= 1m)
+                {
+                    return null;
+                }
+
+                effective = BettingMath.CalculateEffectiveDecimalOdds(selectedOdds, commission);
+                if (effective <= 1m)
+                {
+                    return null;
+                }
+            }
+
+            var probability = runner.AiProbability!.Value;
+            var betWinProbability = side == SimulatorBetSide.Lay
+                ? 1d - probability
+                : probability;
+            var marketWinProbability = BettingMath.CalculateMarketWinProbability(
+                effective,
+                side);
+            var differential = side == SimulatorBetSide.Lay
+                ? marketWinProbability - probability
+                : probability - marketWinProbability;
+            var edge = betWinProbability * (double)effective - 1d;
+            var maxKelly = Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m);
+            var kelly = BettingMath.CalculateKellyFraction(
+                betWinProbability,
+                (double)effective,
+                maxKelly,
+                kellyMultiplier);
+            decimal? suggestedStake = null;
+            decimal? suggestedExchangeStake = null;
+            if (kelly > 0m && bankroll > 0m)
+            {
+                var suggested = BettingMath.CalculateSequentialStake(bankroll, kelly);
+                var maxStakePercent = Math.Clamp(filter.MaxStakePercent, 0m, 100m) / 100m;
+                if (maxStakePercent > 0m)
+                {
+                    suggested = Math.Min(suggested, bankroll * maxStakePercent);
+                }
+                if (filter.MaxStakeAmount.HasValue)
+                {
+                    suggested = Math.Min(suggested, Math.Max(0m, filter.MaxStakeAmount.Value));
+                }
+                if (suggested > 0m && suggested >= filter.MinStake)
+                {
+                    suggestedStake = suggested;
+                    suggestedExchangeStake = decimal.Round(
+                        BettingMath.CalculateExchangeStake(
+                            suggested,
+                            selectedOdds,
+                            side),
+                        2,
+                        MidpointRounding.ToZero);
+                }
+            }
+
+            return new Candidate
+            {
+                Runner = runner,
+                Side = side,
+                ModelWinProbability = probability,
+                BetWinProbability = betWinProbability,
+                MarketWinProbability = marketWinProbability,
+                Differential = differential,
+                Edge = edge,
+                DecimalOdds = selectedOdds,
+                EffectiveDecimalOdds = effective,
+                CommissionRate = commission,
+                KellyFraction = kelly,
+                SuggestedStake = suggestedStake,
+                SuggestedExchangeStake = suggestedExchangeStake
+            };
+        }
+
+        private static void ApplyCandidateMetricsToRunner(
+            RunnerDayReport runner,
+            Candidate candidate,
+            decimal commission)
+        {
+            runner.BetSide = candidate.Side;
+            runner.EffectiveMarketDecimalOdds = candidate.EffectiveDecimalOdds;
+            runner.CommissionRate = commission;
+            runner.MarketProbability = candidate.MarketWinProbability;
+            runner.Differential = candidate.Differential;
+            runner.Edge = candidate.Edge;
+            runner.KellyFraction = candidate.KellyFraction;
+            runner.SuggestedStake = candidate.SuggestedStake;
+            runner.SuggestedExchangeStake = candidate.SuggestedExchangeStake;
+            if (candidate.Side == SimulatorBetSide.Lay)
+            {
+                runner.LayDecimalOddsUsed = candidate.DecimalOdds;
+            }
+            else if (runner.MarketDecimalOdds is null or <= 1m)
+            {
+                runner.MarketDecimalOdds = candidate.DecimalOdds;
             }
         }
 
         private static void ClearDerivedMetrics(RunnerDayReport runner)
         {
+            runner.BetSide = SimulatorBetSide.Back;
+            runner.LayDecimalOddsUsed = null;
             runner.EffectiveMarketDecimalOdds = null;
             runner.CommissionRate = null;
             runner.MarketProbability = null;
@@ -574,6 +888,27 @@ namespace HorseRacingML.Services
             runner.Edge = null;
             runner.KellyFraction = null;
             runner.SuggestedStake = null;
+            runner.SuggestedExchangeStake = null;
+            runner.RecommendedExchangeStake = null;
+        }
+
+        private static decimal? ResolveAdjustedLayOdds(
+            RunnerDayReport runner,
+            decimal backPrice,
+            decimal slippage)
+        {
+            var rawLayOdds = runner.LayDecimalOdds is > 1m
+                ? runner.LayDecimalOdds.Value
+                : BettingMath.CalculateDerivedLayDecimalOdds(backPrice);
+            if (!rawLayOdds.HasValue || rawLayOdds.Value <= 1m)
+            {
+                return null;
+            }
+
+            return BettingMath.ApplyPriceSlippage(
+                rawLayOdds.Value,
+                slippage,
+                SimulatorBetSide.Lay);
         }
 
         private static bool IsValidProbability(double? probability) =>
@@ -598,6 +933,54 @@ namespace HorseRacingML.Services
 
         internal static bool PassesRaceFilter(RaceDayReport race, SimulatorFilterRequest filter)
             => PassesRaceFilter(race, race.Runners?.Count ?? 0, filter);
+
+        /// <summary>
+        /// Race-level pre-filter used before AI scoring. Portfolio filters pass
+        /// when the outer date window matches and any leg's race conditions
+        /// match; value thresholds are applied later once probabilities exist.
+        /// </summary>
+        internal static bool PassesPreFilter(
+            RaceDayReport race,
+            int runnerCount,
+            SimulatorFilterRequest filter)
+        {
+            if (filter.PortfolioFilters is { Count: > 0 })
+            {
+                if (!PassesOuterDateFilter(race, filter))
+                {
+                    return false;
+                }
+
+                foreach (var leg in filter.PortfolioFilters)
+                {
+                    if (leg is not null && PassesRaceFilter(race, runnerCount, leg))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            return PassesRaceFilter(race, runnerCount, filter);
+        }
+
+        internal static bool PassesOuterDateFilter(RaceDayReport race, SimulatorFilterRequest filter)
+        {
+            if (filter.FromDate.HasValue &&
+                (!race.RaceDate.HasValue || race.RaceDate.Value.Date < filter.FromDate.Value.Date))
+            {
+                return false;
+            }
+
+            if (filter.ToDate.HasValue &&
+                (!race.RaceDate.HasValue || race.RaceDate.Value.Date > filter.ToDate.Value.Date))
+            {
+                return false;
+            }
+
+            return true;
+        }
 
         internal static bool PassesRaceFilter(RaceDayReport race, int runnerCount, SimulatorFilterRequest filter)
         {
@@ -682,19 +1065,7 @@ namespace HorseRacingML.Services
                 return false;
             }
 
-            if (filter.FromDate.HasValue &&
-                (!race.RaceDate.HasValue || race.RaceDate.Value.Date < filter.FromDate.Value.Date))
-            {
-                return false;
-            }
-
-            if (filter.ToDate.HasValue &&
-                (!race.RaceDate.HasValue || race.RaceDate.Value.Date > filter.ToDate.Value.Date))
-            {
-                return false;
-            }
-
-            return true;
+            return PassesOuterDateFilter(race, filter);
         }
 
         private static IEnumerable<Candidate> OrderCandidates(
@@ -707,10 +1078,10 @@ namespace HorseRacingML.Services
             {
                 SimulatorSelectionStrategy.HighestEdge => candidates
                     .OrderByDescending(c => c.Edge)
-                    .ThenByDescending(c => c.Probability),
+                    .ThenByDescending(c => c.ModelWinProbability),
                 SimulatorSelectionStrategy.HighestKelly => candidates
                     .OrderByDescending(c => BettingMath.CalculateKellyFraction(
-                        c.Probability,
+                        c.BetWinProbability,
                         (double)c.EffectiveDecimalOdds,
                         maxKelly,
                         kellyMultiplier))
@@ -718,13 +1089,13 @@ namespace HorseRacingML.Services
                 SimulatorSelectionStrategy.ShortestPrice or SimulatorSelectionStrategy.MarketFavourite =>
                     candidates
                         .OrderBy(c => c.DecimalOdds)
-                        .ThenByDescending(c => c.Probability),
+                        .ThenByDescending(c => c.ModelWinProbability),
                 SimulatorSelectionStrategy.ModelTopPick => candidates
-                    .OrderByDescending(c => c.Probability)
+                    .OrderByDescending(c => c.ModelWinProbability)
                     .ThenBy(c => c.DecimalOdds),
                 _ => candidates
                     .OrderByDescending(c => c.Differential)
-                    .ThenByDescending(c => c.Probability)
+                    .ThenByDescending(c => c.ModelWinProbability)
             };
         }
 
@@ -747,7 +1118,7 @@ namespace HorseRacingML.Services
                 _ => BettingMath.CalculateSequentialStake(
                     bankroll,
                     BettingMath.CalculateKellyFraction(
-                        candidate.Probability,
+                        candidate.BetWinProbability,
                         (double)candidate.EffectiveDecimalOdds,
                         Math.Clamp(filter.MaxKellyPercent / 100m, 0m, 1m),
                         kellyMultiplier))
@@ -766,15 +1137,18 @@ namespace HorseRacingML.Services
         private sealed class Candidate
         {
             public RunnerDayReport Runner { get; init; } = null!;
-            public double Probability { get; init; }
-            public double MarketProbability { get; init; }
+            public SimulatorBetSide Side { get; init; } = SimulatorBetSide.Back;
+            public double ModelWinProbability { get; init; }
+            public double BetWinProbability { get; init; }
+            public double MarketWinProbability { get; init; }
             public double Differential { get; init; }
             public double Edge { get; init; }
             public decimal DecimalOdds { get; init; }
             public decimal EffectiveDecimalOdds { get; init; }
+            public decimal CommissionRate { get; init; }
+            public decimal KellyFraction { get; init; }
+            public decimal? SuggestedStake { get; init; }
+            public decimal? SuggestedExchangeStake { get; init; }
         }
-
-        private static decimal? DecimalOddsForFilter(this RunnerDayReport runner) =>
-            runner.MarketDecimalOdds is > 1m ? runner.MarketDecimalOdds : null;
     }
 }

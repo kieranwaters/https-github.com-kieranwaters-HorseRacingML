@@ -36,7 +36,7 @@ namespace HorseRacingML.Configuration
         public int SimulatorMaxTrainingRaces { get; set; } = 200_000;
 
         [Range(10_000, int.MaxValue)]
-        public int SimulatorMaxRunners { get; set; } = 1_000_000;
+        public int SimulatorMaxRunners { get; set; } = 2_000_000;
 
         public bool RequirePreOffPrice { get; set; } = true;
 
@@ -101,7 +101,7 @@ namespace HorseRacingML.Configuration
         public float FmLearningRateScale { get; set; } = 0.1f;
 
         public string? FeatureBlocks { get; set; } =
-            "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,OverseasForm,PaceScenario,MarketAdjustedConnections";
+            "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,OverseasForm,PaceScenario,TroubleInRunning,MarketAdjustedConnections,CollateralForm,CourseGoingResponse";
 
         public bool UseMarketOffset { get; set; } = true;
 
@@ -150,11 +150,56 @@ namespace HorseRacingML.Configuration
 
         public float L2WeightDecay { get; set; } = 0.0015f;
 
+        /// <summary>
+        /// Hidden-layer normalisation used by new RaceSoftmax fits. Off by
+        /// default so existing artifacts and the baseline training path are
+        /// unchanged; inference reads the same flag from the artifact.
+        /// </summary>
+        public bool LayerNormalization { get; set; }
+
+        /// <summary>
+        /// Adds identity shortcuts between hidden layers of equal width for
+        /// newly trained RaceSoftmax models. Off by default.
+        /// </summary>
+        public bool ResidualConnections { get; set; }
+
+        /// <summary>
+        /// Learning-rate schedule for RaceSoftmax training: "constant"
+        /// (historical behaviour) or "cosine" (decays to
+        /// MinimumLearningRateFactor * LearningRate over the epoch budget).
+        /// </summary>
+        public string LearningRateSchedule { get; set; } = "constant";
+
+        /// <summary>
+        /// Floor of the cosine learning-rate schedule as a fraction of the
+        /// initial LearningRate (0.05 = 5%).
+        /// </summary>
+        public float MinimumLearningRateFactor { get; set; } = 0.05f;
+
         public int EarlyStoppingPatience { get; set; } = 8;
 
         public int EvaluationFrequency { get; set; } = 1;
 
-        public int LiveStateCacheMinutes { get; set; } = 5;
+        /// <summary>
+        /// Diagnostic trailing-epoch weight-average (SWA-style) evaluation for
+        /// RaceSoftmax training. When greater than zero, the trainer also scores
+        /// the equal-weight average of the last N completed epoch snapshots on
+        /// dev and reports those metrics alongside the normal best-epoch result.
+        /// Diagnostic only: the persisted model and primary metrics still come
+        /// from the normal best-epoch path. 0 disables the extra evaluation.
+        /// </summary>
+        public int SwaEpochs { get; set; }
+
+        public int LiveStateCacheMinutes { get; set; } = 60;
+
+        /// <summary>
+        /// How many days of completed races are replayed when warming the live
+        /// feature state used by Day Report / live scoring. 0 replays all
+        /// history. A bounded window keeps the first live race responsive; the
+        /// default covers the longest rolling feature windows (about 3 years).
+        /// </summary>
+        [Range(0, 36_500)]
+        public int LiveStateLookbackDays { get; set; } = 1_095;
 
         public bool BatchPrefetch { get; set; }
 

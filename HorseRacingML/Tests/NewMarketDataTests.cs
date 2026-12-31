@@ -125,6 +125,23 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void ExternalCutoffUsesCourseTimeZoneWithUkFallback()
+        {
+            var row = new Dictionary<string, object?>
+            {
+                ["RaceDate"] = new DateTime(2026, 12, 20),
+                ["ScheduledOff"] = new TimeSpan(14, 0, 0),
+                ["CourseTimeZoneId"] = "America/New_York"
+            };
+            var cutoff = ExternalMarketFeatureCalculator.ResolveCutoffUtc(row, 5);
+            Assert.Equal(new DateTime(2026, 12, 20, 18, 55, 0, DateTimeKind.Utc), cutoff);
+
+            row["CourseTimeZoneId"] = null;
+            var fallback = ExternalMarketFeatureCalculator.ResolveCutoffUtc(row, 5);
+            Assert.Equal(new DateTime(2026, 12, 20, 13, 55, 0, DateTimeKind.Utc), fallback);
+        }
+
+        [Fact]
         public void ExternalMarketFeaturesAreNeutralWhenNoSnapshotsExist()
         {
             var rows = new List<Dictionary<string, object?>>

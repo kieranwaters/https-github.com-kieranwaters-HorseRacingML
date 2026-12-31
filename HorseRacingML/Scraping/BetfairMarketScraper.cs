@@ -56,13 +56,15 @@ namespace HorseRacingML.Scraping
         }
         public IReadOnlyList<RaceDayReport> ScrapeOpenRaceTabsForReport(
             IWebDriver driver,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action<string, int?>? reportProgress = null)
         {
             var result = ScrapeOpenRaceTabsInternal(
                 driver,
                 executeBets: false,
                 captureReport: true,
-                cancellationToken);
+                cancellationToken,
+                reportProgress);
             PopulateWinnerProbabilities(result.Races);
             return result.Races;
         }
@@ -245,7 +247,9 @@ namespace HorseRacingML.Scraping
             string? marketId,
             IReadOnlyList<RunnerFlow> flows,
             IReadOnlyList<IDictionary<string, object?>>? preparedRows,
-            UpcomingRace? persistedUpcoming)
+            UpcomingRace? persistedUpcoming,
+            CancellationToken cancellationToken = default,
+            Action<string>? reportProgress = null)
         {
             if (preparedRows != null && preparedRows.Count > 0)
             {
@@ -319,7 +323,14 @@ namespace HorseRacingML.Scraping
 
             try
             {
-                var prepared = _trainer.PrepareUpcomingRace(upcoming, flows);
+                cancellationToken.ThrowIfCancellationRequested();
+                reportProgress?.Invoke(
+                    $"Preparing live features for {upcoming.VenueName ?? upcoming.Title ?? upcoming.MarketId ?? "race"}...");
+                var prepared = _trainer.PrepareUpcomingRace(
+                    upcoming,
+                    flows,
+                    reportProgress,
+                    cancellationToken);
                 if (prepared == null)
                 {
                     Console.WriteLine("	Synthetic feature preparation for upcoming race returned no rows.");
@@ -329,6 +340,10 @@ namespace HorseRacingML.Scraping
                 Console.WriteLine(
                     $"	Loaded synthetic feature rows for upcoming race {upcoming.MarketId}; runner count={prepared.Rows.Count}.");
                 return FeatureLookup.FromPreparedRace(prepared);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -483,10 +498,13 @@ namespace HorseRacingML.Scraping
             IWebDriver driver,
             bool executeBets,
             bool captureReport,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action<string, int?>? reportProgress = null)
         {
             var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(10)); // short explicit wait
             var handles = driver.WindowHandles.ToList(); // collect tab handles
+            int totalHandles = handles.Count;
+            int handleIndex = 0;
             var weightPath = ModelArtifactStore.ResolveActivePath(_modelDirectory)
                 ?? Path.Combine(_modelDirectory, ModelArtifactStore.LegacyFileName); // resolve active AI weights path
 
@@ -510,6 +528,12 @@ namespace HorseRacingML.Scraping
             foreach (var handle in handles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                handleIndex++;
+                int currentProgress = totalHandles > 0
+                    ? 10 + (int)Math.Round(80.0 * (handleIndex - 1) / totalHandles)
+                    : 10;
+                void ReportProgress(string message) =>
+                    reportProgress?.Invoke(message, currentProgress);
                 driver.SwitchTo().Window(handle); // switch tab
                 Console.WriteLine($"Processing tab: {driver.Url}"); // log url
 
@@ -518,6 +542,8 @@ namespace HorseRacingML.Scraping
                     Console.WriteLine("\tSkipping non-racing tab"); // skip non-racing
                     continue; // next tab
                 }
+
+                ReportProgress($"Scanning race tab {handleIndex}/{totalHandles}...");
 
                 try
                 {
@@ -628,6 +654,8 @@ namespace HorseRacingML.Scraping
                 }
 
                 Console.WriteLine($"\tScraping market {marketId} - {title}"); // progress
+                ReportProgress(
+                    $"Scraping {handleIndex}/{totalHandles}: {venueName ?? title} {offTime?.ToString(@"hh\:mm")} ({marketId})...");
 
                 try
                 {
@@ -822,8 +850,18 @@ namespace HorseRacingML.Scraping
                 // Pre-filter mode checks the saved race-level filters first,
                 // using the same metadata enrichment as the report, so
                 // non-qualifying races skip feature preparation and AI scoring.
-                bool calculateAiForRace = true;
-                if (_preFilter is not null)
+                // United States races are also skipped here: the report never
+                // scores AI probabilities for them, so building live feature
+                // state for them would be pure delay.
+                bool isUnitedStatesRace = IsUnitedStatesCountry(venueCountry);
+                bool calculateAiForRace = !isUnitedStatesRace;
+                if (isUnitedStatesRace)
+                {
+                    Console.WriteLine("\tSkipping AI feature preparation for United States race.");
+                    ReportProgress(
+                        $"Skipping AI for US race {handleIndex}/{totalHandles}: {venueName ?? title} ({marketId})...");
+                }
+                else if (_preFilter is not null)
                 {
                     var metadataRace = new RaceDayReport
                     {
@@ -836,7 +874,7 @@ namespace HorseRacingML.Scraping
                         RaceDetails = raceDetailsText
                     };
                     DayReportRecommendationService.EnrichRaceMetadata(metadataRace, _bhaSnapshots);
-                    calculateAiForRace = DayReportRecommendationService.PassesRaceFilter(
+                    calculateAiForRace = DayReportRecommendationService.PassesPreFilter(
                         metadataRace,
                         flows.Count,
                         _preFilter);
@@ -861,7 +899,9 @@ namespace HorseRacingML.Scraping
                         flows,
                         rows.Count,
                         preparedRows: null,
-                        persistedUpcoming: persistedUpcoming); // build features
+                        persistedUpcoming: persistedUpcoming,
+                        cancellationToken: cancellationToken,
+                        reportProgress: ReportProgress); // build features
                 }
 
                 // Race-softmax models must be evaluated across the whole field.
@@ -1207,7 +1247,9 @@ namespace HorseRacingML.Scraping
           IReadOnlyList<RunnerFlow> flows,
           int runnerCount,
           IReadOnlyList<IDictionary<string, object?>>? preparedRows = null,
-          UpcomingRace? persistedUpcoming = null)
+          UpcomingRace? persistedUpcoming = null,
+          CancellationToken cancellationToken = default,
+          Action<string>? reportProgress = null)
         {
             if (flows == null || flows.Count == 0)
             {
@@ -1226,7 +1268,9 @@ namespace HorseRacingML.Scraping
                 marketId,
                 flows,
                  preparedRows,
-                persistedUpcoming);
+                persistedUpcoming,
+                cancellationToken,
+                reportProgress);
             foreach (var flow in flows)
             {
                 var matchedFeatures = featureLookup.FindByHorse(flow.HorseName)

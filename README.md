@@ -228,7 +228,7 @@ live pipeline match the backtest:
     "SmoothMaxLossWeight": 0.005,
     "ClosingPriceDistillWeight": 0.05,
     "CompletePartialAnchorBook": true,
-    "FeatureBlocks": "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,OverseasForm,PaceScenario,MarketAdjustedConnections",
+    "FeatureBlocks": "Pace,MarketMovement,RaceContext,PriceData,TrackGeometry,Sectionals,Breeding,OverseasForm,PaceScenario,TroubleInRunning,MarketAdjustedConnections,CollateralForm,CourseGoingResponse",
     "UseMarketOffset": true,
     "MarketAnchorMinutes": 5,
     "UseFullDayMarketMovement": false,
@@ -279,6 +279,30 @@ The page has two steps:
 
 `Edge % = AI probability × net decimal odds − 1`
 
+For back bets this is the usual expected return per unit staked. For lay bets the
+effective odds are expressed on the liability at risk, so the same formula applies
+using the lay-success probability (one minus the model win probability).
+
+#### Lay betting
+
+Set **Bet side** to **Lay** in the Betting Simulator (or on the Day Report filter form).
+Historical snapshots do not contain a lay ladder, so the lay price is derived from the
+selected back price via the inverse of its implied win probability: a back price `B`
+implies win probability `1 / B`, whose inverse is the fair lay price `B`. Live Day Report
+rows use the captured Betfair lay quote when present and fall back to this derived price
+when it is missing. Lay settlements follow exchange rules:
+
+* The **stake / liability** tracked by the simulator is the amount at risk. A lay at
+  decimal odds `L` with liability `R` has a backer stake of `R / (L - 1)`.
+* If the horse loses, the lay wins `R × (1 − commission) / (L − 1)`; if the horse wins,
+  the full liability `R` is lost. The equivalent effective decimal odds on the liability
+  are `1 + (1 − commission) / (L − 1)`.
+* The simulator and Day Report show both the liability and the **lay stake** to enter on
+  the Betfair lay side. Kelly, bankroll percentage, max stake, daily limits and drawdown
+  all use the liability at risk, so results remain directly comparable with back bets.
+* Odds filters, probability filters, selection strategies, the filter optimiser, tune /
+  confirm splits, walk-forward analysis and baselines all work on the selected side.
+
 The default minimum edge is 0.01%, so exactly zero-EV bets are not placed.
 A positive minimum edge is the quickest way to test whether a more selective
 bettor rule would have improved ROI over the same window. Value and price
@@ -325,6 +349,51 @@ runs those two strategies without the value cut-offs for comparison.
   retrained on history before the window. The snapshot summary labels which path
   was used.
 
+#### Filter optimiser
+
+The **Find optimal filter** action runs an exhaustive core-grid search on the
+tune window and validates the strongest unique candidates on the chronological
+confirm window (the last `ConfirmPercent` of the snapshot, default 30%). The
+core grid covers every present race type, every going/surface state (plus
+Any/Turf/Allweather surface-only states), runner bands (`Any`, `max 8`, `4-8`,
+`6-8`, `8+`), distance bands (`Any`, `up to 1700y`, `1600y+`), edge thresholds
+(`0`, `5`, `10`, `15`, `20%`), odds bands (`1.01+`, `1.01-5`, `1.01-15`,
+`1.5-15`, `2.5-15`) and probability-spread thresholds (`0`, `0.01`, `0.02`,
+`0.05`). Execution and staking settings (price source, selection strategy and
+stake mode), together with any age/class/course/AI/max-edge constraints already
+in the applied filter, stay fixed; it is not a Cartesian search over every form
+field. A filter is allowed to leave some eligible races with no bet; only the
+total and multi-day/meeting sample requirements are enforced.
+
+On a full-size snapshot the optimiser requires at least 50 tune bets across at
+least 5 race days, and at least 16 confirm bets across at least 3 days and 2
+meetings (thresholds scale down for tiny snapshots). The **Min tune bets** and
+**Min confirm bets** boxes override those automatic bet-count thresholds; leave
+them blank to use the defaults. Identical selected-bet sets
+are collapsed first by tune signature and again by confirm signature, so
+equivalent filters do not fill the table. Rows are ranked by a confirm-window
+robust score: ending bankroll minus a 25% max-drawdown penalty, further reduced
+by the bootstrap profit lower bound when it is negative. Ties prefer the less
+restrictive filter. The UI shows tune and confirm bankrolls, bet counts, days,
+meetings, the confirm profit confidence lower bound, and warnings for small
+confirm samples or confidence intervals that include a loss.
+
+**Multi-filter mode** is a separate mode in the same Optimise card. Set **Mode**
+to `Multiple filters (union)` and choose **Filters to combine** (2–10). The
+shortlisted unique tune candidates are validated individually on confirm, then
+a greedy forward search on the confirm window builds a union portfolio: the
+first leg is the best individual confirm filter, and each additional distinct
+leg must change the merged wager set, choosing the addition with the best
+confirm robust score. Execution/staking settings are shared across legs. During
+replay, eligible candidates from any matching leg are merged and deduplicated
+by race/runner before the normal selection strategy and staking are applied
+once, so overlapping selections are not double-staked. The result shows the
+combined union row and a separate **Individual filters in this portfolio** table
+with each leg's own tune/confirm metrics. `Use combined filter` displays the
+union simulation, while each leg can still be applied on its own. If no further
+filter changes the merged bet set, the portfolio stops early and says so in the
+search note; it does not pad the list with redundant filters.
+
 Snapshot preparation runs as a background job. The simulator page polls it every
 two seconds and shows the current stage, elapsed time and, while queued, the job
 that is occupying the training lane. The worker has two lanes: training jobs
@@ -346,8 +415,10 @@ replica has to be retrained. It trains from the saved model's
 `Training:SimulatorMinimumRaceDate` (default `2017-01-01`), refuses a retrain
 with more than `Training:SimulatorMaxTrainingRaces` (default `200000`) training
 races, and refuses a retrain with more than `Training:SimulatorMaxRunners`
-(default `1000000`) runner rows. Raise either setting if you deliberately want a
-larger run. A window that starts after the active model's `TrainingEndDate` uses
+(default `2000000`) runner rows. Raise either setting if you deliberately want a
+larger run. The runner-row/race limits are checked before feature encoding when
+possible, so an oversized window is rejected quickly instead of after a long
+encoding pass. A window that starts after the active model's `TrainingEndDate` uses
 saved-model inference instead and is not subject to the runner-row limit.
 `--train-best` records the train/dev/test split dates on the saved row so that
 cutoff is available without re-deriving it from race counts.
@@ -874,6 +945,10 @@ The table lists every block; the default set is the JSON above.
 | `TrainerForm` | `Trainer*` course/going/distance/surface/class/jockey-combination stats, plus `Age`, `AgeRelative` and `AgeProgression`. Live rows take the trainer and age from the horse's most recent result; UK age increments on 1 January, so the inferred age is exact. |
 | `MarketAdjustedConnections` | Default market-adjusted connection skill from prior *priced* starts only: trainer, jockey and trainer-jockey actual wins versus expected wins from each runner's pre-off no-vig probability, reported as shrunk A/E, wins above expectation, ROI and starts over rolling 90/365/1095-day windows, plus shrunk cumulative course/going/distance/class A/E splits for trainer and jockey. No current-race result or partial-book probability enters the state. |
 | `TripAdjustedPerformance` | Opt-in trip/context-adjusted per-run performance rating from finish position, distance-normalised beaten lengths, closing sectional speed/position, trouble and pace-shape flags, class, extreme going, weight versus the field and draw bias. Only prior completed runs enter the rolling last/average/best/worst/trend/consistency features; non-finishers are excluded and the current race's rating is committed only after feature encoding. |
+| `CollateralForm` | Default race-strength and collateral-form block built from prior races: last-race field rating versus today's field, opponent count/next-start coverage, and shrunk next-run win rate, place rate, average normalised finish and rating delta of rivals from the horse's last 1/3/5 races. Rival next-run results are pushed only after that rival next runs, so no future result can leak into an earlier feature vector. |
+| `CourseGoingResponse` | Default course/surface-specific going response learned from prior races: shrunk residual of official going versus the global weather-implied going, recent-3 residual, residual volatility, last residual, current surprise versus the course norm, and a shrunk regression slope/prediction of official going on weather-implied going with its current residual. Uses only earlier races at the same course and surface. |
+| `TroubleInRunning` | Default prior-run trouble-in-running and jumping-error block parsed from race comments: rolling trouble/jump-error/hard-luck rates, last-run indicators and classified-comment denominators. The current race's comment only advances post-race state and never enters its own features. |
+| `JockeyEquipmentIntent` | Opt-in jockey pace-style and equipment/trainer-intent block from prior rides/declarations: jockey front-running/prominent/held-up/keen/slow-start rates, average pace score and recent-50 rates, jockey × horse pace-style interactions and mismatch, current headgear changes/additions/removals/returns, trainer-specific first-time headgear and 60+ day layoff win/place rates, and jockey retention/change from the horse's last run. |
 | `MarketMovement` | Opening-to-anchor (historical) or first-snapshot-to-decision (live) price movement: log price change, implied probability delta, movement rank relative to the field, field-relative movement, opening-to-current rank change, Betfair pre-off high/low range position, range volatility and anchor-vs-mid position, plus T-60/T-30/T-15-to-decision log moves, adjacent-window path logs and field-relative T-60/T-30 movement from the imported BASIC last-traded tape (all with explicit missing flags). The retired full-day touched-range columns remain available only through `MarketMovementDetail` for ablation. |
 | `WeatherBalance` | Rain minus evapotranspiration over 3/7 days, a rain/ET₀ ratio, recent rain acceleration and the share of the weekly rain that fell in the last day. Derived from the existing `RaceWeather` columns, so no extra API calls or backfill are needed. |
 | `RaceContext` | Course and course×distance categoricals, going-specific draw bias, and the day/race index within a meeting. |
@@ -1517,6 +1592,143 @@ Advanced=false, Pro=false), so the historical ADVANCED/PRO `MarketBookSnapshot`
 depth/volume rows still require a paid Betfair Historical Data subscription. The
 free BASIC package is sufficient for the new `RunnerResult.BetfairLastTradedT*`
 price-path columns and the default `MarketMovement` T-window features.
+
+### Pre-1988 public-domain OCR staging (`Pre1988Ocr`)
+
+There is no free structured bulk UK/Ireland result archive before 1988. The
+`--scrape-pre1988` command instead targets **public-domain scanned racing calendars and
+annuals** on Internet Archive (for example *The Racing Calendar* and *Ruff's Guide to the
+Turf*):
+
+```powershell
+# Inspect one public-domain volume without writing staging rows.
+dotnet run --project HorseRacingML -c Release -- --scrape-pre1988 `
+  --from-year 1824 --to-year 1824 --max-items 1 --dry-run
+
+# Parse all unrestricted OCR volumes in the default 1780..1987 year range.
+dotnet run --project HorseRacingML -c Release -- --scrape-pre1988 `
+  --from-year 1780 --to-year 1987 --max-items 200 --delay-ms 1500
+
+# Parse an operator-supplied OCR text file (for example a locally digitised volume).
+dotnet run --project HorseRacingML -c Release -- --scrape-pre1988 `
+  --local-file "C:\ocr\racing-calendar-1824.txt" --year 1824 --dry-run
+```
+
+The scraper queries Internet Archive's public search/metadata APIs, downloads only
+unrestricted `_djvu.txt` OCR files (metadata-flagged access-restricted/lending items are
+skipped), caches raw text under `%LOCALAPPDATA%\HorseRacingML\pre-1988-ocr`, and applies a
+conservative heuristic parser for meetings, dates, race titles, distances and runner details.
+
+Results go only into isolated staging tables; nothing is inserted into `Race`,
+`RunnerResult` or `Horse`, and there are **no odds columns**:
+
+| Table | Contents |
+| --- | --- |
+| `Pre1988OcrSource` | Provider/identifier, title/year, source and OCR URLs, rights text, SHA-256 content hash, raw OCR text and parse timestamps |
+| `Pre1988OcrRaceCandidate` | Sequence, guessed meeting and date, race title/distance, OCR line range, confidence and raw race excerpt |
+| `Pre1988OcrRunnerCandidate` | Sequence, guessed horse/owner/jockey/age/weight/finish position, normalised horse name, raw OCR line and line number, confidence |
+
+Re-running is resumable: cached OCR files are reused and each source's candidates are
+replaced transactionally, so parser fixes apply without creating duplicate rows.
+
+#### Cleaned layer (`--clean-pre1988`)
+
+A deterministic cleaning pass builds a separate reviewable layer without modifying raw
+staging rows or the modern schema:
+
+```powershell
+# Rebuild dbo.Pre1988CleanRace / dbo.Pre1988CleanRunner from staging
+dotnet run --project HorseRacingML -c Release -- --clean-pre1988
+
+# Report what would be kept/removed without writing
+dotnet run --project HorseRacingML -c Release -- --clean-pre1988 --dry-run
+```
+
+The cleaner:
+- excludes French calendars, the US racing calendar, history/stud-book scans and other
+  non-UK/Ireland/non-result sources;
+- normalises OCR titles (weekday/date prefixes, OCR colour/sex tokens, common
+  `Hurdle`/`Race`/`Plate` OCR variants, condition tails) and rejects prose fragments;
+- canonicalises meetings (`Ascot Heath`/`Royal Ascot` → `Ascot`) and accepts dates only
+  when within one year of the source volume year (rejecting obvious OCR date errors);
+- drops unnamed or OCR-gibberish runners, deduplicates repeated horse names inside a race,
+  nulls finish positions outside 1–20 or duplicated within the same race, and requires at
+  least two clean named runners plus one trusted finish position;
+- removes near-duplicate races across different scans of the same meeting/date/title by
+  comparing runner-name overlap, keeping the higher-quality version.
+
+Cleaned rows live in `Pre1988CleanRace` and `Pre1988CleanRunner` with provenance
+(`OcrRaceCandidateId` / `OcrRunnerCandidateId`), original titles/names, confidence and
+`QualityTier`:
+
+- **A** — dated, at least two trusted positions and no position conflict;
+- **B** — valid date or clean positions, but partial (for example no date);
+- **C** — undated and partial / position-conflict cases retained for review.
+
+For model-like use prefer `QualityTier = 'A'` (or explicitly filter `MeetingDate IS NOT NULL`).
+Because the source is OCR:
+- names, jockeys, owners and finishing positions remain heuristic and can be wrong or missing;
+- there are no stable horse/jockey/trainer IDs and no pre-off or starting-price odds;
+- review the cleaned layer before any future promotion into modern tables, and verify
+  each volume's public-domain/reuse status for your jurisdiction.
+
+The default merge is deliberately not wired into training, feature engineering, simulator
+snapshots or Day Report. The raw OCR/source provenance and confidence scores exist so a
+later reviewed promotion process can be added safely.
+
+#### Historical horse identity resolution
+
+Because names like `Maid`, `Lady` and `Chance` recur across centuries, horse names are
+**not** used as identities. `--clean-pre1988` now resolves synthetic identities into
+`dbo.Pre1988HistoricalHorse` and stores the link on `Pre1988CleanRunner.HistoricalHorseId`.
+Dated runs are clustered only when normalized name plus conservative constraints agree:
+career span ≤ 12 years, owner continuity where present, age/birth-year compatibility, and
+short gaps for missing-owner/age cases. Identities never link to modern `Horse` rows by
+name. The clean run reports the number of identities and the identity table records owner,
+first/last date, estimated birth year, starts and wins.
+
+#### Pre-1988 A/B screening benchmark
+
+```powershell
+# Fast no-market proxy A/B on the most recent 30k priced races
+dotnet run --project HorseRacingML -c Release -- --benchmark-pre1988-ab `
+  --max-races 30000 --iterations 200 --seed 42 `
+  --output "$env:TEMP\pre1988-ab.json"
+```
+
+This benchmark trains two LightGBM rankers on the **same chronological modern split**:
+
+- **baseline:** modern training races only;
+- **treatment:** dated pre-1988 clean races with a parsed winner and ≥2 runners added to
+  the training split only.
+
+Dev/test races are identical modern priced races and are never taken from pre-1988. It
+uses a common no-market feature set (resolved historical horse form, age/weight, field
+size, race type/surface, distance and top-course indicators) because pre-1988 has no
+odds; it is a screening proxy, not a replacement for the full MLP benchmark. It never
+writes `Race`/`RunnerResult`, model artifacts or the active model. Reports include paired
+test race-log-loss delta with a bootstrap 95% confidence interval.
+
+#### Normal MLP A/B (`--benchmark-pre1988-mlp-ab`)
+
+For a direct check on the production TensorFlow/RaceSoftmax MLP path (rather than the
+LightGBM screening proxy):
+
+```powershell
+dotnet run --project HorseRacingML -c Release -- --benchmark-pre1988-mlp-ab `
+  --max-races 10000 --epochs 3 --seed 42 `
+  --output "$env:LOCALAPPDATA\HorseRacingML\experiments\pre1988-ab\pre1988-mlp-ab.json"
+```
+
+This runs the normal `HyperparameterTrainer` feature engineering and model objective with
+the active `MLParameters` feature blocks on a reduced chronological sample. Dated
+pre-1988 winner races with resolved synthetic identities are temporarily materialised as
+`Source='Pre1988MLPAB'` rows only for the treatment arm's feature-engineering pass, then
+removed before training; dev/test remain the same modern priced races. The command
+tracks inserted IDs in `dbo.Pre1988MlpAbMap` and always cleans up, including after a
+failed run. It is a reduced-sample screening A/B (few epochs, modern target subset), not
+a replacement for a multi-seed full-history production retrain, and it never persists an
+artifact or activates a model.
 
 ### Live order-book, multi-bookmaker odds and ratings capture
 

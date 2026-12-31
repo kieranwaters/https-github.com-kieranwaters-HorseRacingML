@@ -16,7 +16,17 @@ namespace HorseRacingML.Data
     /// </summary>
     public sealed class BhaRacecardRepository
     {
+        private static readonly TimeSpan PersonCacheDuration = TimeSpan.FromMinutes(15);
+        private const int PersonActivityLookbackDays = 1095;
+
         private readonly string _connectionString;
+        private readonly object _personCacheLock = new();
+        private bool _personCacheLoaded;
+        private DateTime _personCacheUtc = DateTime.MinValue;
+        private List<PersonCandidate> _trainerCandidates = new();
+        private List<PersonCandidate> _jockeyCandidates = new();
+        private HashSet<short> _activeTrainerIds = new();
+        private HashSet<short> _activeJockeyIds = new();
 
         public BhaRacecardRepository(string connectionString)
         {
@@ -325,6 +335,7 @@ namespace HorseRacingML.Data
             catch
             {
                 try { transaction.Rollback(); } catch { /* preserve original exception */ }
+                InvalidatePersonCache();
                 throw;
             }
         }
@@ -774,33 +785,47 @@ VALUES
                 transaction) > 0;
         }
 
-        private static short? ResolveTrainerId(
-            IDbConnection connection,
-            IDbTransaction transaction,
-            string? name)
+        private sealed class PersonRow
         {
-            string? cleaned = Clean(name);
-            if (string.IsNullOrWhiteSpace(cleaned))
-            {
-                return null;
-            }
-
-            return connection.QuerySingle<short>(
-                @"IF EXISTS (SELECT 1 FROM dbo.Trainer WHERE Name = @Name)
-                      SELECT TOP 1 TrainerId FROM dbo.Trainer WHERE Name = @Name ORDER BY TrainerId;
-                  ELSE
-                  BEGIN
-                      INSERT INTO dbo.Trainer(Name) VALUES(@Name);
-                      SELECT CAST(SCOPE_IDENTITY() AS SMALLINT);
-                  END;",
-                new { Name = Truncate(cleaned, 256) },
-                transaction);
+            public short Id { get; set; }
+            public string? Name { get; set; }
         }
 
-        private static short? ResolveJockeyId(
+        private sealed class ActivePersonRow
+        {
+            public int? TrainerId { get; set; }
+            public int? JockeyId { get; set; }
+        }
+
+        private sealed class RacecardPersonLink
+        {
+            public short PersonId { get; set; }
+            public string? Name { get; set; }
+        }
+
+        private short? ResolveTrainerId(
             IDbConnection connection,
             IDbTransaction transaction,
             string? name)
+        {
+            return ResolvePersonId(connection, transaction, "Trainer", "TrainerId", name, trainer: true);
+        }
+
+        private short? ResolveJockeyId(
+            IDbConnection connection,
+            IDbTransaction transaction,
+            string? name)
+        {
+            return ResolvePersonId(connection, transaction, "Jockey", "JockeyId", name, trainer: false);
+        }
+
+        private short? ResolvePersonId(
+            IDbConnection connection,
+            IDbTransaction transaction,
+            string table,
+            string idColumn,
+            string? name,
+            bool trainer)
         {
             string? cleaned = Clean(name);
             if (string.IsNullOrWhiteSpace(cleaned))
@@ -808,16 +833,193 @@ VALUES
                 return null;
             }
 
-            return connection.QuerySingle<short>(
-                @"IF EXISTS (SELECT 1 FROM dbo.Jockey WHERE Name = @Name)
-                      SELECT TOP 1 JockeyId FROM dbo.Jockey WHERE Name = @Name ORDER BY JockeyId;
-                  ELSE
-                  BEGIN
-                      INSERT INTO dbo.Jockey(Name) VALUES(@Name);
-                      SELECT CAST(SCOPE_IDENTITY() AS SMALLINT);
-                  END;",
-                new { Name = Truncate(cleaned, 256) },
-                transaction);
+            string storedName = Truncate(cleaned, 256) ?? cleaned;
+            var parsed = PersonNameMatcher.Parse(cleaned);
+            lock (_personCacheLock)
+            {
+                EnsurePersonCacheLocked(connection, transaction);
+                var candidates = trainer ? _trainerCandidates : _jockeyCandidates;
+                var activeIds = trainer ? _activeTrainerIds : _activeJockeyIds;
+                short? resolved = PersonNameMatcher.Resolve(parsed, candidates, activeIds);
+                if (resolved.HasValue)
+                {
+                    return resolved.Value;
+                }
+
+                short id = connection.QuerySingle<short>(
+                    $@"INSERT INTO dbo.{table}(Name) VALUES(@Name);
+                       SELECT CAST(SCOPE_IDENTITY() AS SMALLINT);",
+                    new { Name = storedName },
+                    transaction);
+                candidates.Add(new PersonCandidate(id, storedName, parsed));
+                return id;
+            }
+        }
+
+        private void InvalidatePersonCache()
+        {
+            lock (_personCacheLock)
+            {
+                _personCacheLoaded = false;
+                _personCacheUtc = DateTime.MinValue;
+            }
+        }
+
+        private void EnsurePersonCacheLocked(
+            IDbConnection connection,
+            IDbTransaction transaction)
+        {
+            if (_personCacheLoaded &&
+                DateTime.UtcNow - _personCacheUtc < PersonCacheDuration)
+            {
+                return;
+            }
+
+            _trainerCandidates = LoadPersonCandidates(connection, transaction, "Trainer", "TrainerId");
+            _jockeyCandidates = LoadPersonCandidates(connection, transaction, "Jockey", "JockeyId");
+            var active = LoadActivePersonIds(
+                connection,
+                transaction,
+                DateTime.UtcNow.Date.AddDays(-PersonActivityLookbackDays));
+            _activeTrainerIds = active.TrainerIds;
+            _activeJockeyIds = active.JockeyIds;
+            _personCacheUtc = DateTime.UtcNow;
+            _personCacheLoaded = true;
+        }
+
+        private static List<PersonCandidate> LoadPersonCandidates(
+            IDbConnection connection,
+            IDbTransaction? transaction,
+            string table,
+            string idColumn)
+        {
+            var rows = connection.Query<PersonRow>(
+                $"SELECT {idColumn} AS Id, Name FROM dbo.{table} WHERE Name IS NOT NULL;",
+                transaction: transaction).ToList();
+            var candidates = new List<PersonCandidate>(rows.Count);
+            foreach (var row in rows)
+            {
+                string name = row.Name ?? string.Empty;
+                if (name.Length == 0)
+                {
+                    continue;
+                }
+
+                candidates.Add(new PersonCandidate(row.Id, name, PersonNameMatcher.Parse(name)));
+            }
+
+            return candidates;
+        }
+
+        private static (HashSet<short> TrainerIds, HashSet<short> JockeyIds) LoadActivePersonIds(
+            IDbConnection connection,
+            IDbTransaction? transaction,
+            DateTime sinceDate)
+        {
+            var rows = connection.Query<ActivePersonRow>(
+                @"SELECT DISTINCT rr.TrainerId, rr.JockeyId
+                  FROM dbo.RunnerResult rr
+                  JOIN dbo.Race r ON r.RaceId = rr.RaceId
+                  WHERE r.RaceDate >= @Since;",
+                new { Since = sinceDate },
+                transaction).ToList();
+            var trainerIds = new HashSet<short>();
+            var jockeyIds = new HashSet<short>();
+            foreach (var row in rows)
+            {
+                if (row.TrainerId.HasValue &&
+                    row.TrainerId.Value > 0 &&
+                    row.TrainerId.Value <= short.MaxValue)
+                {
+                    trainerIds.Add((short)row.TrainerId.Value);
+                }
+                if (row.JockeyId.HasValue &&
+                    row.JockeyId.Value > 0 &&
+                    row.JockeyId.Value <= short.MaxValue)
+                {
+                    jockeyIds.Add((short)row.JockeyId.Value);
+                }
+            }
+
+            return (trainerIds, jockeyIds);
+        }
+
+        /// <summary>
+        /// One-time repair for racecard snapshots captured before alias-aware
+        /// trainer/jockey resolution existed. Re-points snapshot runner rows to
+        /// the active historical person record when the name is a safe match.
+        /// </summary>
+        internal static (int TrainersUpdated, int JockeysUpdated) ReconcileRacecardPersonLinks(
+            SqlConnection connection,
+            SqlTransaction? transaction)
+        {
+            var active = LoadActivePersonIds(
+                connection,
+                transaction,
+                DateTime.UtcNow.Date.AddDays(-PersonActivityLookbackDays));
+            var trainerCandidates = LoadPersonCandidates(connection, transaction, "Trainer", "TrainerId");
+            var jockeyCandidates = LoadPersonCandidates(connection, transaction, "Jockey", "JockeyId");
+
+            int trainersUpdated = 0;
+            foreach (var link in LoadRacecardPersonLinks(connection, transaction, "TrainerId", "TrainerName"))
+            {
+                if (string.IsNullOrWhiteSpace(link.Name))
+                {
+                    continue;
+                }
+
+                short? resolved = PersonNameMatcher.Resolve(
+                    PersonNameMatcher.Parse(link.Name),
+                    trainerCandidates,
+                    active.TrainerIds);
+                if (resolved.HasValue && resolved.Value != link.PersonId)
+                {
+                    trainersUpdated += connection.Execute(
+                        @"UPDATE dbo.RacecardRunnerSnapshot
+                          SET TrainerId = @NewId
+                          WHERE TrainerId = @OldId AND TrainerName = @Name;",
+                        new { NewId = resolved.Value, OldId = link.PersonId, link.Name },
+                        transaction);
+                }
+            }
+
+            int jockeysUpdated = 0;
+            foreach (var link in LoadRacecardPersonLinks(connection, transaction, "JockeyId", "JockeyName"))
+            {
+                if (string.IsNullOrWhiteSpace(link.Name))
+                {
+                    continue;
+                }
+
+                short? resolved = PersonNameMatcher.Resolve(
+                    PersonNameMatcher.Parse(link.Name),
+                    jockeyCandidates,
+                    active.JockeyIds);
+                if (resolved.HasValue && resolved.Value != link.PersonId)
+                {
+                    jockeysUpdated += connection.Execute(
+                        @"UPDATE dbo.RacecardRunnerSnapshot
+                          SET JockeyId = @NewId
+                          WHERE JockeyId = @OldId AND JockeyName = @Name;",
+                        new { NewId = resolved.Value, OldId = link.PersonId, link.Name },
+                        transaction);
+                }
+            }
+
+            return (trainersUpdated, jockeysUpdated);
+        }
+
+        private static List<RacecardPersonLink> LoadRacecardPersonLinks(
+            IDbConnection connection,
+            IDbTransaction? transaction,
+            string idColumn,
+            string nameColumn)
+        {
+            return connection.Query<RacecardPersonLink>(
+                $@"SELECT DISTINCT {idColumn} AS PersonId, {nameColumn} AS Name
+                   FROM dbo.RacecardRunnerSnapshot
+                   WHERE {idColumn} IS NOT NULL AND {nameColumn} IS NOT NULL;",
+                transaction: transaction).ToList();
         }
 
         private SqlConnection OpenConnection()

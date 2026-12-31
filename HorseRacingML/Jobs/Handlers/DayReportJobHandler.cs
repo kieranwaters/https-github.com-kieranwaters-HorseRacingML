@@ -1,8 +1,7 @@
 using System;
 using System.Text.Json;
 using System.Threading.Tasks;
-using HorseRacingML.Configuration;
-using HorseRacingML.Data;
+using HorseRacingML.Configuration;using HorseRacingML.Data;
 using HorseRacingML.Models;
 using HorseRacingML.ML;
 using HorseRacingML.Scraping;
@@ -31,7 +30,6 @@ namespace HorseRacingML.Jobs
             var status = context.Services.GetRequiredService<ScrapingStatusService>();
             var configuration = context.Services.GetRequiredService<IConfiguration>();
             var logger = context.Services.GetRequiredService<ILogger<DayReportJobHandler>>();
-            var bettingOptions = BettingOptions.Bind(configuration);
 
             var mode = DayReportMode.AllRaces;
             if (context.Payload.TryGetValue("mode", out var modeText) &&
@@ -78,13 +76,13 @@ namespace HorseRacingML.Jobs
                     }
                     else
                     {
-                        appliedFilter = DayReportRecommendationService.CreateRequestedFilter(0m, bettingOptions);
+                        appliedFilter = DayReportRecommendationService.CreateRequestedFilter(0m);
                         usingDefaultFilter = true;
                     }
                 }
                 else
                 {
-                    appliedFilter = DayReportRecommendationService.CreateRequestedFilter(0m, bettingOptions);
+                    appliedFilter = DayReportRecommendationService.CreateRequestedFilter(0m);
                     usingDefaultFilter = true;
                 }
 
@@ -107,7 +105,9 @@ namespace HorseRacingML.Jobs
                     trainer,
                     snapshots,
                     preFilter,
-                    context.CancellationToken).ConfigureAwait(false);
+                    context.CancellationToken,
+                    (message, progress) => context.Report(message, progress))
+                    .ConfigureAwait(false);
                 report.Mode = mode;
 
                 // Stakes are always sized from the Betfair main-account balance

@@ -1641,7 +1641,10 @@ ORDER BY RunDate DESC, Id DESC;";
             const string sql = @"SELECT RaceId
 FROM Race
 WHERE RaceDate >= @Start AND RaceDate <= @End
-ORDER BY RaceDate, ScheduledOff, RaceId";
+ORDER BY RaceDate,
+         CASE WHEN ScheduledOff IS NULL THEN 1 ELSE 0 END,
+         ScheduledOff,
+         RaceId";
             return conn.Query<int>(sql, new { Start = startInclusive, End = endInclusive }).ToList();
         }
 
@@ -1656,7 +1659,10 @@ ORDER BY RaceDate, ScheduledOff, RaceId";
             const string sql = @"SELECT RaceId
 FROM Race
 WHERE RaceDate < @Start OR RaceDate > @End
-ORDER BY RaceDate, ScheduledOff, RaceId";
+ORDER BY RaceDate,
+         CASE WHEN ScheduledOff IS NULL THEN 1 ELSE 0 END,
+         ScheduledOff,
+         RaceId";
             return conn.Query<int>(sql, new { Start = startInclusive, End = endInclusive }).ToList();
         }
 
@@ -1673,6 +1679,80 @@ ORDER BY RaceDate, ScheduledOff, RaceId";
             const string sql = "SELECT RaceDate FROM Race WHERE RaceId = @RaceId";
             return conn.QuerySingleOrDefault<DateTime?>(sql, new { RaceId = raceId });
         }
+        /// <summary>
+        /// Fast preflight estimate of runner rows that feature encoding will
+        /// produce for a date range. A full-history retrain can otherwise spend
+        /// tens of minutes encoding before the runner-row safety limit is hit.
+        /// </summary>
+        public int CountRunnerRowsBetweenDates(
+            DateTime startInclusive,
+            DateTime endInclusive,
+            bool requirePreOffPrice,
+            bool requireMarketPrice)
+        {
+            if (endInclusive < startInclusive)
+            {
+                throw new ArgumentException("The end date must be on or after the start date.", nameof(endInclusive));
+            }
+
+            const string openingPriceCondition = @"(
+        (rr.OpeningFraction IS NOT NULL AND LTRIM(RTRIM(rr.OpeningFraction)) <> '')
+        OR (rr.MarketAnchorPrice IS NOT NULL AND rr.MarketAnchorPrice > 1)
+    )";
+            const string innerOpeningPriceCondition = @"(
+        (rr2.OpeningFraction IS NOT NULL AND LTRIM(RTRIM(rr2.OpeningFraction)) <> '')
+        OR (rr2.MarketAnchorPrice IS NOT NULL AND rr2.MarketAnchorPrice > 1)
+    )";
+
+            string sql;
+            if (requirePreOffPrice)
+            {
+                sql = $@"
+SELECT COUNT(*)
+FROM Race r
+JOIN RunnerResult rr ON rr.RaceId = r.RaceId
+WHERE r.RaceDate >= @Start
+  AND r.RaceDate <= @End
+  AND r.RaceId IN (
+      SELECT rr2.RaceId
+      FROM Race r2
+      JOIN RunnerResult rr2 ON rr2.RaceId = r2.RaceId
+      WHERE r2.RaceDate >= @Start
+        AND r2.RaceDate <= @End
+        AND {innerOpeningPriceCondition}
+      GROUP BY rr2.RaceId
+      HAVING COUNT(*) >= 2
+  )";
+                if (requireMarketPrice)
+                {
+                    sql += $@"
+  AND {openingPriceCondition}";
+                }
+            }
+            else if (requireMarketPrice)
+            {
+                sql = $@"
+SELECT COUNT(*)
+FROM Race r
+JOIN RunnerResult rr ON rr.RaceId = r.RaceId
+WHERE r.RaceDate >= @Start
+  AND r.RaceDate <= @End
+  AND {openingPriceCondition}";
+            }
+            else
+            {
+                sql = @"
+SELECT COUNT(*)
+FROM Race r
+JOIN RunnerResult rr ON rr.RaceId = r.RaceId
+WHERE r.RaceDate >= @Start
+  AND r.RaceDate <= @End";
+            }
+
+            using var conn = OpenConnection();
+            return conn.ExecuteScalar<int>(sql, new { Start = startInclusive, End = endInclusive });
+        }
+
         public List<int> GetRaceIdsWithOpeningPrice(DateTime startInclusive, DateTime endInclusive)
         {
             if (endInclusive < startInclusive)
@@ -1693,7 +1773,10 @@ WHERE r.RaceDate >= @Start
       )
 GROUP BY r.RaceId
 HAVING COUNT(*) >= 2
-ORDER BY MIN(r.RaceDate), MIN(r.ScheduledOff), r.RaceId";
+ORDER BY MIN(r.RaceDate),
+         CASE WHEN MIN(r.ScheduledOff) IS NULL THEN 1 ELSE 0 END,
+         MIN(r.ScheduledOff),
+         r.RaceId";
             return conn.Query<int>(sql, new { Start = startInclusive, End = endInclusive }).ToList();
         }
         public IDictionary<int, RaceSummary> GetRaceSummaries(IEnumerable<int> raceIds)

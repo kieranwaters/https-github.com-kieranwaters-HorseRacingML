@@ -45,6 +45,8 @@ namespace HorseRacingML.ML
             public int TestRaces { get; init; }
             public int OofRaces { get; init; }
             public int OofRunners { get; init; }
+            public double LgbTemperature { get; init; }
+            public double LgbMarketWeight { get; init; }
             public List<double> MetaWeights { get; init; } = new();
             public MetricsDto? OofMlp { get; init; }
             public MetricsDto? OofLgb { get; init; }
@@ -98,6 +100,11 @@ namespace HorseRacingML.ML
             var trainingStart = template.TrainingStartDate
                 ?? configuration.GetValue<DateTime?>("Training:MinimumRaceDate")
                 ?? new DateTime(2017, 1, 1);
+            var stackerStartOverride = configuration.GetValue<DateTime?>("Training:StackerMinimumRaceDate");
+            if (stackerStartOverride.HasValue)
+            {
+                trainingStart = stackerStartOverride.Value.Date;
+            }
             var devStart = template.DevStartDate ?? trainingStart.AddYears(8);
             var devEnd = template.DevEndDate ?? devStart.AddYears(1);
             var testStart = template.TestStartDate ?? devEnd.AddDays(1);
@@ -127,19 +134,25 @@ namespace HorseRacingML.ML
             var stackerTrainer = new HyperparameterTrainer(stackerConfig.Build());
             var full = stackerTrainer.LoadEncodedTrainingDataset(
                 includeRaceIds: allIds,
-                includeIdentifiers: false,
-                minimumRaceDate: null,
+                includeIdentifiers: true,
+                minimumRaceDate: stackerStartOverride.HasValue ? trainingStart : null,
                 requireMarketPrice: !keepUnpriced,
                 metadataRaceIds: trainIds,
                 marketBlind: template.MarketBlind ?? false);
 
             var allRaces = full.Races.OrderBy(race => race.RaceDate).ThenBy(race => race.RaceId).ToList();
             var trainRaces = allRaces.Where(race => trainIds.Contains(race.RaceId)).ToList();
+            int maxTrainRaces = configuration.GetValue<int?>("Training:StackerMaxTrainRaces") ?? 0;
+            if (maxTrainRaces > 0 && trainRaces.Count > maxTrainRaces)
+            {
+                trainRaces = trainRaces.Skip(trainRaces.Count - maxTrainRaces).ToList();
+                log($"[stacker] limiting training to the most recent {trainRaces.Count} races (StackerMaxTrainRaces={maxTrainRaces})");
+            }
             var devRaces = allRaces.Where(race => devIds.Contains(race.RaceId)).ToList();
             var testRaces = allRaces.Where(race => testIds.Contains(race.RaceId)).ToList();
 
             int epochs = epochsOverride ?? Math.Max(4, (template.BestEpoch ?? 8));
-            int lgbIterations = Math.Clamp(configuration.GetValue<int?>("Training:LightGbmIterations") ?? 150, 20, 500);
+            int lgbIterations = Math.Clamp(configuration.GetValue<int?>("Training:LightGbmIterations") ?? 200, 20, 2000);
             var ml = new MLContext(seed: seed);
             var parameter = BuildParameter(template, epochs, seed);
             log($"[stacker] {trainRaces.Count} train / {devRaces.Count} dev / {testRaces.Count} test races, {full.FeatureCount} features, folds {folds}, epochs {epochs}");
@@ -179,12 +192,22 @@ namespace HorseRacingML.ML
                     persistWeights: false,
                     temperatureOverride: 1f,
                     earlyStopOnValidation: false);
+                if (mlpResult.Model is not null)
+                {
+                    mlpResult.Model.ProbabilityExponent = 1f;
+                }
                 var mlpRuntime = mlpResult.Model is null
                     ? null
                     : TrainedModelRuntime.FromModel(mlpResult.Model, out _);
-                var lgbModel = LightGbmRankingModel.Train(ml, view.TrainingRaces, full.FeatureCount, iterations: lgbIterations);
+                var trainedLgb = TrainCalibratedLightGbm(
+                    ml,
+                    view.TrainingRaces,
+                    full.FeatureCount,
+                    lgbIterations,
+                    log,
+                    $"oof-fold-{fold}");
                 var mlpPreds = ScoreMlp(mlpRuntime, view.ValidationRaces);
-                var lgbPreds = ScoreLgb(ml, lgbModel, view.ValidationRaces);
+                var lgbPreds = ScoreLgb(ml, trainedLgb, view.ValidationRaces);
                 foreach (var race in view.ValidationRaces)
                 {
                     if (!mlpPreds.TryGetValue(race.RaceId, out var mlp) ||
@@ -216,10 +239,20 @@ namespace HorseRacingML.ML
                 persistWeights: false,
                 temperatureOverride: 1f,
                 earlyStopOnValidation: false);
+            if (finalMlp.Model is not null)
+            {
+                finalMlp.Model.ProbabilityExponent = 1f;
+            }
             var finalRuntime = finalMlp.Model is null
                 ? null
                 : TrainedModelRuntime.FromModel(finalMlp.Model, out _);
-            var finalLgb = LightGbmRankingModel.Train(ml, trainRaces, full.FeatureCount, iterations: lgbIterations);
+            var finalLgb = TrainCalibratedLightGbm(
+                ml,
+                trainRaces,
+                full.FeatureCount,
+                lgbIterations,
+                log,
+                "final");
 
             var devPred = BuildPredictions(devRaces, finalRuntime, ml, finalLgb);
             var testPred = BuildPredictions(testRaces, finalRuntime, ml, finalLgb);
@@ -235,6 +268,8 @@ namespace HorseRacingML.ML
                 TestRaces = testRaces.Count,
                 OofRaces = oofList.Count,
                 OofRunners = oofList.Sum(race => race.FieldSize),
+                LgbTemperature = finalLgb.Calibration.Temperature,
+                LgbMarketWeight = finalLgb.Calibration.MarketWeight,
                 MetaWeights = meta.Weights.ToList(),
                 OofMlp = Evaluate(oofList, race => race.Ml),
                 OofLgb = Evaluate(oofList, race => race.Lgb),
@@ -414,10 +449,10 @@ namespace HorseRacingML.ML
             IReadOnlyList<HyperparameterTrainer.RaceExample> races,
             TrainedModelRuntime? mlpRuntime,
             MLContext ml,
-            ITransformer lgbModel)
+            TrainedLgb trainedLgb)
         {
             var mlp = ScoreMlp(mlpRuntime, races);
-            var lgb = ScoreLgb(ml, lgbModel, races);
+            var lgb = ScoreLgb(ml, trainedLgb, races);
             var result = new Dictionary<int, RacePrediction>();
             foreach (var race in races)
             {
@@ -517,9 +552,70 @@ namespace HorseRacingML.ML
             return result;
         }
 
+        private sealed class TrainedLgb
+        {
+            public ITransformer Model { get; init; } = null!;
+            public LightGbmCalibration.Parameters Calibration { get; init; } = new();
+        }
+
+        private static TrainedLgb TrainCalibratedLightGbm(
+            MLContext ml,
+            IReadOnlyList<HyperparameterTrainer.RaceExample> races,
+            int featureCount,
+            int iterations,
+            Action<string> log,
+            string label)
+        {
+            // Calibrate the ranker on a chronological tail of the training
+            // window that is disjoint from the races used to fit the trees.
+            // The calibration window is never future validation/test data.
+            int calibrationCount = races.Count >= 50
+                ? Math.Max(1, races.Count / 10)
+                : 0;
+            var lgbTrain = calibrationCount > 0
+                ? races.Take(races.Count - calibrationCount).ToList()
+                : races.ToList();
+            var lgbCalibration = calibrationCount > 0
+                ? races.Skip(races.Count - calibrationCount).ToList()
+                : races.ToList();
+            var model = LightGbmRankingModel.Train(
+                ml,
+                lgbTrain,
+                featureCount,
+                iterations: iterations);
+            var rawScores = LightGbmRankingModel.PredictScores(ml, model, lgbCalibration);
+            var raceIds = new List<int>();
+            var labels = new List<float>();
+            var examples = new List<HyperparameterTrainer.RunnerExample>();
+            foreach (var race in lgbCalibration)
+            {
+                foreach (var runner in race.Runners)
+                {
+                    raceIds.Add(race.RaceId);
+                    labels.Add(runner.Label);
+                    examples.Add(runner);
+                }
+            }
+
+            var calibration = LightGbmCalibration.Fit(
+                rawScores,
+                raceIds,
+                labels,
+                examples,
+                fitMarketWeight: true);
+            log(
+                $"[stacker] {label} LightGBM calibration: T={calibration.Temperature:F4}, " +
+                $"marketWeight={calibration.MarketWeight:F4}, calib races {lgbCalibration.Count}");
+            return new TrainedLgb
+            {
+                Model = model,
+                Calibration = calibration
+            };
+        }
+
         private static Dictionary<int, double[]> ScoreLgb(
             MLContext ml,
-            ITransformer model,
+            TrainedLgb trained,
             IReadOnlyList<HyperparameterTrainer.RaceExample> races)
         {
             var result = new Dictionary<int, double[]>();
@@ -527,19 +623,36 @@ namespace HorseRacingML.ML
             {
                 return result;
             }
-            var flat = LightGbmRankingModel.PredictProbabilities(ml, model, races);
+
+            var rawScores = LightGbmRankingModel.PredictScores(ml, trained.Model, races);
+            var raceIds = new List<int>();
+            var examples = new List<HyperparameterTrainer.RunnerExample>();
+            foreach (var race in races)
+            {
+                foreach (var runner in race.Runners)
+                {
+                    raceIds.Add(race.RaceId);
+                    examples.Add(runner);
+                }
+            }
+
+            var calibrated = LightGbmCalibration.Apply(rawScores, raceIds, examples, trained.Calibration);
             int offset = 0;
             foreach (var race in races)
             {
                 int n = race.Runners.Count;
-                if (offset + n <= flat.Length)
+                if (offset + n <= calibrated.Length)
                 {
                     var copy = new double[n];
-                    for (int i = 0; i < n; i++) copy[i] = flat[offset + i];
+                    for (int i = 0; i < n; i++)
+                    {
+                        copy[i] = calibrated[offset + i];
+                    }
                     result[race.RaceId] = copy;
                 }
                 offset += n;
             }
+
             return result;
         }
 

@@ -176,6 +176,41 @@ namespace HorseRacingML.Scraping
                 : Array.Empty<BhaNonRunnerRaceInfo>();
         }
 
+        public async Task<IReadOnlyList<BhaStewardReportInfo>> GetStewardReportsAsync(
+            DateTime date,
+            CancellationToken cancellationToken = default)
+        {
+            var reports = new List<BhaStewardReportInfo>();
+            for (int page = 1; page <= 20; page++)
+            {
+                var root = await GetJsonAsync(
+                    $"stewards-room/reports?ondate={date:yyyy-MM-dd}&archive=1&page={page}",
+                    cancellationToken).ConfigureAwait(false);
+                if (!root.HasValue)
+                {
+                    break;
+                }
+
+                var batch = BhaStewardReportParser.Parse(root.Value);
+                reports.AddRange(batch);
+
+                int lastPage = 1;
+                if (root.Value.TryGetProperty("last_page", out var lastPageValue) &&
+                    lastPageValue.ValueKind == JsonValueKind.Number &&
+                    lastPageValue.TryGetInt32(out int parsedLastPage))
+                {
+                    lastPage = Math.Max(page, parsedLastPage);
+                }
+
+                if (page >= lastPage || batch.Count == 0)
+                {
+                    break;
+                }
+            }
+
+            return reports;
+        }
+
         private async Task<JsonElement?> GetJsonAsync(
             string path,
             CancellationToken cancellationToken)

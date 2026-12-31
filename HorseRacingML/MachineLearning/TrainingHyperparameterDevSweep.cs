@@ -39,6 +39,13 @@ namespace HorseRacingML.ML
             public double DevRunnerLogLoss { get; init; }
             public double DevBrier { get; init; }
             public double TrainRaceLogLoss { get; init; }
+            public double? SwaDevRaceLogLoss { get; init; }
+            public double? SwaDevTop1Accuracy { get; init; }
+            public double? SwaDevTop3Accuracy { get; init; }
+            public double? SwaDevRunnerLogLoss { get; init; }
+            public double? SwaDevBrier { get; init; }
+            public double? SwaDevTemperature { get; init; }
+            public int? SwaEpochsAveraged { get; init; }
             public int RaceCount { get; init; }
             public int RunnerCount { get; init; }
         }
@@ -47,6 +54,7 @@ namespace HorseRacingML.ML
         {
             public int ParameterId { get; init; }
             public int Seed { get; init; }
+            public List<int> Seeds { get; init; } = new();
             public DateTime TrainStart { get; init; }
             public DateTime TrainEnd { get; init; }
             public DateTime DevStart { get; init; }
@@ -82,12 +90,25 @@ namespace HorseRacingML.ML
             IConfiguration configuration,
             RacingRepository repository,
             MLParameter template,
-            Action<string>? log = null)
+            Action<string>? log = null,
+            IReadOnlyList<int>? seeds = null,
+            IReadOnlyList<string>? candidateFilter = null,
+            int swaEpochs = 0,
+            Report? existingReport = null,
+            Action<Report>? progress = null)
         {
             if (configuration is null) throw new ArgumentNullException(nameof(configuration));
             if (repository is null) throw new ArgumentNullException(nameof(repository));
             if (template is null) throw new ArgumentNullException(nameof(template));
             log ??= Console.WriteLine;
+            var seedList = (seeds is { Count: > 0 } ? seeds : new[] { 0 })
+                .Where(value => value > 0)
+                .Distinct()
+                .ToList();
+            if (seedList.Count == 0)
+            {
+                seedList.Add(template.Seed ?? configuration.GetValue<int?>("Training:Seed") ?? 42);
+            }
 
             var minimumRaceDate = configuration.GetValue<DateTime?>("Training:MinimumMarketRaceDate")
                 ?? configuration.GetValue<DateTime?>("Training:MinimumRaceDate")
@@ -158,6 +179,19 @@ namespace HorseRacingML.ML
             {
                 new()
                 {
+                    Name = "Baseline",
+                    Units = 128,
+                    Layers = 2,
+                    Dropout = 0.25,
+                    LearningRate = 0.0003,
+                    L2WeightDecay = 0.0015,
+                    RaceBatchSize = 128,
+                    RecencyHalfLifeDays = 0,
+                    EarlyStoppingPatience = 8,
+                    MaxEpochs = 10
+                },
+                new()
+                {
                     Name = "MildReg",
                     Units = 128,
                     Layers = 2,
@@ -213,11 +247,24 @@ namespace HorseRacingML.ML
                     PairwiseLossWeight = 0.05
                 }
             };
+            if (candidateFilter is { Count: > 0 })
+            {
+                var wanted = new HashSet<string>(candidateFilter, StringComparer.OrdinalIgnoreCase);
+                candidates = candidates
+                    .Where(candidate => wanted.Contains(candidate.Name))
+                    .ToList();
+                if (candidates.Count == 0)
+                {
+                    throw new InvalidOperationException(
+                        "No sweep candidate matched --candidates. Available: Baseline, MildReg, Units192, Aux02, Pairwise005.");
+                }
+            }
 
-            var report = new Report
+            var report = existingReport ?? new Report
             {
                 ParameterId = template.Id,
-                Seed = seed,
+                Seed = seedList[0],
+                Seeds = seedList,
                 TrainStart = trainStartDate,
                 TrainEnd = trainEndDate,
                 DevStart = devStartDate,
@@ -228,109 +275,133 @@ namespace HorseRacingML.ML
                 DevRows = devRows,
                 FeatureCount = full.FeatureCount
             };
+            var completed = new HashSet<(string Name, int Seed)>(
+                report.Candidates.Select(candidate => (candidate.Name, candidate.Seed)));
 
             foreach (var candidate in candidates)
             {
-                log(
-                    $"[reg-sweep] {candidate.Name}: units={candidate.Units}, layers={candidate.Layers}, " +
-                    $"dropout={candidate.Dropout:F2}, lr={candidate.LearningRate}, l2={candidate.L2WeightDecay}, " +
-                    $"raceBatch={candidate.RaceBatchSize}, recency={candidate.RecencyHalfLifeDays}, " +
-                    $"patience={candidate.EarlyStoppingPatience}, maxEpochs={candidate.MaxEpochs}");
+                foreach (int candidateSeed in seedList)
+                {
+                    if (completed.Contains((candidate.Name, candidateSeed)))
+                    {
+                        log($"[reg-sweep] {candidate.Name} seed {candidateSeed}: already completed; skipping");
+                        continue;
+                    }
 
-                var overrides = new Dictionary<string, string?>
-                {
-                    ["Training:L2WeightDecay"] = candidate.L2WeightDecay.ToString(CultureInfo.InvariantCulture),
-                    ["Training:RecencyHalfLifeDays"] = candidate.RecencyHalfLifeDays.ToString(CultureInfo.InvariantCulture),
-                    ["Training:EarlyStoppingPatience"] = candidate.EarlyStoppingPatience.ToString(CultureInfo.InvariantCulture),
-                    ["Training:EvaluationFrequency"] = "1"
-                };
-                if (candidate.AuxiliaryWinLossWeight.HasValue)
-                {
-                    overrides["Training:AuxiliaryWinLossWeight"] =
-                        candidate.AuxiliaryWinLossWeight.Value.ToString(CultureInfo.InvariantCulture);
-                }
-                if (candidate.AuxiliaryFinishLossWeight.HasValue)
-                {
-                    overrides["Training:AuxiliaryFinishLossWeight"] =
-                        candidate.AuxiliaryFinishLossWeight.Value.ToString(CultureInfo.InvariantCulture);
-                }
-                if (candidate.AuxiliaryPlaceLossWeight.HasValue)
-                {
-                    overrides["Training:AuxiliaryPlaceLossWeight"] =
-                        candidate.AuxiliaryPlaceLossWeight.Value.ToString(CultureInfo.InvariantCulture);
-                }
-                if (candidate.PairwiseLossWeight.HasValue)
-                {
-                    overrides["Training:PairwiseLossWeight"] =
-                        candidate.PairwiseLossWeight.Value.ToString(CultureInfo.InvariantCulture);
-                }
-                if (candidate.SmoothMaxLossWeight.HasValue)
-                {
-                    overrides["Training:SmoothMaxLossWeight"] =
-                        candidate.SmoothMaxLossWeight.Value.ToString(CultureInfo.InvariantCulture);
-                }
-                var candidateConfiguration = new ConfigurationBuilder()
-                    .AddConfiguration(configuration)
-                    .AddInMemoryCollection(overrides)
-                    .Build();
-                var trainer = new HyperparameterTrainer(candidateConfiguration);
-                var parameter = PaceFeatureBenchmark.Clone(template, seed);
-                parameter.Units = candidate.Units;
-                parameter.Layers = candidate.Layers;
-                parameter.Dropout = candidate.Dropout;
-                parameter.LearningRate = candidate.LearningRate;
-                parameter.Epochs = candidate.MaxEpochs;
-                parameter.RaceBatchSize = candidate.RaceBatchSize;
-                parameter.Folds = 1;
-                parameter.Fold = null;
-                parameter.Objective = template.Objective ?? configuration.GetValue<string>("Training:Objective") ?? "RaceSoftmax";
-                parameter.MarketOffsetMode = template.MarketOffsetMode ?? HyperparameterTrainer.NormalizeOffsetMode(
-                    configuration.GetValue<string>("Training:MarketOffsetMode") ?? "LogProb");
-                parameter.MarketBlind = template.MarketBlind ?? configuration.GetValue<bool?>("Training:MarketBlind") ?? false;
-                parameter.NormalizationMode = "PerRaceSoftmax";
-                parameter.FeatureBlocks = FeatureBlockNames.Format(trainer.EnabledFeatureBlocks);
-                parameter.WinRateAlpha ??= configuration.GetValue<double?>("WinRateAlpha") ?? 1.0;
-                parameter.WinRateBeta ??= configuration.GetValue<double?>("WinRateBeta") ?? 9.0;
+                    log(
+                        $"[reg-sweep] {candidate.Name} seed {candidateSeed}: units={candidate.Units}, layers={candidate.Layers}, " +
+                        $"dropout={candidate.Dropout:F2}, lr={candidate.LearningRate}, l2={candidate.L2WeightDecay}, " +
+                        $"raceBatch={candidate.RaceBatchSize}, recency={candidate.RecencyHalfLifeDays}, " +
+                        $"patience={candidate.EarlyStoppingPatience}, maxEpochs={candidate.MaxEpochs}, swaEpochs={swaEpochs}");
 
-                var result = trainer.Train(
-                    parameter,
-                    0,
-                    1,
-                    devView,
-                    persistWeights: false,
-                    earlyStopOnValidation: true);
+                    var overrides = new Dictionary<string, string?>
+                    {
+                        ["Training:L2WeightDecay"] = candidate.L2WeightDecay.ToString(CultureInfo.InvariantCulture),
+                        ["Training:RecencyHalfLifeDays"] = candidate.RecencyHalfLifeDays.ToString(CultureInfo.InvariantCulture),
+                        ["Training:EarlyStoppingPatience"] = candidate.EarlyStoppingPatience.ToString(CultureInfo.InvariantCulture),
+                        ["Training:EvaluationFrequency"] = "1",
+                        ["Training:SwaEpochs"] = Math.Max(0, swaEpochs).ToString(CultureInfo.InvariantCulture)
+                    };
+                    if (candidate.AuxiliaryWinLossWeight.HasValue)
+                    {
+                        overrides["Training:AuxiliaryWinLossWeight"] =
+                            candidate.AuxiliaryWinLossWeight.Value.ToString(CultureInfo.InvariantCulture);
+                    }
+                    if (candidate.AuxiliaryFinishLossWeight.HasValue)
+                    {
+                        overrides["Training:AuxiliaryFinishLossWeight"] =
+                            candidate.AuxiliaryFinishLossWeight.Value.ToString(CultureInfo.InvariantCulture);
+                    }
+                    if (candidate.AuxiliaryPlaceLossWeight.HasValue)
+                    {
+                        overrides["Training:AuxiliaryPlaceLossWeight"] =
+                            candidate.AuxiliaryPlaceLossWeight.Value.ToString(CultureInfo.InvariantCulture);
+                    }
+                    if (candidate.PairwiseLossWeight.HasValue)
+                    {
+                        overrides["Training:PairwiseLossWeight"] =
+                            candidate.PairwiseLossWeight.Value.ToString(CultureInfo.InvariantCulture);
+                    }
+                    if (candidate.SmoothMaxLossWeight.HasValue)
+                    {
+                        overrides["Training:SmoothMaxLossWeight"] =
+                            candidate.SmoothMaxLossWeight.Value.ToString(CultureInfo.InvariantCulture);
+                    }
+                    var candidateConfiguration = new ConfigurationBuilder()
+                        .AddConfiguration(configuration)
+                        .AddInMemoryCollection(overrides)
+                        .Build();
+                    var trainer = new HyperparameterTrainer(candidateConfiguration);
+                    var parameter = PaceFeatureBenchmark.Clone(template, candidateSeed);
+                    parameter.Units = candidate.Units;
+                    parameter.Layers = candidate.Layers;
+                    parameter.Dropout = candidate.Dropout;
+                    parameter.LearningRate = candidate.LearningRate;
+                    parameter.Epochs = candidate.MaxEpochs;
+                    parameter.RaceBatchSize = candidate.RaceBatchSize;
+                    parameter.Folds = 1;
+                    parameter.Fold = null;
+                    parameter.Objective = template.Objective ?? configuration.GetValue<string>("Training:Objective") ?? "RaceSoftmax";
+                    parameter.MarketOffsetMode = template.MarketOffsetMode ?? HyperparameterTrainer.NormalizeOffsetMode(
+                        configuration.GetValue<string>("Training:MarketOffsetMode") ?? "LogProb");
+                    parameter.MarketBlind = template.MarketBlind ?? configuration.GetValue<bool?>("Training:MarketBlind") ?? false;
+                    parameter.NormalizationMode = "PerRaceSoftmax";
+                    parameter.FeatureBlocks = FeatureBlockNames.Format(trainer.EnabledFeatureBlocks);
+                    parameter.WinRateAlpha ??= configuration.GetValue<double?>("WinRateAlpha") ?? 1.0;
+                    parameter.WinRateBeta ??= configuration.GetValue<double?>("WinRateBeta") ?? 9.0;
 
-                var candidateReport = new CandidateReport
-                {
-                    Name = candidate.Name,
-                    Seed = seed,
-                    Units = candidate.Units,
-                    Layers = candidate.Layers,
-                    Dropout = candidate.Dropout,
-                    LearningRate = candidate.LearningRate,
-                    L2WeightDecay = candidate.L2WeightDecay,
-                    RaceBatchSize = candidate.RaceBatchSize,
-                    RecencyHalfLifeDays = candidate.RecencyHalfLifeDays,
-                    EarlyStoppingPatience = candidate.EarlyStoppingPatience,
-                    MaxEpochs = candidate.MaxEpochs,
-                    BestEpoch = result.BestEpoch,
-                    Temperature = result.ValidationTemperature,
-                    DevRaceLogLoss = result.ValidationRaceLogLoss,
-                    DevTop1Accuracy = result.ValidationAccuracy,
-                    DevTop3Accuracy = result.ValidationTop3Accuracy,
-                    DevRunnerLogLoss = result.ValidationLoss,
-                    DevBrier = result.ValidationBrier,
-                    TrainRaceLogLoss = result.TrainRaceLogLoss,
-                    RaceCount = devView.ValidationRaces.Count,
-                    RunnerCount = result.ValidationExamples.Count
-                };
-                report.Candidates.Add(candidateReport);
-                log(
-                    $"[reg-sweep] {candidate.Name}: bestEpoch={candidateReport.BestEpoch}, " +
-                    $"T={candidateReport.Temperature:F3}, raceLL={candidateReport.DevRaceLogLoss:F6}, " +
-                    $"top1={candidateReport.DevTop1Accuracy:P2}, top3={candidateReport.DevTop3Accuracy:P2}, " +
-                    $"runnerLL={candidateReport.DevRunnerLogLoss:F6}, brier={candidateReport.DevBrier:F6}, " +
-                    $"trainRaceLL={candidateReport.TrainRaceLogLoss:F6}");
+                    var result = trainer.Train(
+                        parameter,
+                        0,
+                        1,
+                        devView,
+                        persistWeights: false,
+                        earlyStopOnValidation: true);
+
+                    var candidateReport = new CandidateReport
+                    {
+                        Name = candidate.Name,
+                        Seed = candidateSeed,
+                        Units = candidate.Units,
+                        Layers = candidate.Layers,
+                        Dropout = candidate.Dropout,
+                        LearningRate = candidate.LearningRate,
+                        L2WeightDecay = candidate.L2WeightDecay,
+                        RaceBatchSize = candidate.RaceBatchSize,
+                        RecencyHalfLifeDays = candidate.RecencyHalfLifeDays,
+                        EarlyStoppingPatience = candidate.EarlyStoppingPatience,
+                        MaxEpochs = candidate.MaxEpochs,
+                        BestEpoch = result.BestEpoch,
+                        Temperature = result.ValidationTemperature,
+                        DevRaceLogLoss = result.ValidationRaceLogLoss,
+                        DevTop1Accuracy = result.ValidationAccuracy,
+                        DevTop3Accuracy = result.ValidationTop3Accuracy,
+                        DevRunnerLogLoss = result.ValidationLoss,
+                        DevBrier = result.ValidationBrier,
+                        TrainRaceLogLoss = result.TrainRaceLogLoss,
+                        SwaDevRaceLogLoss = result.SwaValidationRaceLogLoss,
+                        SwaDevTop1Accuracy = result.SwaValidationTop1Accuracy,
+                        SwaDevTop3Accuracy = result.SwaValidationTop3Accuracy,
+                        SwaDevRunnerLogLoss = result.SwaValidationRunnerLogLoss,
+                        SwaDevBrier = result.SwaValidationBrier,
+                        SwaDevTemperature = result.SwaValidationTemperature,
+                        SwaEpochsAveraged = result.SwaEpochsAveraged,
+                        RaceCount = devView.ValidationRaces.Count,
+                        RunnerCount = result.ValidationExamples.Count
+                    };
+                    report.Candidates.Add(candidateReport);
+                    completed.Add((candidate.Name, candidateSeed));
+                    log(
+                        $"[reg-sweep] {candidate.Name} seed {candidateSeed}: bestEpoch={candidateReport.BestEpoch}, " +
+                        $"T={candidateReport.Temperature:F3}, raceLL={candidateReport.DevRaceLogLoss:F6}, " +
+                        $"top1={candidateReport.DevTop1Accuracy:P2}, top3={candidateReport.DevTop3Accuracy:P2}, " +
+                        $"runnerLL={candidateReport.DevRunnerLogLoss:F6}, brier={candidateReport.DevBrier:F6}, " +
+                        $"trainRaceLL={candidateReport.TrainRaceLogLoss:F6}" +
+                        (candidateReport.SwaDevRaceLogLoss.HasValue
+                            ? $", swaRaceLL={candidateReport.SwaDevRaceLogLoss:F6}, swaEpochs={candidateReport.SwaEpochsAveraged}, swaT={candidateReport.SwaDevTemperature:F3}"
+                            : string.Empty));
+                    progress?.Invoke(report);
+                }
             }
 
             return report;

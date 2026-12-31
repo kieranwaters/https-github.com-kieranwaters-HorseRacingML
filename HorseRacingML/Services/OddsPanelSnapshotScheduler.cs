@@ -63,6 +63,17 @@ namespace HorseRacingML.Services
                 .OrderByDescending(value => value)
                 .ToArray();
 
+            // Let the web host start and serve the home page before the first
+            // racecard/odds capture begins.
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
             while (!stoppingToken.IsCancellationRequested)
             {
                 try

@@ -15,7 +15,7 @@ namespace HorseRacingML.Services
 
         public string Key { get; init; } = string.Empty;
         public DayReportViewModel Report { get; init; } = new();
-        public SimulatorFilterRequest Filter { get; init; } = new();
+        public SimulatorFilterRequest Filter { get; set; } = new();
         public IReadOnlyList<RacecardSnapshot>? Snapshots { get; init; }
         public DateTime SavedUtc { get; init; } = DateTime.UtcNow;
     }

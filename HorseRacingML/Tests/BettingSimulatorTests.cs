@@ -878,6 +878,576 @@ namespace HorseRacingML.Tests
             }
         }
 
+        [Fact]
+        public void SummarySimulationMatchesDetailedSimulation()
+        {
+            var snapshot = BuildSnapshot(
+                CreateRace(1, "Flat", 8, "2024-01-01", (0.5, 3.0m, true), (0.3, 4.0m, false)),
+                CreateRace(2, "Flat", 8, "2024-01-02", (0.4, 5.0m, false), (0.6, 2.5m, true)));
+            foreach (var runner in snapshot.Runners)
+            {
+                runner.Surface = "Allweather";
+                runner.DistanceYards = 1540;
+            }
+
+            var filter = DayReportRecommendationService.CreateRequestedFilter(100m);
+            filter.SnapshotKey = "snapshot";
+
+            var detailed = BettingSimulationEngine.Simulate(snapshot, filter, collectDetails: true);
+            var summary = BettingSimulationEngine.Simulate(snapshot, filter, collectDetails: false);
+
+            Assert.Equal(detailed.EndingBankroll, summary.EndingBankroll);
+            Assert.Equal(detailed.Profit, summary.Profit);
+            Assert.Equal(detailed.BetCount, summary.BetCount);
+            Assert.Equal(detailed.WinCount, summary.WinCount);
+            Assert.Equal(detailed.TotalStaked, summary.TotalStaked);
+            Assert.Equal(detailed.MaxDrawdownPercent, summary.MaxDrawdownPercent);
+            Assert.Equal(detailed.Roi, summary.Roi);
+            Assert.Equal(detailed.StrikeRate, summary.StrikeRate);
+            Assert.True(detailed.Bets.Count > 0);
+            Assert.Empty(summary.Bets);
+        }
+
+        [Fact]
+        public void OptimizerReturnsTopFilterCombinationsForSnapshotWindow()
+        {
+            var races = new List<SimulatorRunnerRow[]>();
+            for (int i = 1; i <= 12; i++)
+            {
+                var race = CreateRace(
+                    i,
+                    "Flat",
+                    8,
+                    new DateTime(2024, 1, 1).AddDays(i).ToString("yyyy-MM-dd"),
+                    (0.55, 2.5m, i % 2 == 0),
+                    (0.25, 4.5m, i % 2 != 0));
+                foreach (var runner in race)
+                {
+                    runner.Surface = i % 3 == 0 ? "Turf" : "Allweather";
+                }
+
+                races.Add(race);
+            }
+
+            var snapshot = BuildSnapshot(races.ToArray());
+            snapshot.Summary.Key = "optimizer-test";
+            snapshot.Summary.ValidationStart = new DateTime(2024, 1, 2);
+            snapshot.Summary.ValidationEnd = new DateTime(2024, 1, 13);
+            var baseFilter = DayReportRecommendationService.CreateRequestedFilter(1000m);
+
+            var optimization = SimulatorFilterOptimizer.Optimize(snapshot, baseFilter, maxCombinations: 5);
+
+            Assert.Equal("optimizer-test", optimization.SnapshotKey);
+            Assert.Equal(snapshot.Summary.ValidationStart, optimization.ValidationStart);
+            Assert.Equal(snapshot.Summary.ValidationEnd, optimization.ValidationEnd);
+            Assert.True(optimization.TuneEnd < optimization.ConfirmStart);
+            Assert.Equal(optimization.SearchSpaceCombinations, optimization.EvaluatedCombinations);
+            Assert.True(optimization.ExhaustiveSearchCompleted);
+            Assert.True(optimization.EvaluatedCombinations > 1);
+            Assert.NotEmpty(optimization.Combinations);
+            Assert.True(optimization.Combinations.Count <= 5);
+            Assert.All(optimization.Combinations, row =>
+            {
+                Assert.NotNull(row.Filter);
+                Assert.False(string.IsNullOrWhiteSpace(row.Summary));
+                Assert.Equal("optimizer-test", row.Filter.SnapshotKey);
+                Assert.Null(row.Filter.FromDate);
+                Assert.Null(row.Filter.ToDate);
+                Assert.True(row.MeetsMinimumBets);
+                Assert.True(row.TuneBetCount >= optimization.MinimumBets);
+                Assert.True(row.ConfirmBetCount >= optimization.MinimumConfirmBets);
+                Assert.True(row.TuneDistinctRaceDays >= optimization.MinimumBetDays);
+                Assert.True(row.ConfirmDistinctRaceDays >= optimization.MinimumConfirmDays);
+                Assert.True(row.ConfirmDistinctCourses >= optimization.MinimumCourses);
+                Assert.False(string.IsNullOrWhiteSpace(row.ConfirmSelectionSignature));
+            });
+            // Identical confirm-window wager sets are collapsed before ranking.
+            Assert.Equal(
+                optimization.Combinations.Count,
+                optimization.Combinations
+                    .Select(row => row.ConfirmSelectionSignature)
+                    .Distinct(StringComparer.Ordinal)
+                    .Count());
+            for (int i = 1; i < optimization.Combinations.Count; i++)
+            {
+                Assert.True(
+                    optimization.Combinations[i - 1].RobustScore >= optimization.Combinations[i].RobustScore,
+                    "Optimizer rows must be ordered by confirm-window robust score.");
+            }
+
+            // The optimiser's fast tune evaluator and subset confirm replay
+            // must agree with the main simulation engine on the same filters.
+            var bestRow = optimization.Combinations[0];
+            var engineTuneFilter = bestRow.Filter.Clone();
+            engineTuneFilter.FromDate = optimization.TuneStart;
+            engineTuneFilter.ToDate = optimization.TuneEnd;
+            var engineTune = BettingSimulationEngine.Simulate(
+                snapshot,
+                engineTuneFilter,
+                collectDetails: false);
+            Assert.Equal(bestRow.TuneEndingBankroll, engineTune.EndingBankroll);
+            Assert.Equal(bestRow.TuneBetCount, engineTune.BetCount);
+            Assert.Equal(bestRow.TuneMaxDrawdown, engineTune.MaxDrawdown);
+            Assert.Equal(bestRow.BetSelectionSignature.Split("->")[0], engineTune.SelectionSignature);
+
+            var engineConfirmFilter = bestRow.Filter.Clone();
+            engineConfirmFilter.FromDate = optimization.ConfirmStart;
+            engineConfirmFilter.ToDate = optimization.ConfirmEnd;
+            var engineConfirm = BettingSimulationEngine.Simulate(
+                snapshot,
+                engineConfirmFilter,
+                collectDetails: false);
+            Assert.Equal(bestRow.ConfirmEndingBankroll, engineConfirm.EndingBankroll);
+            Assert.Equal(bestRow.ConfirmBetCount, engineConfirm.BetCount);
+            Assert.Equal(bestRow.ConfirmMaxDrawdown, engineConfirm.MaxDrawdown);
+            Assert.Equal(bestRow.ConfirmSelectionSignature, engineConfirm.SelectionSignature);
+        }
+
+        [Fact]
+        public void OptimizerHonoursConfiguredMinimumSampleThresholds()
+        {
+            var races = new List<SimulatorRunnerRow[]>();
+            for (int i = 1; i <= 12; i++)
+            {
+                races.Add(CreateRace(
+                    i,
+                    "Flat",
+                    8,
+                    new DateTime(2024, 1, 1).AddDays(i).ToString("yyyy-MM-dd"),
+                    (0.55, 2.5m, i % 2 == 0),
+                    (0.25, 4.5m, i % 2 != 0)));
+            }
+
+            var snapshot = BuildSnapshot(races.ToArray());
+            snapshot.Summary.Key = "optimizer-threshold-test";
+            snapshot.Summary.ValidationStart = new DateTime(2024, 1, 2);
+            snapshot.Summary.ValidationEnd = new DateTime(2024, 1, 13);
+            var baseFilter = DayReportRecommendationService.CreateRequestedFilter(1000m);
+            baseFilter.OptimizerMinimumBets = 20;
+            baseFilter.OptimizerMinimumConfirmBets = 5;
+
+            var optimization = SimulatorFilterOptimizer.Optimize(snapshot, baseFilter, maxCombinations: 5);
+
+            Assert.Equal(20, optimization.MinimumBets);
+            Assert.Equal(5, optimization.MinimumConfirmBets);
+            Assert.Empty(optimization.Combinations);
+            Assert.False(string.IsNullOrWhiteSpace(optimization.Message));
+        }
+
+        [Fact]
+        public void OptimizerRanksOnConfirmWindowInsteadOfTuneWindow()
+        {
+            var races = new List<SimulatorRunnerRow[]>();
+            int raceId = 0;
+            // Tune window: Jan 1-16. Flat runners win, Jump runners lose.
+            for (int day = 1; day <= 16; day++)
+            {
+                var date = new DateTime(2024, 1, 1).AddDays(day - 1).ToString("yyyy-MM-dd");
+                string raceType = day % 2 == 0 ? "Flat" : "Jump";
+                bool won = raceType == "Flat";
+                races.Add(CreateRace(
+                    ++raceId,
+                    raceType,
+                    8,
+                    date,
+                    (0.6, 2.5m, won),
+                    (0.2, 5m, !won)));
+            }
+
+            // Confirm window: Jan 17-23. Jump runners win, Flat runners lose.
+            for (int day = 17; day <= 23; day++)
+            {
+                var date = new DateTime(2024, 1, 1).AddDays(day - 1).ToString("yyyy-MM-dd");
+                string raceType = day % 2 == 0 ? "Flat" : "Jump";
+                bool won = raceType == "Jump";
+                races.Add(CreateRace(
+                    ++raceId,
+                    raceType,
+                    8,
+                    date,
+                    (0.6, 2.5m, won),
+                    (0.2, 5m, !won)));
+            }
+
+            var snapshot = BuildSnapshot(races.ToArray());
+            snapshot.Summary.Key = "confirm-ranking-test";
+            snapshot.Summary.ValidationStart = new DateTime(2024, 1, 1);
+            snapshot.Summary.ValidationEnd = new DateTime(2024, 1, 23);
+            var baseFilter = DayReportRecommendationService.CreateRequestedFilter(1000m);
+            baseFilter.StakeMode = SimulatorStakeMode.Flat;
+            baseFilter.FlatStake = 10m;
+            baseFilter.StartingBankroll = 1000m;
+
+            var optimization = SimulatorFilterOptimizer.Optimize(snapshot, baseFilter, maxCombinations: 5);
+
+            Assert.NotEmpty(optimization.Combinations);
+            var best = optimization.Combinations[0];
+            Assert.Equal("Jump", best.Filter.RaceType);
+            Assert.True(best.ConfirmProfit > 0m);
+            Assert.True(best.ConfirmEndingBankroll > best.TuneEndingBankroll);
+            Assert.True(
+                optimization.Combinations.Any(row => row.TuneEndingBankroll > best.TuneEndingBankroll),
+                "The best confirm filter should not simply be the highest tune-window bankroll.");
+
+            var engineTuneFilter = best.Filter.Clone();
+            engineTuneFilter.FromDate = optimization.TuneStart;
+            engineTuneFilter.ToDate = optimization.TuneEnd;
+            var engineTune = BettingSimulationEngine.Simulate(
+                snapshot,
+                engineTuneFilter,
+                collectDetails: false);
+            Assert.Equal(best.TuneEndingBankroll, engineTune.EndingBankroll);
+            Assert.Equal(best.TuneBetCount, engineTune.BetCount);
+            Assert.Equal(best.TuneMaxDrawdown, engineTune.MaxDrawdown);
+        }
+
+        [Fact]
+        public void MultiFilterOptimizerReturnsCombinedUnionAndSeparateLegs()
+        {
+            var races = new List<SimulatorRunnerRow[]>();
+            int raceId = 0;
+            for (int day = 1; day <= 16; day++)
+            {
+                var date = new DateTime(2024, 1, 1).AddDays(day - 1).ToString("yyyy-MM-dd");
+                string raceType = day % 2 == 0 ? "Flat" : "Jump";
+                bool won = raceType == "Flat";
+                races.Add(CreateRace(
+                    ++raceId,
+                    raceType,
+                    8,
+                    date,
+                    (0.6, 2.5m, won),
+                    (0.2, 5m, !won)));
+            }
+
+            for (int day = 17; day <= 23; day++)
+            {
+                var date = new DateTime(2024, 1, 1).AddDays(day - 1).ToString("yyyy-MM-dd");
+                string raceType = day % 2 == 0 ? "Flat" : "Jump";
+                bool won = raceType == "Jump";
+                races.Add(CreateRace(
+                    ++raceId,
+                    raceType,
+                    8,
+                    date,
+                    (0.6, 2.5m, won),
+                    (0.2, 5m, !won)));
+            }
+
+            var snapshot = BuildSnapshot(races.ToArray());
+            snapshot.Summary.Key = "multi-optimizer-test";
+            snapshot.Summary.ValidationStart = new DateTime(2024, 1, 1);
+            snapshot.Summary.ValidationEnd = new DateTime(2024, 1, 23);
+            var baseFilter = DayReportRecommendationService.CreateRequestedFilter(1000m);
+            baseFilter.StakeMode = SimulatorStakeMode.Flat;
+            baseFilter.FlatStake = 10m;
+            baseFilter.StartingBankroll = 1000m;
+            baseFilter.OptimizerMultiFilterMode = true;
+            baseFilter.OptimizerFilterCount = 2;
+
+            var optimization = SimulatorFilterOptimizer.Optimize(snapshot, baseFilter, maxCombinations: 5);
+
+            Assert.True(optimization.MultiFilterMode);
+            Assert.Equal(2, optimization.RequestedFilterCount);
+            Assert.True(optimization.ActualFilterCount >= 2);
+            Assert.NotEmpty(optimization.Combinations);
+            Assert.NotEmpty(optimization.PortfolioLegs);
+            var combined = optimization.Combinations[0];
+            Assert.True(combined.IsPortfolio);
+            Assert.True(combined.Filter.HasPortfolio);
+            Assert.Equal(optimization.PortfolioLegs.Count, combined.PortfolioLegs.Count);
+            Assert.Equal(optimization.PortfolioLegs.Count, combined.Filter.PortfolioFilters.Count);
+            Assert.True(combined.ConfirmBetCount > 0);
+            Assert.All(optimization.PortfolioLegs, leg =>
+            {
+                Assert.False(leg.IsPortfolio);
+                Assert.False(leg.Filter.HasPortfolio);
+                Assert.False(string.IsNullOrWhiteSpace(leg.Summary));
+                Assert.True(leg.TuneBetCount > 0);
+            });
+
+            // Replaying the combined portfolio through the engine must match
+            // the optimiser's confirm-window union metrics.
+            var portfolioReplay = combined.Filter.Clone();
+            portfolioReplay.FromDate = optimization.ConfirmStart;
+            portfolioReplay.ToDate = optimization.ConfirmEnd;
+            var engineConfirm = BettingSimulationEngine.Simulate(
+                snapshot,
+                portfolioReplay,
+                collectDetails: false);
+            Assert.Equal(combined.ConfirmEndingBankroll, engineConfirm.EndingBankroll);
+            Assert.Equal(combined.ConfirmBetCount, engineConfirm.BetCount);
+            Assert.Equal(combined.ConfirmMaxDrawdown, engineConfirm.MaxDrawdown);
+            Assert.Equal(combined.ConfirmSelectionSignature, engineConfirm.SelectionSignature);
+        }
+
+        [Fact]
+        public void PortfolioSimulationDeduplicatesOverlappingSelections()
+        {
+            var race = CreateRace(
+                1,
+                "Flat",
+                8,
+                "2024-01-01",
+                (0.6, 2.5m, true),
+                (0.2, 5m, false));
+            var snapshot = BuildSnapshot(race);
+            var single = DayReportRecommendationService.CreateRequestedFilter(1000m);
+            single.Surface = "Any";
+            single.Going = "Any";
+            single.MinDistanceYards = null;
+            single.MaxDistanceYards = null;
+            single.MinEdgePercent = 0m;
+            single.MinProbabilitySpread = 0m;
+
+            var singleResult = BettingSimulationEngine.Simulate(snapshot, single);
+            var portfolio = single.Clone();
+            portfolio.PortfolioFilters = new List<SimulatorFilterRequest>
+            {
+                single.Clone(),
+                single.Clone()
+            };
+            var portfolioResult = BettingSimulationEngine.Simulate(snapshot, portfolio);
+
+            Assert.Equal(singleResult.BetCount, portfolioResult.BetCount);
+            Assert.Equal(singleResult.EndingBankroll, portfolioResult.EndingBankroll);
+            Assert.Equal(singleResult.SelectionSignature, portfolioResult.SelectionSignature);
+        }
+
+        [Fact]
+        public void SimulationResultTracksDistinctSelectionSignatureDaysAndCourses()
+        {
+            var first = CreateRace(
+                1,
+                "Flat",
+                8,
+                "2024-01-01",
+                (0.6, 2.5m, true),
+                (0.2, 5m, false));
+            var second = CreateRace(
+                2,
+                "Flat",
+                8,
+                "2024-01-02",
+                (0.6, 2.5m, false),
+                (0.2, 5m, true));
+            var third = CreateRace(
+                3,
+                "Flat",
+                8,
+                "2024-01-03",
+                (0.6, 2.5m, true),
+                (0.2, 5m, false));
+            var allRaces = new[] { first, second, third };
+            for (int i = 0; i < allRaces.Length; i++)
+            {
+                foreach (var runner in allRaces[i])
+                {
+                    runner.CourseName = i == 2 ? "Second Course" : "Test Course";
+                }
+            }
+
+            var snapshot = BuildSnapshot(allRaces);
+            var filter = DayReportRecommendationService.CreateRequestedFilter(1000m);
+            filter.Surface = "Any";
+            filter.Going = "Any";
+            filter.MinDistanceYards = null;
+            filter.MaxDistanceYards = null;
+            filter.MinEdgePercent = 0m;
+            filter.MinProbabilitySpread = 0m;
+            var result = BettingSimulationEngine.Simulate(snapshot, filter);
+            var repeat = BettingSimulationEngine.Simulate(snapshot, filter);
+
+            Assert.Equal(3, result.BetCount);
+            Assert.Equal(3, result.DistinctBetDays);
+            Assert.Equal(2, result.DistinctCourses);
+            Assert.False(string.IsNullOrWhiteSpace(result.SelectionSignature));
+            Assert.Equal(result.SelectionSignature, repeat.SelectionSignature);
+        }
+
+        [Fact]
+        public void LaySimulationDerivesLayOddsFromBackPriceAndSettlesLiability()
+        {
+            var snapshot = BuildSnapshot(CreateRace(
+                1,
+                "Flat",
+                8,
+                "2024-01-01",
+                (0.15, 5.0m, false),
+                (0.85, 1.25m, true)));
+            var filter = new SimulatorFilterRequest
+            {
+                StartingBankroll = 100m,
+                CommissionPercent = 0m,
+                MinProbabilitySpread = 0m,
+                MinEdgePercent = 0m,
+                StakeMode = SimulatorStakeMode.Flat,
+                FlatStake = 10m,
+                BetSide = SimulatorBetSide.Lay
+            };
+
+            var result = BettingSimulationEngine.Simulate(snapshot, filter);
+            var summary = BettingSimulationEngine.Simulate(snapshot, filter, collectDetails: false);
+
+            var bet = Assert.Single(result.Bets);
+            Assert.Equal(SimulatorBetSide.Lay, result.BetSide);
+            Assert.Equal(SimulatorBetSide.Lay, bet.BetSide);
+            Assert.Equal("Horse 1", bet.HorseName);
+            // Lay odds are derived from the inverse of the back-implied win
+            // probability, which is the back price itself (5.0).
+            Assert.Equal(5.0m, bet.DecimalOdds);
+            // Effective decimal odds on liability: 1 + 1 / (5 - 1) = 1.25.
+            Assert.Equal(1.25m, bet.EffectiveDecimalOdds, 6);
+            Assert.Equal(10m, bet.Stake);
+            Assert.Equal(2.5m, bet.ExchangeStake);
+            Assert.True(bet.Won);
+            Assert.Equal(2.5m, bet.Profit);
+            Assert.Equal(102.5m, result.EndingBankroll);
+            Assert.Equal(1, result.WinCount);
+            Assert.Equal(0.25m, result.Roi);
+            Assert.Equal(0.625m, result.ExpectedProfit, 6);
+            Assert.Equal(0.85d, result.ExpectedWins, 6);
+            Assert.Equal(0.2d, bet.MarketProbability, 6);
+            Assert.Equal(0.05d, bet.Differential, 6);
+            Assert.Equal(0.0625d, bet.Edge, 6);
+            Assert.Equal(result.EndingBankroll, summary.EndingBankroll);
+            Assert.Equal(result.BetCount, summary.BetCount);
+            Assert.Equal(result.WinCount, summary.WinCount);
+            Assert.Equal(result.TotalStaked, summary.TotalStaked);
+            Assert.Equal(result.MaxDrawdownPercent, summary.MaxDrawdownPercent);
+            Assert.Equal(result.Roi, summary.Roi);
+            Assert.Equal(result.StrikeRate, summary.StrikeRate);
+        }
+
+        [Fact]
+        public void LaySimulationLosesFullLiabilityWhenHorseWins()
+        {
+            var snapshot = BuildSnapshot(CreateRace(
+                1,
+                "Flat",
+                8,
+                "2024-01-01",
+                (0.15, 5.0m, true),
+                (0.85, 1.25m, false)));
+            var filter = new SimulatorFilterRequest
+            {
+                StartingBankroll = 100m,
+                CommissionPercent = 0m,
+                MinProbabilitySpread = 0m,
+                MinEdgePercent = 0m,
+                StakeMode = SimulatorStakeMode.Flat,
+                FlatStake = 10m,
+                BetSide = SimulatorBetSide.Lay
+            };
+
+            var result = BettingSimulationEngine.Simulate(snapshot, filter);
+
+            var bet = Assert.Single(result.Bets);
+            Assert.False(bet.Won);
+            Assert.Equal(-10m, bet.Profit);
+            Assert.Equal(90m, result.EndingBankroll);
+            Assert.Equal(0, result.WinCount);
+            Assert.Equal(2.5m, bet.ExchangeStake);
+        }
+
+        [Fact]
+        public void LayCommissionAndSlippageReduceTheEffectiveLayReturn()
+        {
+            var snapshot = BuildSnapshot(CreateRace(
+                1,
+                "Flat",
+                8,
+                "2024-01-01",
+                (0.15, 5.0m, false),
+                (0.85, 1.25m, true)));
+            var baselineFilter = new SimulatorFilterRequest
+            {
+                StartingBankroll = 100m,
+                CommissionPercent = 0m,
+                MinProbabilitySpread = 0m,
+                MinEdgePercent = 0m,
+                StakeMode = SimulatorStakeMode.Flat,
+                FlatStake = 10m,
+                BetSide = SimulatorBetSide.Lay
+            };
+            baselineFilter.CommissionPercent = 2m;
+            var withCommission = BettingSimulationEngine.Simulate(snapshot, baselineFilter);
+            var withCommissionAndSlippage = BettingSimulationEngine.Simulate(
+                snapshot,
+                new SimulatorFilterRequest
+                {
+                    StartingBankroll = 100m,
+                    CommissionPercent = 2m,
+                    MinProbabilitySpread = 0m,
+                    MinEdgePercent = 0m,
+                    StakeMode = SimulatorStakeMode.Flat,
+                    FlatStake = 10m,
+                    BetSide = SimulatorBetSide.Lay,
+                    PriceSlippagePercent = 10m
+                });
+
+            var commissionBet = Assert.Single(withCommission.Bets);
+            // 1 + (1 - 0.02) / (5 - 1) = 1.245.
+            Assert.Equal(1.245m, commissionBet.EffectiveDecimalOdds, 6);
+            Assert.Equal(2.45m, commissionBet.Profit, 6);
+            Assert.Equal(0.05825d, commissionBet.Edge, 6);
+
+            var slippedBet = Assert.Single(withCommissionAndSlippage.Bets);
+            // Worse lay fill raises lay odds: 1 + (5 - 1) * 1.10 = 5.4.
+            Assert.Equal(5.4m, slippedBet.DecimalOdds, 6);
+            Assert.True(slippedBet.EffectiveDecimalOdds < commissionBet.EffectiveDecimalOdds);
+            Assert.True(slippedBet.Profit < commissionBet.Profit);
+            Assert.Equal(10m / 4.4m, slippedBet.ExchangeStake, 2);
+        }
+
+        [Fact]
+        public void OptimizerSupportsLayFiltersAndMatchesEngine()
+        {
+            var races = new List<SimulatorRunnerRow[]>();
+            for (int i = 1; i <= 12; i++)
+            {
+                races.Add(CreateRace(
+                    i,
+                    "Flat",
+                    8,
+                    new DateTime(2024, 1, 1).AddDays(i).ToString("yyyy-MM-dd"),
+                    (0.15, 5m, i % 2 == 0),
+                    (0.85, 1.25m, i % 2 != 0)));
+            }
+
+            var snapshot = BuildSnapshot(races.ToArray());
+            snapshot.Summary.Key = "lay-optimizer-test";
+            snapshot.Summary.ValidationStart = new DateTime(2024, 1, 2);
+            snapshot.Summary.ValidationEnd = new DateTime(2024, 1, 13);
+            var baseFilter = DayReportRecommendationService.CreateRequestedFilter(1000m);
+            baseFilter.Surface = "Any";
+            baseFilter.Going = "Any";
+            baseFilter.MinDistanceYards = null;
+            baseFilter.MaxDistanceYards = null;
+            baseFilter.MinEdgePercent = 0m;
+            baseFilter.MinProbabilitySpread = 0m;
+            baseFilter.StakeMode = SimulatorStakeMode.Flat;
+            baseFilter.FlatStake = 10m;
+            baseFilter.BetSide = SimulatorBetSide.Lay;
+
+            var optimization = SimulatorFilterOptimizer.Optimize(snapshot, baseFilter, maxCombinations: 3);
+
+            Assert.NotEmpty(optimization.Combinations);
+            Assert.All(optimization.Combinations, row => Assert.Contains("Lay", row.Summary));
+            var best = optimization.Combinations[0];
+            var confirmFilter = best.Filter.Clone();
+            confirmFilter.FromDate = optimization.ConfirmStart;
+            confirmFilter.ToDate = optimization.ConfirmEnd;
+            var engineConfirm = BettingSimulationEngine.Simulate(
+                snapshot,
+                confirmFilter,
+                collectDetails: false);
+            Assert.Equal(best.ConfirmEndingBankroll, engineConfirm.EndingBankroll);
+            Assert.Equal(best.ConfirmBetCount, engineConfirm.BetCount);
+            Assert.Equal(best.ConfirmMaxDrawdown, engineConfirm.MaxDrawdown);
+            Assert.Equal(best.ConfirmSelectionSignature, engineConfirm.SelectionSignature);
+        }
+
         private static BettingSimulationSnapshot BuildSnapshot(params SimulatorRunnerRow[][] races)
         {
             var rows = races.SelectMany(race => race).ToList();

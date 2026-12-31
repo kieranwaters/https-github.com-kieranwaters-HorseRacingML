@@ -102,6 +102,7 @@ namespace HorseRacingML.Services
                         DecimalOdds = example.StartingPriceDecimal,
                         BetfairSp = example.BetfairSp,
                         BetfairLastTradedPrice = example.BetfairLastTradedPrice,
+                        MarketProbability = example.MarketProbability,
                         Probability = sum > 0d ? probability / sum : 0d,
                         RawProbability = probability,
                         Won = example.Label >= 0.5f

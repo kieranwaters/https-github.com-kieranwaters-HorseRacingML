@@ -197,6 +197,10 @@ namespace HorseRacingML.ML
             int inputDim = featureCount;
             var hiddenWeightVars = new List<ResourceVariable>();
             var hiddenBiasVars = new List<ResourceVariable>();
+            var hiddenNormGammaVars = new List<ResourceVariable>();
+            var hiddenNormBetaVars = new List<ResourceVariable>();
+            bool useLayerNorm = _layerNormalization;
+            bool useResidual = _residualConnections;
             for (int i = 0; i < param.Layers; i++)
             {
                 float stdDev = (float)Math.Sqrt(2.0 / Math.Max(1, inputDim));
@@ -204,8 +208,42 @@ namespace HorseRacingML.ML
                 var bias = tf.Variable(tf.zeros(param.Units), name: $"b{i}");
                 hiddenWeightVars.Add(weight);
                 hiddenBiasVars.Add(bias);
-                hidden = tf.nn.relu(tf.matmul(hidden, weight) + bias);
-                inferenceHidden = tf.nn.relu(tf.matmul(inferenceHidden, weight) + bias);
+                ResourceVariable? gamma = null;
+                ResourceVariable? beta = null;
+                if (useLayerNorm)
+                {
+                    gamma = tf.Variable(
+                        tf.ones(new TensorShape(param.Units), dtype: tf.float32),
+                        name: $"ng{i}");
+                    beta = tf.Variable(tf.zeros(param.Units), name: $"nb{i}");
+                    hiddenNormGammaVars.Add(gamma);
+                    hiddenNormBetaVars.Add(beta);
+                }
+
+                int previousDim = inputDim;
+                Tensor ApplyHiddenBlock(Tensor input)
+                {
+                    var z = tf.matmul(input, weight) + bias;
+                    if (useLayerNorm && gamma is not null && beta is not null)
+                    {
+                        var mean = tf.expand_dims(
+                            tf.reduce_mean(z, axis: new[] { 1 }),
+                            1);
+                        var centred = z - mean;
+                        var variance = tf.expand_dims(
+                            tf.reduce_mean(tf.square(centred), axis: new[] { 1 }),
+                            1);
+                        z = gamma * (centred / tf.sqrt(variance + tf.constant(1e-5f))) + beta;
+                    }
+                    if (useResidual && i > 0 && previousDim == param.Units)
+                    {
+                        z = z + input;
+                    }
+                    return tf.nn.relu(z);
+                }
+
+                hidden = ApplyHiddenBlock(hidden);
+                inferenceHidden = ApplyHiddenBlock(inferenceHidden);
                 if (param.Dropout > 0)
                 {
                     hidden = tf.nn.dropout(hidden, rate: (float)param.Dropout);
@@ -539,7 +577,11 @@ namespace HorseRacingML.ML
                     (tf.reduce_sum(tf.square(fmEmbedding)) * tf.constant(_fmL2WeightDecay));
             }
 
-            var optimizer = tf.train.AdamOptimizer((float)param.LearningRate);
+            var learningRateParameter = tf.Variable(
+                tf.constant((float)param.LearningRate, dtype: tf.float32),
+                trainable: false,
+                name: "learningRate");
+            var optimizer = tf.train.AdamOptimizer((Tensor)learningRateParameter);
             Operation trainOperation;
             if (fmEmbedding is not null && Math.Abs(_fmLearningRateScale - 1f) > 1e-6f)
             {
@@ -578,23 +620,44 @@ namespace HorseRacingML.ML
             double validationTemperature = 1.0;
             long batchTicks = 0;
             long runTicks = 0;
+            float currentLearningRate = (float)param.LearningRate;
+            bool useLearningRateSchedule = string.Equals(
+                _learningRateSchedule,
+                "cosine",
+                StringComparison.OrdinalIgnoreCase);
             var checkpoints = new List<EpochCheckpoint>();
             var checkpointTargets = checkpointEpochs is null
                 ? null
                 : new HashSet<int>(checkpointEpochs);
+            Queue<NDArray[]>? swaSnapshots = _swaEpochs > 0
+                ? new Queue<NDArray[]>()
+                : null;
+            double? swaValidationRaceLogLoss = null;
+            double? swaValidationTop1Accuracy = null;
+            double? swaValidationTop3Accuracy = null;
+            double? swaValidationRunnerLogLoss = null;
+            double? swaValidationBrier = null;
+            double? swaValidationTemperature = null;
+            int? swaEpochsAveraged = null;
 
             TrainedModel CaptureSnapshotModel(float temperature)
             {
                 var snapshotHiddenLayers = new List<LayerWeights>();
-                foreach (var (weightVar, biasVar) in hiddenWeightVars.Zip(
-                    hiddenBiasVars,
-                    (weightVar, biasVar) => (weightVar, biasVar)))
+                for (int layerIndex = 0; layerIndex < hiddenWeightVars.Count; layerIndex++)
                 {
-                    snapshotHiddenLayers.Add(new LayerWeights
+                    var weightVar = hiddenWeightVars[layerIndex];
+                    var biasVar = hiddenBiasVars[layerIndex];
+                    var layer = new LayerWeights
                     {
                         Weights = ToJagged2DArray(sess.run(weightVar)),
                         Bias = sess.run(biasVar).ToArray<float>()
-                    });
+                    };
+                    if (layerIndex < hiddenNormGammaVars.Count)
+                    {
+                        layer.NormGamma = sess.run(hiddenNormGammaVars[layerIndex]).ToArray<float>();
+                        layer.NormBeta = sess.run(hiddenNormBetaVars[layerIndex]).ToArray<float>();
+                    }
+                    snapshotHiddenLayers.Add(layer);
                 }
 
                 var snapshotOutputLayer = new LayerWeights
@@ -635,6 +698,9 @@ namespace HorseRacingML.ML
                     BlendMarketWeight = (float)blendMarketWeight,
                     NormalizationMode = "PerRaceSoftmax",
                     Seed = seed,
+                    LayerNormalization = useLayerNorm,
+                    ResidualConnections = useResidual,
+                    LearningRateSchedule = _learningRateSchedule,
                     Metadata = new FeatureMetadata
                     {
                         Keys = new List<string>(dataset.FeatureKeys),
@@ -668,6 +734,21 @@ namespace HorseRacingML.ML
                 for (int epoch = 0; epoch < epochCount; epoch++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    float epochLearningRate = (float)param.LearningRate;
+                    if (useLearningRateSchedule && epochCount > 1)
+                    {
+                        double progress = epoch / (double)(epochCount - 1);
+                        double factor = _minimumLearningRateFactor +
+                                        (1d - _minimumLearningRateFactor) *
+                                        0.5d * (1d + Math.Cos(Math.PI * progress));
+                        epochLearningRate = (float)((double)param.LearningRate * factor);
+                    }
+                    if (Math.Abs(epochLearningRate - currentLearningRate) > 1e-9f)
+                    {
+                        sess.run(tf.assign(learningRateParameter, epochLearningRate));
+                        currentLearningRate = epochLearningRate;
+                    }
+
                     var order = Enumerable.Range(0, trainRaces.Count).ToArray();
                     RaceSoftmaxCalibration.ShuffleIndices(order, rnd);
                     int batchCount = (order.Length + raceBatchSize - 1) / raceBatchSize;
@@ -735,6 +816,18 @@ namespace HorseRacingML.ML
                         {
                             batch = nextBatch.GetAwaiter().GetResult();
                             nextBatch = null;
+                        }
+                    }
+
+                    if (swaSnapshots is not null)
+                    {
+                        // Diagnostic only: remember the last N epoch weight
+                        // snapshots so the trailing average can be scored on
+                        // dev after the normal best-epoch selection finishes.
+                        swaSnapshots.Enqueue(sess.run(trainableVariables));
+                        while (swaSnapshots.Count > _swaEpochs)
+                        {
+                            swaSnapshots.Dequeue();
                         }
                     }
 
@@ -868,6 +961,70 @@ namespace HorseRacingML.ML
                     RaceSoftmaxCalibration.ApplyTemperaturePerRace(valPreds, valRaceIds, validationTemperature);
                     RaceSoftmaxCalibration.ApplyTemperaturePerRace(trainPreds, trainRaceIds, validationTemperature);
                 }
+
+                if (hasValidation &&
+                    swaSnapshots is { Count: > 0 } &&
+                    trainableVariables.Length > 0)
+                {
+                    // Score the equal-weight average of the trailing epoch
+                    // snapshots on dev, then restore the normal best-epoch
+                    // weights so primary metrics, artifact persistence and
+                    // downstream code are unchanged.
+                    var averagedValues = AverageVariableSnapshots(swaSnapshots);
+                    var currentValues = sess.run(trainableVariables);
+                    try
+                    {
+                        var assignAveraged = trainableVariables
+                            .Select((variable, index) => tf.assign(variable, averagedValues[index]))
+                            .ToArray();
+                        sess.run(assignAveraged);
+
+                        var swaValPreds = new float[valLabels.Length];
+                        EvaluateRacePredictions(
+                            sess,
+                            inferenceProbabilities,
+                            x,
+                            market,
+                            mask,
+                            batchShape,
+                            valEvalBatches,
+                            swaValPreds);
+                        NormalizePerRace(swaValPreds, valRaceIds);
+                        double swaTemperature = temperatureOverride.HasValue
+                            ? temperatureOverride.Value
+                            : RaceSoftmaxCalibration.FitTemperaturePerRaceCategorical(
+                                swaValPreds,
+                                valLabels,
+                                valRaceIds);
+                        if (Math.Abs(swaTemperature - 1.0) > 1e-9)
+                        {
+                            RaceSoftmaxCalibration.ApplyTemperaturePerRace(
+                                swaValPreds,
+                                valRaceIds,
+                                swaTemperature);
+                        }
+
+                        var swaMetrics = RaceMetrics.Compute(valRaceIds, swaValPreds, valLabels);
+                        swaValidationRaceLogLoss = swaMetrics.RaceLogLoss;
+                        swaValidationTop1Accuracy = swaMetrics.Top1Accuracy;
+                        swaValidationTop3Accuracy = swaMetrics.Top3Accuracy;
+                        swaValidationRunnerLogLoss = swaMetrics.RunnerLogLoss;
+                        swaValidationBrier = swaMetrics.Brier;
+                        swaValidationTemperature = swaTemperature;
+                        swaEpochsAveraged = swaSnapshots.Count;
+                        Console.WriteLine(
+                            $"[swa] trailing-{swaSnapshots.Count} epoch weight average - " +
+                            $"val race LL: {swaMetrics.RaceLogLoss:F4} - runner LL: {swaMetrics.RunnerLogLoss:F4} - " +
+                            $"top1: {swaMetrics.Top1Accuracy:F4} - top3: {swaMetrics.Top3Accuracy:F4} - T: {swaTemperature:F3}");
+                    }
+                    finally
+                    {
+                        var restoreLive = trainableVariables
+                            .Select((variable, index) => tf.assign(variable, currentValues[index]))
+                            .ToArray();
+                        sess.run(restoreLive);
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -907,13 +1064,21 @@ namespace HorseRacingML.ML
             }
 
             var hiddenLayers = new List<LayerWeights>();
-            foreach (var (weightVar, biasVar) in hiddenWeightVars.Zip(hiddenBiasVars, (weightVar, biasVar) => (weightVar, biasVar)))
+            for (int layerIndex = 0; layerIndex < hiddenWeightVars.Count; layerIndex++)
             {
-                hiddenLayers.Add(new LayerWeights
+                var weightVar = hiddenWeightVars[layerIndex];
+                var biasVar = hiddenBiasVars[layerIndex];
+                var layer = new LayerWeights
                 {
                     Weights = ToJagged2DArray(sess.run(weightVar)),
                     Bias = sess.run(biasVar).ToArray<float>()
-                });
+                };
+                if (layerIndex < hiddenNormGammaVars.Count)
+                {
+                    layer.NormGamma = sess.run(hiddenNormGammaVars[layerIndex]).ToArray<float>();
+                    layer.NormBeta = sess.run(hiddenNormBetaVars[layerIndex]).ToArray<float>();
+                }
+                hiddenLayers.Add(layer);
             }
 
             var outputLayer = new LayerWeights
@@ -940,6 +1105,9 @@ namespace HorseRacingML.ML
                 BlendMarketWeight = (float)blendMarketWeight,
                 NormalizationMode = "PerRaceSoftmax",
                 Seed = seed,
+                LayerNormalization = useLayerNorm,
+                ResidualConnections = useResidual,
+                LearningRateSchedule = _learningRateSchedule,
                 Metadata = new FeatureMetadata
                 {
                     Keys = new List<string>(dataset.FeatureKeys),
@@ -1000,6 +1168,13 @@ namespace HorseRacingML.ML
                 AuxiliaryFinishLossWeight = auxFinishWeight,
                 AuxiliaryPlaceLossWeight = auxPlaceWeight,
                 BestEpoch = hasValidation ? bestEpoch : null,
+                SwaValidationRaceLogLoss = swaValidationRaceLogLoss,
+                SwaValidationTop1Accuracy = swaValidationTop1Accuracy,
+                SwaValidationTop3Accuracy = swaValidationTop3Accuracy,
+                SwaValidationRunnerLogLoss = swaValidationRunnerLogLoss,
+                SwaValidationBrier = swaValidationBrier,
+                SwaValidationTemperature = swaValidationTemperature,
+                SwaEpochsAveraged = swaEpochsAveraged,
                 MarketOffsetScale = useMarketOffset ? offsetScaleValue : 0f,
                 MarketOffsetMode = marketOffsetMode,
                 MarketBlind = marketBlind,
@@ -1373,6 +1548,83 @@ namespace HorseRacingML.ML
 
         internal static void NormalizePerRace(float[] predictions, IReadOnlyList<int> raceIds)
             => RaceSoftmaxCalibration.NormalizePerRace(predictions, raceIds);
+
+        /// <summary>
+        /// Equal-weight element-wise average of per-epoch variable snapshots.
+        /// Scalars are passed through unchanged (their gradient effect is
+        /// negligible and their NDArray rank-0 shape is easiest to preserve).
+        /// </summary>
+        private static NDArray[] AverageVariableSnapshots(IReadOnlyCollection<NDArray[]> snapshots)
+        {
+            if (snapshots is null || snapshots.Count == 0)
+            {
+                throw new ArgumentException("At least one variable snapshot is required.", nameof(snapshots));
+            }
+
+            var snapshotList = snapshots.ToList();
+            int snapshotCount = snapshotList.Count;
+            int variableCount = snapshotList[0].Length;
+            var averaged = new NDArray[variableCount];
+            for (int variableIndex = 0; variableIndex < variableCount; variableIndex++)
+            {
+                var template = snapshotList[snapshotCount - 1][variableIndex];
+                if (template.ndim == 0)
+                {
+                    averaged[variableIndex] = template;
+                    continue;
+                }
+
+                if (template.ndim > 2)
+                {
+                    throw new NotSupportedException(
+                        $"Cannot average a {template.ndim}-D variable snapshot.");
+                }
+
+                var first = snapshotList[0][variableIndex].ToArray<float>();
+                var mean = new float[first.Length];
+                for (int snapshotIndex = 0; snapshotIndex < snapshotCount; snapshotIndex++)
+                {
+                    var values = snapshotList[snapshotIndex][variableIndex].ToArray<float>();
+                    if (values.Length != mean.Length)
+                    {
+                        throw new InvalidOperationException(
+                            "Variable snapshot shapes do not match across epochs.");
+                    }
+
+                    for (int i = 0; i < mean.Length; i++)
+                    {
+                        mean[i] += values[i];
+                    }
+                }
+
+                for (int i = 0; i < mean.Length; i++)
+                {
+                    mean[i] /= snapshotCount;
+                }
+
+                if (template.ndim == 1)
+                {
+                    averaged[variableIndex] = np.array(mean, dtype: tf.float32);
+                }
+                else
+                {
+                    int rows = (int)template.shape[0];
+                    int cols = (int)template.shape[1];
+                    var matrix = new float[rows, cols];
+                    for (int r = 0; r < rows; r++)
+                    {
+                        for (int c = 0; c < cols; c++)
+                        {
+                            matrix[r, c] = mean[r * cols + c];
+                        }
+                    }
+
+                    averaged[variableIndex] = np.array(matrix, dtype: tf.float32);
+                }
+            }
+
+            return averaged;
+        }
 
         private static float[][] ToJagged2DArray(NDArray array)
         {

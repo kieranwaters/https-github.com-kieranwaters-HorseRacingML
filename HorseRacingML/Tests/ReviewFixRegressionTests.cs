@@ -207,6 +207,7 @@ namespace HorseRacingML.Tests
                 RaceDate = new DateTime(2026, 12, 16),
                 OffTime = new TimeSpan(15, 0, 0),
                 RaceType = "Flat",
+                Surface = "Allweather",
                 Class = 4,
                 DistanceYards = 1540,
                 Runners = new List<RunnerDayReport>

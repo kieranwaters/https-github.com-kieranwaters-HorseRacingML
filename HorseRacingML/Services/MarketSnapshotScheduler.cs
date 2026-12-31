@@ -54,6 +54,17 @@ namespace HorseRacingML.Services
                 startHour + 1,
                 24);
 
+            // Do not queue a market scan before the web host is accepting
+            // requests.
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
             while (!stoppingToken.IsCancellationRequested)
             {
                 try

@@ -213,7 +213,10 @@ namespace HorseRacingML.ML
                 ("Sectionals", FeatureBlocks.Sectionals, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.Sectionals)),
                 ("Breeding", FeatureBlocks.Breeding, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.Breeding)),
                 ("OverseasForm", FeatureBlocks.OverseasForm, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.OverseasForm)),
-                ("TripAdjustedPerformance", FeatureBlocks.TripAdjustedPerformance, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.TripAdjustedPerformance))
+                ("TripAdjustedPerformance", FeatureBlocks.TripAdjustedPerformance, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.TripAdjustedPerformance)),
+                ("CollateralForm", FeatureBlocks.CollateralForm, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.CollateralForm)),
+                ("CourseGoingResponse", FeatureBlocks.CourseGoingResponse, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.CourseGoingResponse)),
+                ("JockeyEquipmentIntent", FeatureBlocks.JockeyEquipmentIntent, CollectBlockKeys(full.FeatureKeys, FeatureBlocks.JockeyEquipmentIntent))
             };
 
             var requestedBlocks = onlyBlocks is null || onlyBlocks.Count == 0

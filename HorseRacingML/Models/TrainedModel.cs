@@ -8,6 +8,12 @@ namespace HorseRacingML.ML
     {
         public float[][] Weights { get; set; } = Array.Empty<float[]>();
         public float[] Bias { get; set; } = Array.Empty<float>();
+        /// <summary>
+        /// Optional LayerNorm scale/shift for this hidden layer when the
+        /// artifact was trained with <see cref="TrainedModel.LayerNormalization"/>.
+        /// </summary>
+        public float[]? NormGamma { get; set; }
+        public float[]? NormBeta { get; set; }
     }
 
     public class FeatureMetadata
@@ -75,6 +81,28 @@ namespace HorseRacingML.ML
         /// True when the network was trained without market features.
         /// </summary>
         public bool MarketBlind { get; set; }
+
+        /// <summary>
+        /// Hidden-layer architecture flags. Defaults preserve the original
+        /// ReLU MLP inference contract; the runtime reads these flags from the
+        /// artifact so non-default architectures cannot be scored with the
+        /// wrong forward pass.
+        /// </summary>
+        public bool LayerNormalization { get; set; }
+        public bool ResidualConnections { get; set; }
+
+        /// <summary>Learning-rate schedule used to train this artifact (provenance).</summary>
+        public string LearningRateSchedule { get; set; } = "constant";
+
+        /// <summary>
+        /// Optional LightGBM calibration: raw ranker scores are divided by
+        /// this temperature and shifted by LightGbmMarketWeight times the
+        /// centred log market probability before the within-race softmax.
+        /// Old artifacts default to 1 / 0 (raw softmax, unchanged).
+        /// </summary>
+        public float LightGbmTemperature { get; set; } = 1f;
+        public float LightGbmMarketWeight { get; set; }
+
         /// <summary>
         /// Weight on the model log-probabilities in the final two-parameter
         /// market blend. 1 with a market weight of 0 means "no blend".

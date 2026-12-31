@@ -14,6 +14,7 @@ using System.Text.Json;
 using HorseRacingML.ML;
 using HorseRacingML.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
@@ -571,7 +572,12 @@ namespace HorseRacingML.Controllers
         /// applied immediately. Otherwise the prepare form is shown.
         /// </summary>
         [HttpGet]
-        public IActionResult BettingSimulator(string? snapshotKey = null)
+        public IActionResult BettingSimulator(
+            string? snapshotKey = null,
+            int? months = null,
+            DateTime? fromDate = null,
+            DateTime? toDate = null,
+            bool? useSavedModel = null)
         {
             var snapshot = _simulatorStore.Get(snapshotKey);
             if (snapshot is null && !string.IsNullOrWhiteSpace(snapshotKey))
@@ -583,6 +589,29 @@ namespace HorseRacingML.Controllers
             filter.SnapshotKey = snapshot?.Summary.Key;
 
             var viewModel = BuildSimulatorView(snapshot, filter, runAnalysis: true);
+            if (months.HasValue)
+            {
+                viewModel.Run.Months = Math.Clamp(
+                    months.Value,
+                    SimulatorRunRequest.MinimumMonths,
+                    SimulatorRunRequest.MaximumMonths);
+            }
+
+            if (fromDate.HasValue)
+            {
+                viewModel.Run.FromDate = fromDate;
+            }
+
+            if (toDate.HasValue)
+            {
+                viewModel.Run.ToDate = toDate;
+            }
+
+            if (useSavedModel.HasValue)
+            {
+                viewModel.Run.UseSavedModel = useSavedModel.Value;
+            }
+
             if (TempData["Message"] is string message)
             {
                 viewModel.Message = message;
@@ -598,7 +627,7 @@ namespace HorseRacingML.Controllers
         /// </summary>
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public IActionResult SimulatorRun(SimulatorRunRequest request)
+        public IActionResult SimulatorRun(SimulatorRunRequest run)
         {
             if (!ModelState.IsValid)
             {
@@ -607,13 +636,13 @@ namespace HorseRacingML.Controllers
                     snapshot,
                     CreateDefaultSimulatorFilter(snapshot),
                     runAnalysis: false);
-                invalid.Run = request;
+                invalid.Run = run;
                 return View("BettingSimulator", invalid);
             }
 
             var payload = new Dictionary<string, string?>
             {
-                ["requestJson"] = JsonSerializer.Serialize(request)
+                ["requestJson"] = JsonSerializer.Serialize(run)
             };
 
             if (!_jobQueue.TryEnqueue(
@@ -626,15 +655,21 @@ namespace HorseRacingML.Controllers
             }
             else
             {
-                var window = request.FromDate.HasValue && request.ToDate.HasValue
-                    ? $"{request.FromDate:yyyy-MM-dd} → {request.ToDate:yyyy-MM-dd}"
-                    : $"{request.Months}-month window ending at the latest race date";
+                var window = run.FromDate.HasValue && run.ToDate.HasValue
+                    ? $"{run.FromDate:yyyy-MM-dd} → {run.ToDate:yyyy-MM-dd}"
+                    : $"{run.Months}-month window ending at the latest race date";
                 TempData["Message"] =
                     $"Snapshot preparation for the {window} has been queued. " +
                     "It runs in the background; this page will update when it is ready.";
             }
 
-            return RedirectToAction(nameof(BettingSimulator));
+            return RedirectToAction(nameof(BettingSimulator), new
+            {
+                months = run.Months,
+                fromDate = run.FromDate?.ToString("yyyy-MM-dd"),
+                toDate = run.ToDate?.ToString("yyyy-MM-dd"),
+                useSavedModel = run.UseSavedModel
+            });
         }
 
         private void PopulateSimulatorJob(BettingSimulatorViewModel viewModel)
@@ -703,7 +738,12 @@ namespace HorseRacingML.Controllers
                 return View("BettingSimulator", invalid);
             }
 
-            return View("BettingSimulator", BuildSimulatorView(snapshot, filter, runAnalysis: true));
+            var appliedViewModel = BuildSimulatorView(snapshot, filter, runAnalysis: true);
+            if (TempData["Message"] is string savedMessage)
+            {
+                appliedViewModel.Message = savedMessage;
+            }
+            return View("BettingSimulator", appliedViewModel);
         }
 
         /// <summary>
@@ -728,7 +768,7 @@ namespace HorseRacingML.Controllers
             var result = BettingSimulationEngine.Simulate(snapshot, filter);
             var builder = new System.Text.StringBuilder();
             builder.AppendLine(
-                "Date,RaceId,Race,Course,Type,Class,Runners,Horse,Odds,NetOdds,BSP,LTP,AIProb,MarketProb,Edge,Differential,Stake,Profit,ExpectedProfit,BankrollAfter,Result,CLV");
+                "Date,RaceId,Race,Course,Type,Class,Runners,Horse,Side,Odds,NetOdds,BSP,LTP,AIProb,MarketProb,Edge,Differential,Stake,ExchangeStake,Profit,ExpectedProfit,BankrollAfter,Result,CLV");
             foreach (var bet in result.Bets)
             {
                 builder.Append(Csv(bet.RaceDate?.ToString("yyyy-MM-dd")))
@@ -739,6 +779,7 @@ namespace HorseRacingML.Controllers
                     .Append(',').Append(bet.Class?.ToString() ?? string.Empty)
                     .Append(',').Append(bet.RunnerCount)
                     .Append(',').Append(Csv(bet.HorseName))
+                    .Append(',').Append(bet.BetSide)
                     .Append(',').Append(bet.DecimalOdds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))
                     .Append(',').Append(bet.EffectiveDecimalOdds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))
                     .Append(',').Append(bet.BetfairSp?.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty)
@@ -748,6 +789,7 @@ namespace HorseRacingML.Controllers
                     .Append(',').Append(bet.Edge.ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture))
                     .Append(',').Append(bet.Differential.ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture))
                     .Append(',').Append(bet.Stake.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))
+                    .Append(',').Append(bet.ExchangeStake.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))
                     .Append(',').Append(bet.Profit.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))
                     .Append(',').Append(bet.ExpectedProfit.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))
                     .Append(',').Append(bet.BankrollAfter.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))
@@ -773,6 +815,252 @@ namespace HorseRacingML.Controllers
                     ? $"\"{value.Replace("\"", "\"\"")}\""
                     : value;
             }
+        }
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> SimulatorOptimizeFilter(SimulatorFilterRequest filter)
+        {
+            if (filter is null)
+            {
+                return RedirectToAction(nameof(BettingSimulator));
+            }
+
+            var snapshot = _simulatorStore.Get(filter.SnapshotKey) ?? _simulatorStore.Get();
+            if (snapshot is null)
+            {
+                TempData["Message"] =
+                    "No prediction snapshot is loaded. Prepare a window above first, then try the filter optimiser.";
+                return RedirectToAction(nameof(BettingSimulator));
+            }
+
+            filter.SnapshotKey = snapshot.Summary.Key;
+            // The optimiser searches single-filter legs; an already active
+            // combined portfolio must not be inherited by its candidate runs.
+            filter.PortfolioFilters = new List<SimulatorFilterRequest>();
+            var optimization = await Task.Run(() =>
+                SimulatorFilterOptimizer.Optimize(snapshot, filter));
+            var viewModel = BuildSimulatorView(snapshot, filter, runAnalysis: true);
+            viewModel.Optimization = optimization;
+            return View("BettingSimulator", viewModel);
+        }
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SimulatorApplyOptimizedFilter(string filterJson)
+        {
+            if (string.IsNullOrWhiteSpace(filterJson))
+            {
+                return RedirectToAction(nameof(BettingSimulator));
+            }
+
+            SimulatorFilterRequest? filter;
+            try
+            {
+                filter = JsonSerializer.Deserialize<SimulatorFilterRequest>(filterJson);
+            }
+            catch (JsonException)
+            {
+                return RedirectToAction(nameof(BettingSimulator));
+            }
+
+            if (filter is null)
+            {
+                return RedirectToAction(nameof(BettingSimulator));
+            }
+
+            if (filter.HasPortfolio)
+            {
+                var snapshot = _simulatorStore.Get(filter.SnapshotKey) ?? _simulatorStore.Get();
+                if (snapshot is null)
+                {
+                    TempData["Message"] =
+                        "No prediction snapshot is loaded. Prepare a window first, then apply the combined filter.";
+                    return RedirectToAction(nameof(BettingSimulator));
+                }
+
+                filter.SnapshotKey = snapshot.Summary.Key;
+                var portfolioViewModel = BuildSimulatorView(snapshot, filter, runAnalysis: true);
+                portfolioViewModel.Message =
+                    $"Showing the combined union of {filter.PortfolioFilters.Count} filters " +
+                    "(selections merged and deduplicated).";
+                return View("BettingSimulator", portfolioViewModel);
+            }
+
+            return RedirectToAction(nameof(SimulatorApply), BuildSimulatorFilterRouteValues(filter));
+        }
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SimulatorApplyOptimizedFilterUnion(
+            List<string>? filterJson,
+            bool saveAsDefault = false,
+            string? snapshotKey = null)
+        {
+            var selectedFilters = new List<SimulatorFilterRequest>();
+            foreach (var json in filterJson ?? new List<string>())
+            {
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var selected = JsonSerializer.Deserialize<SimulatorFilterRequest>(json);
+                    if (selected is not null)
+                    {
+                        selectedFilters.Add(selected);
+                    }
+                }
+                catch (JsonException)
+                {
+                    TempData["Message"] = "One of the selected filter combinations could not be read.";
+                    return RedirectToAction(nameof(BettingSimulator), new { snapshotKey });
+                }
+            }
+
+            if (selectedFilters.Count == 0)
+            {
+                TempData["Message"] = "Select at least one filter combination to combine.";
+                return RedirectToAction(nameof(BettingSimulator), new { snapshotKey });
+            }
+
+            var snapshot = _simulatorStore.Get(snapshotKey) ?? _simulatorStore.Get();
+            if (snapshot is null)
+            {
+                TempData["Message"] =
+                    "No prediction snapshot is loaded. Prepare or load a snapshot first, then combine filters.";
+                return RedirectToAction(nameof(BettingSimulator), new { snapshotKey });
+            }
+
+            var combined = DayReportRecommendationService.CreateCombinedPortfolio(
+                selectedFilters[0],
+                selectedFilters,
+                selectedFilters[0].StartingBankroll);
+            combined.SnapshotKey = snapshot.Summary.Key;
+            combined.Page = 1;
+            int legCount = combined.PortfolioFilters.Count(leg => leg is not null);
+            var message = $"Showing the combined union of {legCount} selected filters (selections merged and deduplicated).";
+
+            if (saveAsDefault)
+            {
+                var savedFilter = combined.Clone();
+                savedFilter.SnapshotKey = null;
+                DayReportFilterStore.Save(savedFilter);
+                message += " Saved it as the default Day Report filter.";
+            }
+
+            var viewModel = BuildSimulatorView(snapshot, combined, runAnalysis: true);
+            viewModel.Message = message;
+            return View("BettingSimulator", viewModel);
+        }
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SimulatorSetDayReportDefault(SimulatorFilterRequest filter)
+        {
+            if (filter is null)
+            {
+                TempData["Message"] = "No filter values were submitted.";
+                return RedirectToAction(nameof(BettingSimulator));
+            }
+
+            var savedFilter = filter.Clone();
+            savedFilter.Page = 1;
+            savedFilter.SnapshotKey = null;
+            int portfolioLegCount = savedFilter.PortfolioFilters?
+                .Count(leg => leg is not null) ?? 0;
+            DayReportFilterStore.Save(savedFilter);
+            var message = portfolioLegCount > 1
+                ? $"Saved the combined union of {portfolioLegCount} simulator filters as the default Day Report filter."
+                : "Saved the applied simulator filter as the default Day Report filter.";
+            TempData["Message"] = message;
+
+            if (filter.HasPortfolio)
+            {
+                var snapshot = _simulatorStore.Get(filter.SnapshotKey) ?? _simulatorStore.Get();
+                if (snapshot is not null)
+                {
+                    filter.SnapshotKey = snapshot.Summary.Key;
+                    var portfolioViewModel = BuildSimulatorView(snapshot, filter, runAnalysis: true);
+                    portfolioViewModel.Message = message;
+                    return View("BettingSimulator", portfolioViewModel);
+                }
+            }
+
+            return RedirectToAction(nameof(SimulatorApply), BuildSimulatorFilterRouteValues(filter));
+        }
+
+        private static RouteValueDictionary BuildSimulatorFilterRouteValues(SimulatorFilterRequest filter)
+        {
+            var values = new RouteValueDictionary();
+            void Add(string name, object? value)
+            {
+                if (value is null)
+                {
+                    return;
+                }
+
+                if (value is string text && string.IsNullOrWhiteSpace(text))
+                {
+                    return;
+                }
+
+                values["Filter." + name] = value;
+            }
+
+            Add(nameof(filter.SnapshotKey), filter.SnapshotKey);
+            Add(nameof(filter.RaceType), filter.RaceType);
+            Add(nameof(filter.Surface), filter.Surface);
+            Add(nameof(filter.Going), filter.Going);
+            Add(nameof(filter.AgeRestriction), filter.AgeRestriction);
+            Add(nameof(filter.MinRunners), filter.MinRunners);
+            Add(nameof(filter.MaxRunners), filter.MaxRunners);
+            Add(nameof(filter.ClassMin), filter.ClassMin);
+            Add(nameof(filter.ClassMax), filter.ClassMax);
+            Add(nameof(filter.CourseContains), filter.CourseContains);
+            if (filter.Courses is { Count: > 0 })
+            {
+                values["Filter.Courses"] = filter.Courses.ToArray();
+            }
+
+            Add(nameof(filter.MinDistanceYards), filter.MinDistanceYards);
+            Add(nameof(filter.MaxDistanceYards), filter.MaxDistanceYards);
+            Add(nameof(filter.FromDate), filter.FromDate?.ToString("yyyy-MM-dd"));
+            Add(nameof(filter.ToDate), filter.ToDate?.ToString("yyyy-MM-dd"));
+            Add(nameof(filter.MinEdgePercent), filter.MinEdgePercent);
+            Add(nameof(filter.MaxEdgePercent), filter.MaxEdgePercent);
+            Add(nameof(filter.MinOdds), filter.MinOdds);
+            Add(nameof(filter.MaxOdds), filter.MaxOdds);
+            Add(nameof(filter.MinAiProbabilityPercent), filter.MinAiProbabilityPercent);
+            Add(nameof(filter.MaxAiProbabilityPercent), filter.MaxAiProbabilityPercent);
+            Add(nameof(filter.MinProbabilitySpread), filter.MinProbabilitySpread);
+            Add(nameof(filter.CommissionPercent), filter.CommissionPercent);
+            Add(nameof(filter.PriceSlippagePercent), filter.PriceSlippagePercent);
+            Add(nameof(filter.BetSide), filter.BetSide);
+            Add(nameof(filter.SelectionStrategy), filter.SelectionStrategy);
+            Add(nameof(filter.BetsPerRace), filter.BetsPerRace);
+            Add(nameof(filter.StakeMode), filter.StakeMode);
+            Add(nameof(filter.StartingBankroll), filter.StartingBankroll);
+            Add(nameof(filter.MaxKellyPercent), filter.MaxKellyPercent);
+            Add(nameof(filter.KellyMultiplier), filter.KellyMultiplier);
+            Add(nameof(filter.FlatStake), filter.FlatStake);
+            Add(nameof(filter.BankrollPercent), filter.BankrollPercent);
+            Add(nameof(filter.MaxStakePercent), filter.MaxStakePercent);
+            Add(nameof(filter.MaxStakeAmount), filter.MaxStakeAmount);
+            Add(nameof(filter.MinStake), filter.MinStake);
+            Add(nameof(filter.MaxDailyStakePercent), filter.MaxDailyStakePercent);
+            Add(nameof(filter.MaxDailyLossPercent), filter.MaxDailyLossPercent);
+            Add(nameof(filter.ConfirmPercent), filter.ConfirmPercent);
+            Add(nameof(filter.BootstrapSamples), filter.BootstrapSamples);
+            Add(nameof(filter.OptimizerMinimumBets), filter.OptimizerMinimumBets);
+            Add(nameof(filter.OptimizerMinimumConfirmBets), filter.OptimizerMinimumConfirmBets);
+            Add(nameof(filter.OptimizerMultiFilterMode), filter.OptimizerMultiFilterMode);
+            Add(nameof(filter.OptimizerFilterCount), filter.OptimizerFilterCount);
+            Add(nameof(filter.Page), filter.Page);
+            Add(nameof(filter.PageSize), filter.PageSize);
+            return values;
         }
 
         [HttpGet]

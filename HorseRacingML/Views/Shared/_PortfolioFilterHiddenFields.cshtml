@@ -1,0 +1,39 @@
+@model HorseRacingML.Models.PortfolioFilterHiddenFieldsViewModel
+@using System.Collections.Generic
+@using System.Globalization
+@{
+    string Dec(decimal? value) => value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) : string.Empty;
+    string Int(int? value) => value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) : string.Empty;
+    string Byte(byte? value) => value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) : string.Empty;
+    string Short(short? value) => value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) : string.Empty;
+    string Date(DateTime? value) => value.HasValue ? value.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : string.Empty;
+}
+@for (var i = 0; i < Model.Filters.Count; i++)
+{
+    var leg = Model.Filters[i];
+    var prefix = $"{Model.Prefix}[{i}]";
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.RaceType")" value="@leg.RaceType" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.Surface")" value="@leg.Surface" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.Going")" value="@leg.Going" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.AgeRestriction")" value="@leg.AgeRestriction" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MinRunners")" value="@Int(leg.MinRunners)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MaxRunners")" value="@Int(leg.MaxRunners)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.ClassMin")" value="@Byte(leg.ClassMin)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.ClassMax")" value="@Byte(leg.ClassMax)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.CourseContains")" value="@leg.CourseContains" />
+    @foreach (var course in leg.Courses ?? new List<string>())
+    {
+        <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.Courses")" value="@course" />
+    }
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MinDistanceYards")" value="@Short(leg.MinDistanceYards)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MaxDistanceYards")" value="@Short(leg.MaxDistanceYards)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.FromDate")" value="@Date(leg.FromDate)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.ToDate")" value="@Date(leg.ToDate)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MinEdgePercent")" value="@Dec(leg.MinEdgePercent)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MaxEdgePercent")" value="@Dec(leg.MaxEdgePercent)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MinOdds")" value="@Dec(leg.MinOdds)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MaxOdds")" value="@Dec(leg.MaxOdds)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MinAiProbabilityPercent")" value="@Dec(leg.MinAiProbabilityPercent)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MaxAiProbabilityPercent")" value="@Dec(leg.MaxAiProbabilityPercent)" />
+    <input type="hidden" data-portfolio-field="1" name="@($"{prefix}.MinProbabilitySpread")" value="@Dec(leg.MinProbabilitySpread)" />
+}

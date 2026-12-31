@@ -1208,15 +1208,17 @@ namespace HorseRacingML.Services
                             try
                             {
                                 var mlContext = new MLContext(seed: _seed);
-                                var devLightGbmModel = LightGbmRankingModel.Train(
+                                var devLightGbmTrained = LightGbmCalibration.TrainRanker(
                                     mlContext,
                                     devView.TrainingRaces,
                                     devView.FeatureCount,
                                     _lightGbmIterations);
-                                var devLightGbmPredictions = LightGbmRankingModel.PredictProbabilities(
+                                var devLightGbmModel = devLightGbmTrained.Model;
+                                var devLightGbmPredictions = LightGbmCalibration.PredictCalibrated(
                                     mlContext,
                                     devLightGbmModel,
-                                    devView.ValidationRaces);
+                                    devView.ValidationRaces,
+                                    devLightGbmTrained.Calibration);
                                 var referenceResult = selected[0].Result;
                                 var devLightGbmMetrics = RaceMetrics.Compute(
                                     referenceResult.ValidationRaceIds,
@@ -1255,15 +1257,17 @@ namespace HorseRacingML.Services
                                 }
                                 else
                                 {
-                                    var testLightGbmModel = LightGbmRankingModel.Train(
+                                    var testLightGbmTrained = LightGbmCalibration.TrainRanker(
                                         mlContext,
                                         testView.TrainingRaces,
                                         testView.FeatureCount,
                                         _lightGbmIterations);
-                                    var testLightGbmPredictions = LightGbmRankingModel.PredictProbabilities(
+                                    var testLightGbmModel = testLightGbmTrained.Model;
+                                    var testLightGbmPredictions = LightGbmCalibration.PredictCalibrated(
                                         mlContext,
                                         testLightGbmModel,
-                                        testView.ValidationRaces);
+                                        testView.ValidationRaces,
+                                        testLightGbmTrained.Calibration);
 
                                     Directory.CreateDirectory(_trainer.ModelDirectory);
                                     string lightGbmFileName =
@@ -1287,6 +1291,8 @@ namespace HorseRacingML.Services
                                         MarketOffsetScale = 0f,
                                         MarketOffsetMode = "LogProb",
                                         MarketBlind = false,
+                                        LightGbmTemperature = (float)testLightGbmTrained.Calibration.Temperature,
+                                        LightGbmMarketWeight = (float)testLightGbmTrained.Calibration.MarketWeight,
                                         BlendModelWeight = 1f,
                                         BlendMarketWeight = 0f,
                                         NormalizationMode = "PerRaceSoftmax",
@@ -1341,7 +1347,9 @@ namespace HorseRacingML.Services
                                     memberResults.Add(lightGbmResult);
                                     memberModels.Add(lightGbmMember);
                                     LogProgress(
-                                        $"[TrainAI] Added LightGBM member: dev race LL {devLightGbmMetrics.RaceLogLoss:F4}, file {lightGbmFileName}.");
+                                        $"[TrainAI] Added LightGBM member: dev race LL {devLightGbmMetrics.RaceLogLoss:F4}, " +
+                                        $"calibration T={devLightGbmTrained.Calibration.Temperature:F3}, " +
+                                        $"marketWeight={devLightGbmTrained.Calibration.MarketWeight:F3}, file {lightGbmFileName}.");
                                 }
                             }
                             catch (Exception ex)

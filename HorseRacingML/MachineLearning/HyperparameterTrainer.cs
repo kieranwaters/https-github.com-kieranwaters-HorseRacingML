@@ -58,6 +58,10 @@ namespace HorseRacingML.ML
         private readonly float _winRateAlpha;
         private readonly float _winRateBeta;
         private readonly float _l2WeightDecay;
+        private readonly bool _layerNormalization;
+        private readonly bool _residualConnections;
+        private readonly string _learningRateSchedule;
+        private readonly float _minimumLearningRateFactor;
         private readonly float _auxiliaryWinLossWeight;
         private readonly float _auxiliaryFinishLossWeight;
         private readonly float _auxiliaryPlaceLossWeight;
@@ -73,7 +77,9 @@ namespace HorseRacingML.ML
         private readonly float _fmLearningRateScale;
         private readonly int _earlyStoppingPatience;
         private readonly int _evaluationFrequency;
+        private readonly int _swaEpochs;
         private readonly int _liveStateCacheMinutes;
+        private readonly int _liveStateLookbackDays;
         private readonly bool _batchPrefetch;
         private readonly bool _profileTraining;
         private readonly string _objective;
@@ -110,6 +116,10 @@ namespace HorseRacingML.ML
             // and made 0/0 indistinguishable from 50/100.
             _winRateBeta = (float)training.WinRateBeta;
             _l2WeightDecay = Math.Max(0f, training.L2WeightDecay);
+            _layerNormalization = training.LayerNormalization;
+            _residualConnections = training.ResidualConnections;
+            _learningRateSchedule = NormalizeLearningRateSchedule(training.LearningRateSchedule);
+            _minimumLearningRateFactor = Math.Clamp(training.MinimumLearningRateFactor, 0f, 1f);
             _auxiliaryWinLossWeight = SanitizeLossWeight(training.AuxiliaryWinLossWeight);
             _auxiliaryFinishLossWeight = SanitizeLossWeight(training.AuxiliaryFinishLossWeight);
             _auxiliaryPlaceLossWeight = SanitizeLossWeight(training.AuxiliaryPlaceLossWeight);
@@ -127,7 +137,9 @@ namespace HorseRacingML.ML
             _fmLearningRateScale = Math.Clamp(training.FmLearningRateScale, 0.01f, 1f);
             _earlyStoppingPatience = Math.Max(0, training.EarlyStoppingPatience);
             _evaluationFrequency = Math.Max(1, training.EvaluationFrequency);
+            _swaEpochs = Math.Max(0, training.SwaEpochs);
             _liveStateCacheMinutes = Math.Max(1, training.LiveStateCacheMinutes);
+            _liveStateLookbackDays = Math.Max(0, training.LiveStateLookbackDays);
             _batchPrefetch = training.BatchPrefetch;
             _profileTraining = training.ProfileTraining;
             _objective = training.Objective.Trim();
@@ -244,6 +256,13 @@ namespace HorseRacingML.ML
                 : "LogProb";
         }
 
+        internal static string NormalizeLearningRateSchedule(string? schedule)
+        {
+            return string.Equals(schedule?.Trim(), "Cosine", StringComparison.OrdinalIgnoreCase)
+                ? "cosine"
+                : "constant";
+        }
+
         /// <summary>
         /// Sanitises an auxiliary-loss weight. Negative, NaN and infinite
         /// values disable the loss rather than poisoning the graph (a plain
@@ -279,6 +298,19 @@ namespace HorseRacingML.ML
             public float AuxiliaryFinishLossWeight { get; init; }
             public float AuxiliaryPlaceLossWeight { get; init; }
             public int? BestEpoch { get; init; }
+            /// <summary>
+            /// Diagnostic trailing-epoch weight-average metrics. Populated only
+            /// when Training:SwaEpochs is greater than zero; the primary metrics
+            /// and persisted model above still come from the normal best-epoch
+            /// path.
+            /// </summary>
+            public double? SwaValidationRaceLogLoss { get; init; }
+            public double? SwaValidationTop1Accuracy { get; init; }
+            public double? SwaValidationTop3Accuracy { get; init; }
+            public double? SwaValidationRunnerLogLoss { get; init; }
+            public double? SwaValidationBrier { get; init; }
+            public double? SwaValidationTemperature { get; init; }
+            public int? SwaEpochsAveraged { get; init; }
             public float MarketOffsetScale { get; init; }
             public string MarketOffsetMode { get; init; } = "Logit";
             public bool MarketBlind { get; init; }

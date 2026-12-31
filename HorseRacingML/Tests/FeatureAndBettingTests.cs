@@ -183,6 +183,17 @@ namespace HorseRacingML.Tests
         }
 
         [Fact]
+        public void RaceDayRainIsNeverATrainingFeature()
+        {
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled(
+                "RainRaceDayMm",
+                FeatureBlockNames.All));
+            Assert.False(HyperparameterTrainer.IsFeatureEnabled(
+                "RainRaceDayMm",
+                FeatureBlocks.WeatherExtended | FeatureBlocks.WeatherBalance));
+        }
+
+        [Fact]
         public void FeatureBlocksAreOptInAndIndependent()
         {
             Assert.Equal(FeatureBlocks.Default, FeatureBlockNames.Parse(null));
@@ -267,6 +278,7 @@ namespace HorseRacingML.Tests
                 FeatureBlocks.Pace));
 
             Assert.True(FeatureBlockNames.Parse("trouble").HasFlag(FeatureBlocks.TroubleInRunning));
+            Assert.True(FeatureBlocks.Default.HasFlag(FeatureBlocks.TroubleInRunning));
             Assert.Equal("TroubleInRunning", FeatureBlockNames.Format(FeatureBlocks.TroubleInRunning));
             Assert.False(HyperparameterTrainer.IsFeatureEnabled(
                 "TroubleRateLast5",

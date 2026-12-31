@@ -52,6 +52,17 @@ namespace HorseRacingML.Services
                 startHour + 1,
                 24);
 
+            // Let the web host start and serve the home page before the first
+            // racecard/ground-report capture begins.
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
             while (!stoppingToken.IsCancellationRequested)
             {
                 try

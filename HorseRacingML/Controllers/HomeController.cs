@@ -406,6 +406,266 @@ namespace HorseRacingML.Controllers
             return View("DayReport", state.Report);
         }
 
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> OptimizeDayReportFilter(
+            string reportKey,
+            [FromServices] BettingSimulatorStore simulatorStore,
+            bool? optimizerMultiFilterMode = null,
+            int? optimizerFilterCount = null)
+        {
+            var state = DayReportStateStore.Get(reportKey);
+            if (state is null)
+            {
+                _status.Update("Day report session expired; generate the Day Report again.");
+                return RedirectToAction(nameof(Index));
+            }
+
+            // Always optimise over the most recently prepared simulator
+            // snapshot. The Day Report's saved filter can outlive the snapshot
+            // it was originally saved with, so preferring state.Filter's key
+            // would silently keep optimising over an older (e.g. 6-month)
+            // window after the user prepared a newer one.
+            var snapshot = simulatorStore.Get();
+            if (snapshot is null)
+            {
+                state.Report.Optimization = null;
+                state.Report.OptimizationMessage =
+                    "No Betting Simulator snapshot is available. Prepare or load a snapshot in the simulator first.";
+                return View("DayReport", state.Report);
+            }
+
+            var baseFilter = state.Filter.Clone();
+            baseFilter.PortfolioFilters = new List<SimulatorFilterRequest>();
+            if (optimizerMultiFilterMode.HasValue)
+            {
+                baseFilter.OptimizerMultiFilterMode = optimizerMultiFilterMode.Value;
+            }
+            if (optimizerFilterCount.HasValue)
+            {
+                baseFilter.OptimizerFilterCount = Math.Clamp(optimizerFilterCount.Value, 2, 10);
+            }
+            baseFilter.StartingBankroll = state.Report.Bankroll > 0m
+                ? state.Report.Bankroll
+                : baseFilter.StartingBankroll;
+            var optimization = await System.Threading.Tasks.Task.Run(() =>
+            {
+                if (baseFilter.BetSide != SimulatorBetSide.Both)
+                {
+                    return SimulatorFilterOptimizer.Optimize(snapshot, baseFilter);
+                }
+
+                var backFilter = baseFilter.Clone();
+                backFilter.BetSide = SimulatorBetSide.Back;
+                var layFilter = baseFilter.Clone();
+                layFilter.BetSide = SimulatorBetSide.Lay;
+                var backOptimization = SimulatorFilterOptimizer.Optimize(snapshot, backFilter);
+                var layOptimization = SimulatorFilterOptimizer.Optimize(snapshot, layFilter);
+                return CombineBothSideOptimizations(backOptimization, layOptimization);
+            });
+            state.Report.Optimization = optimization;
+            state.Report.OptimizationMessage = optimization.Message;
+            return View("DayReport", state.Report);
+        }
+
+        private static DayReportFilterOptimizationResult CombineBothSideOptimizations(
+            DayReportFilterOptimizationResult back,
+            DayReportFilterOptimizationResult lay)
+        {
+            var combinations = back.Combinations
+                .Concat(lay.Combinations)
+                .OrderByDescending(row => row.RobustScore)
+                .ThenByDescending(row => row.ConfirmEndingBankroll)
+                .ThenByDescending(row => row.EndingBankroll)
+                .Take(12)
+                .ToList();
+            string? message = combinations.Count == 0
+                ? (back.Message ?? lay.Message ??
+                   "No filter combinations met the tune and confirm minimum bet/day/meeting requirements on either side.")
+                : null;
+            return new DayReportFilterOptimizationResult
+            {
+                SnapshotKey = back.SnapshotKey,
+                ValidationStart = back.ValidationStart,
+                ValidationEnd = back.ValidationEnd,
+                TuneStart = back.TuneStart,
+                TuneEnd = back.TuneEnd,
+                ConfirmStart = back.ConfirmStart,
+                ConfirmEnd = back.ConfirmEnd,
+                ConfirmPercent = back.ConfirmPercent,
+                EvaluatedCombinations = back.EvaluatedCombinations + lay.EvaluatedCombinations,
+                UniqueBetSets = back.UniqueBetSets + lay.UniqueBetSets,
+                ConfirmCandidatesEvaluated = back.ConfirmCandidatesEvaluated + lay.ConfirmCandidatesEvaluated,
+                SearchSpaceCombinations = back.SearchSpaceCombinations + lay.SearchSpaceCombinations,
+                ExhaustiveSearchCompleted = back.ExhaustiveSearchCompleted && lay.ExhaustiveSearchCompleted,
+                MinimumBets = Math.Max(back.MinimumBets, lay.MinimumBets),
+                MinimumConfirmBets = Math.Max(back.MinimumConfirmBets, lay.MinimumConfirmBets),
+                MinimumBetDays = back.MinimumBetDays,
+                MinimumConfirmDays = back.MinimumConfirmDays,
+                MinimumCourses = back.MinimumCourses,
+                MultiFilterMode = back.MultiFilterMode || lay.MultiFilterMode,
+                RequestedFilterCount = back.RequestedFilterCount,
+                ActualFilterCount = back.ActualFilterCount + lay.ActualFilterCount,
+                SearchNote =
+                    "Both sides searched: the core grid was evaluated separately for Back and Lay and the strongest " +
+                    "candidates from each side are ranked together. " +
+                    (string.IsNullOrWhiteSpace(back.SearchNote) ? string.Empty : back.SearchNote + " "),
+                Message = message,
+                Combinations = combinations
+            };
+        }
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult ApplyDayReportFilter(
+            string reportKey,
+            string filterJson,
+            bool saveAsDefault = false)
+        {
+            var state = DayReportStateStore.Get(reportKey);
+            if (state is null)
+            {
+                _status.Update("Day report session expired; generate the Day Report again.");
+                return RedirectToAction(nameof(Index));
+            }
+
+            SimulatorFilterRequest? filter = null;
+            try
+            {
+                filter = JsonSerializer.Deserialize<SimulatorFilterRequest>(filterJson);
+            }
+            catch (JsonException)
+            {
+                state.Report.OptimizationMessage = "The selected filter combination could not be read.";
+                return View("DayReport", state.Report);
+            }
+
+            if (filter is null)
+            {
+                state.Report.OptimizationMessage = "The selected filter combination could not be read.";
+                return View("DayReport", state.Report);
+            }
+
+            // Keep the live report bankroll when one was parsed from Betfair,
+            // and keep the current report's snapshot association for future
+            // optimizer runs.
+            if (state.Report.Bankroll > 0m)
+            {
+                filter.StartingBankroll = state.Report.Bankroll;
+            }
+
+            if (string.IsNullOrWhiteSpace(filter.SnapshotKey))
+            {
+                filter.SnapshotKey = state.Filter.SnapshotKey;
+            }
+
+            lock (state.SyncRoot)
+            {
+                state.Filter = filter;
+                DayReportRecommendationService.Apply(state.Report, filter, state.Snapshots);
+            }
+
+            int portfolioLegCount = filter.PortfolioFilters?
+                .Count(leg => leg is not null) ?? 0;
+            if (saveAsDefault)
+            {
+                var savedFilter = filter.Clone();
+                savedFilter.SnapshotKey = null;
+                DayReportFilterStore.Save(savedFilter);
+                state.Report.OptimizationMessage = portfolioLegCount > 1
+                    ? $"Applied the combined union of {portfolioLegCount} filters and saved it as the default Day Report filter."
+                    : "Applied the selected filter and saved it as the default Day Report filter.";
+            }
+            else
+            {
+                state.Report.OptimizationMessage = portfolioLegCount > 1
+                    ? $"Applied the combined union of {portfolioLegCount} filters to the current Day Report."
+                    : "Applied the selected filter to the current Day Report.";
+            }
+
+            return View("DayReport", state.Report);
+        }
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult ApplyDayReportFilterUnion(
+            string reportKey,
+            List<string>? filterJson,
+            bool saveAsDefault = false)
+        {
+            var state = DayReportStateStore.Get(reportKey);
+            if (state is null)
+            {
+                _status.Update("Day report session expired; generate the Day Report again.");
+                return RedirectToAction(nameof(Index));
+            }
+
+            var selectedFilters = new List<SimulatorFilterRequest>();
+            foreach (var json in filterJson ?? new List<string>())
+            {
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var selected = JsonSerializer.Deserialize<SimulatorFilterRequest>(json);
+                    if (selected is not null)
+                    {
+                        selectedFilters.Add(selected);
+                    }
+                }
+                catch (JsonException)
+                {
+                    state.Report.OptimizationMessage =
+                        "One of the selected filter combinations could not be read.";
+                    return View("DayReport", state.Report);
+                }
+            }
+
+            if (selectedFilters.Count == 0)
+            {
+                state.Report.OptimizationMessage =
+                    "Select at least one filter combination to apply as a combined union.";
+                return View("DayReport", state.Report);
+            }
+
+            var combined = DayReportRecommendationService.CreateCombinedPortfolio(
+                state.Filter,
+                selectedFilters,
+                state.Report.Bankroll > 0m
+                    ? state.Report.Bankroll
+                    : state.Filter.StartingBankroll);
+            if (string.IsNullOrWhiteSpace(combined.SnapshotKey))
+            {
+                combined.SnapshotKey = state.Filter.SnapshotKey;
+            }
+
+            lock (state.SyncRoot)
+            {
+                state.Filter = combined;
+                DayReportRecommendationService.Apply(state.Report, combined, state.Snapshots);
+            }
+
+            int legCount = combined.PortfolioFilters.Count(leg => leg is not null);
+            if (saveAsDefault)
+            {
+                var savedFilter = combined.Clone();
+                savedFilter.SnapshotKey = null;
+                DayReportFilterStore.Save(savedFilter);
+                state.Report.OptimizationMessage =
+                    $"Applied the combined union of {legCount} filters and saved it as the default Day Report filter.";
+            }
+            else
+            {
+                state.Report.OptimizationMessage =
+                    $"Applied the combined union of {legCount} filters to the current Day Report.";
+            }
+
+            return View("DayReport", state.Report);
+        }
+
         public IActionResult Privacy()
         {
             return View();

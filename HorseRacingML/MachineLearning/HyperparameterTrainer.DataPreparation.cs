@@ -598,6 +598,7 @@ namespace HorseRacingML.ML
         {
             "FinishPos", "RaceId", "HorseId", "CourseId", "TrainerId", "JockeyId",
             "OutcomeCode", "DistanceBeatenText", "DistanceBeatenLengths", "DistanceBeatenKnown",
+            "RainRaceDayMm",
             "SP_Fraction", "SP_Decimal", "OpeningFraction", "TouchedHighFraction", "TouchedLowFraction",
             "MarketDecimalOdds", "MarketMoveEarlyPrice", "MarketMoveLowPrice", "MarketMoveHighPrice",
             "BetfairSelectionId", "BetfairSP", "BetfairPreOffHigh", "BetfairPreOffLow",
@@ -606,7 +607,7 @@ namespace HorseRacingML.ML
             "BetfairTotalMatched",
             "BetfairMarketId", "BetfairMarketName", "BetfairBspReconciled",
             "HorseName", "JockeyName", "TrainerName", "Title", "RaceMonth", "RaceDayOfWeek", "Season",
-            "ActualOff", "ScheduledOff", "RaceDate", "CourseName", "CourseCountry", "DistanceText", "Status",
+            "ActualOff", "ScheduledOff", "RaceDate", "CourseName", "CourseCountry", "CourseTimeZoneId", "DistanceText", "Status",
             "WeightText", "FavTag", "SaddleclothNumber", "Purse",
             "Comment", "EarlyPosition", "HeldUp", "Keen", "SlowStart",
             "CurrentSectionalCount", "CurrentSectionalLast1FSeconds", "CurrentSectionalLast2FSeconds",
@@ -1000,6 +1001,18 @@ namespace HorseRacingML.ML
             {
                 AddFixedDimensions(featureDims, FeatureBlockCatalog.TripAdjustedPerformance);
             }
+            if (featureBlocks.HasFlag(FeatureBlocks.CollateralForm))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.CollateralForm);
+            }
+            if (featureBlocks.HasFlag(FeatureBlocks.CourseGoingResponse))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.CourseGoingResponse);
+            }
+            if (featureBlocks.HasFlag(FeatureBlocks.JockeyEquipmentIntent))
+            {
+                AddFixedDimensions(featureDims, FeatureBlockCatalog.JockeyEquipmentIntent);
+            }
         }
 
         private static void AddFixedDimensions(
@@ -1094,6 +1107,14 @@ namespace HorseRacingML.ML
 
         internal static bool IsFeatureEnabled(string key, FeatureBlocks featureBlocks)
         {
+            // Forecast-only race-day rain is not observed historically (the
+            // backfill records prior days only), so it must not enter the
+            // training schema or be picked up by future feature blocks.
+            if (key.Equals("RainRaceDayMm", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             if (FeatureBlockCatalog.IsRetired(key))
             {
                 return featureBlocks.HasFlag(FeatureBlocks.MarketMovementDetail) &&
@@ -1113,6 +1134,25 @@ namespace HorseRacingML.ML
             if (key.StartsWith("TripAdjustedPerformance", StringComparison.OrdinalIgnoreCase))
             {
                 return featureBlocks.HasFlag(FeatureBlocks.TripAdjustedPerformance);
+            }
+
+            if (key.StartsWith("CollateralForm", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.CollateralForm);
+            }
+
+            if (key.StartsWith("CourseGoingResponse", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.CourseGoingResponse);
+            }
+
+            if (key.StartsWith("JockeyStyle", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("EquipmentIntent", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("TrainerLayoff60", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("TrainerFirstHeadgear", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("JockeyIntent", StringComparison.OrdinalIgnoreCase))
+            {
+                return featureBlocks.HasFlag(FeatureBlocks.JockeyEquipmentIntent);
             }
 
             if (key.StartsWith("MarketBook", StringComparison.OrdinalIgnoreCase))
@@ -1291,6 +1331,14 @@ namespace HorseRacingML.ML
                 FeatureBlocks.TroubleInRunning => key.StartsWith("Trouble", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.MarketAdjustedConnections => key.StartsWith("MarketAdjusted", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.TripAdjustedPerformance => key.StartsWith("TripAdjustedPerformance", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.CollateralForm => key.StartsWith("CollateralForm", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.CourseGoingResponse => key.StartsWith("CourseGoingResponse", StringComparison.OrdinalIgnoreCase),
+                FeatureBlocks.JockeyEquipmentIntent =>
+                    key.StartsWith("JockeyStyle", StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith("EquipmentIntent", StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith("TrainerLayoff60", StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith("TrainerFirstHeadgear", StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith("JockeyIntent", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.MarketBook => key.StartsWith("MarketBook", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.BookmakerOddsPanel => key.StartsWith("BookmakerOdds", StringComparison.OrdinalIgnoreCase),
                 FeatureBlocks.IndependentRatings => key.StartsWith("IndependentRating", StringComparison.OrdinalIgnoreCase),
@@ -1427,6 +1475,31 @@ namespace HorseRacingML.ML
             // Trip-adjusted performance is built exclusively from completed
             // prior runs on both the historical and live feature-state paths.
             if (key.StartsWith("TripAdjustedPerformance", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Race-strength and collateral form are built from prior-race and
+            // rival next-run history available in both feature-state paths.
+            if (key.StartsWith("CollateralForm", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Course going response is learned from prior race weather and
+            // official going in the shared chronological state.
+            if (key.StartsWith("CourseGoingResponse", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Jockey pace-style and equipment/trainer-intent signals use prior
+            // rides, prior declarations and shared chronological state.
+            if (key.StartsWith("JockeyStyle", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("EquipmentIntent", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("TrainerLayoff60", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("TrainerFirstHeadgear", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("JockeyIntent", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

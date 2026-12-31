@@ -224,6 +224,49 @@ namespace HorseRacingML.ML
         }
 
         /// <summary>
+        /// Scores each ensemble member separately for one encoded race without
+        /// combining them. Used by the uncertainty-aware betting benchmark; the
+        /// returned arrays are per-member within-race probabilities in the same
+        /// runner order. A single model returns one array.
+        /// </summary>
+        public bool TryPredictEncodedRaceMembers(
+            IReadOnlyList<HyperparameterTrainer.RunnerExample> runners,
+            out double[][] memberProbabilities)
+        {
+            memberProbabilities = Array.Empty<double[]>();
+            if (runners is null || runners.Count == 0 || !IsRaceSoftmax)
+            {
+                return false;
+            }
+
+            if (_members.Count == 0)
+            {
+                if (!TryPredictEncodedRace(runners, out var single))
+                {
+                    return false;
+                }
+
+                memberProbabilities = new[] { single };
+                return true;
+            }
+
+            var results = new List<double[]>(_members.Count);
+            foreach (var member in _members)
+            {
+                if (!member.TryPredictEncodedRace(runners, out var memberProbabilitiesForRace) ||
+                    memberProbabilitiesForRace.Length != runners.Count)
+                {
+                    return false;
+                }
+
+                results.Add(memberProbabilitiesForRace);
+            }
+
+            memberProbabilities = results.ToArray();
+            return memberProbabilities.Length > 0;
+        }
+
+        /// <summary>
         /// Scores a race whose runner feature vectors were already encoded in
         /// the same schema as this artifact. Used by the simulator when the
         /// window is after the model's training cutoff.
@@ -246,7 +289,14 @@ namespace HorseRacingML.ML
 
             if (_lightGbmModel is not null)
             {
-                if (!TryPredictLightGbmEncoded(runners, out probabilities))
+                var lightGbmMarketProbabilities = new double[runners.Count];
+                for (int i = 0; i < runners.Count; i++)
+                {
+                    lightGbmMarketProbabilities[i] = runners[i]?.MarketProbability ?? 0d;
+                }
+
+                var lightGbmOffsets = BuildMarketOffsets(lightGbmMarketProbabilities, true);
+                if (!TryPredictLightGbmEncoded(runners, lightGbmOffsets, out probabilities))
                 {
                     return false;
                 }
@@ -972,7 +1022,7 @@ namespace HorseRacingML.ML
 
             if (_lightGbmModel is not null)
             {
-                if (!TryPredictLightGbm(rows, out probabilities))
+                if (!TryPredictLightGbm(rows, marketProbabilities, out probabilities))
                 {
                     return false;
                 }
@@ -1051,6 +1101,7 @@ namespace HorseRacingML.ML
 
         private bool TryPredictLightGbm(
             IReadOnlyList<IDictionary<string, object?>> rows,
+            double[] marketProbabilities,
             out double[] probabilities)
         {
             probabilities = Array.Empty<double>();
@@ -1077,11 +1128,13 @@ namespace HorseRacingML.ML
                 }
             }
 
-            return ScoreLightGbm(features, out probabilities);
+            var offsets = BuildMarketOffsets(marketProbabilities, true);
+            return ScoreLightGbm(features, offsets, out probabilities);
         }
 
         private bool TryPredictLightGbmEncoded(
             IReadOnlyList<HyperparameterTrainer.RunnerExample> runners,
+            double[] marketOffsets,
             out double[] probabilities)
         {
             probabilities = Array.Empty<double>();
@@ -1091,11 +1144,12 @@ namespace HorseRacingML.ML
             }
 
             var features = runners.Select(runner => runner.Features).ToList();
-            return ScoreLightGbm(features, out probabilities);
+            return ScoreLightGbm(features, marketOffsets, out probabilities);
         }
 
         private bool ScoreLightGbm(
             IReadOnlyList<float[]> features,
+            double[]? marketOffsets,
             out double[] probabilities)
         {
             probabilities = Array.Empty<double>();
@@ -1121,8 +1175,41 @@ namespace HorseRacingML.ML
                 return false;
             }
 
-            var softmax = LightGbmRankingModel.SoftmaxScores(scores);
-            probabilities = softmax.Select(value => (double)value).ToArray();
+            double temperature = _model.LightGbmTemperature > 0f &&
+                                 double.IsFinite(_model.LightGbmTemperature)
+                ? _model.LightGbmTemperature
+                : 1d;
+            double marketWeight = double.IsFinite(_model.LightGbmMarketWeight)
+                ? _model.LightGbmMarketWeight
+                : 0d;
+            var logits = new double[scores.Length];
+            double max = double.NegativeInfinity;
+            for (int i = 0; i < scores.Length; i++)
+            {
+                double offset = marketOffsets is not null && i < marketOffsets.Length
+                    ? marketOffsets[i]
+                    : 0d;
+                logits[i] = scores[i] / temperature + marketWeight * offset;
+                if (logits[i] > max)
+                {
+                    max = logits[i];
+                }
+            }
+
+            double sum = 0d;
+            var softmax = new double[scores.Length];
+            for (int i = 0; i < scores.Length; i++)
+            {
+                softmax[i] = Math.Exp(logits[i] - max);
+                sum += softmax[i];
+            }
+
+            if (sum <= double.Epsilon || !double.IsFinite(sum))
+            {
+                return false;
+            }
+
+            probabilities = softmax.Select(value => value / sum).ToArray();
             return true;
         }
 
@@ -1321,9 +1408,52 @@ namespace HorseRacingML.ML
         private double ForwardLogit(double[] inputs)
         {
             var activations = inputs;
+            int layerIndex = 0;
             foreach (var layer in _model.HiddenLayers ?? new List<LayerWeights>())
             {
-                activations = ApplyRelu(ApplyLayer(activations, layer));
+                var linear = ApplyLayer(activations, layer);
+                if (_model.LayerNormalization &&
+                    linear.Length > 0 &&
+                    layer.NormGamma is { Length: > 0 } &&
+                    layer.NormBeta is { Length: > 0 } &&
+                    layer.NormGamma.Length == linear.Length &&
+                    layer.NormBeta.Length == linear.Length)
+                {
+                    double mean = 0d;
+                    for (int j = 0; j < linear.Length; j++)
+                    {
+                        mean += linear[j];
+                    }
+                    mean /= linear.Length;
+
+                    double variance = 0d;
+                    for (int j = 0; j < linear.Length; j++)
+                    {
+                        double diff = linear[j] - mean;
+                        variance += diff * diff;
+                    }
+                    variance /= linear.Length;
+                    double inverseStd = 1d / Math.Sqrt(variance + 1e-5d);
+                    for (int j = 0; j < linear.Length; j++)
+                    {
+                        linear[j] = (linear[j] - mean) * inverseStd * layer.NormGamma[j] +
+                                    layer.NormBeta[j];
+                    }
+                }
+
+                if (_model.ResidualConnections &&
+                    layerIndex > 0 &&
+                    activations.Length == linear.Length)
+                {
+                    for (int j = 0; j < linear.Length; j++)
+                    {
+                        linear[j] += activations[j];
+                    }
+                }
+
+                var activated = ApplyRelu(linear);
+                activations = activated;
+                layerIndex++;
             }
 
             var output = ApplyLayer(activations, _model.OutputLayer);

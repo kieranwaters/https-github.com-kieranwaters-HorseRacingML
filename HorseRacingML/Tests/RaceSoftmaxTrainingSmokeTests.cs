@@ -137,6 +137,62 @@ namespace HorseRacingML.Tests
             Assert.True(double.IsFinite(result.ValidationBrier));
         }
 
+        [Fact]
+        public void TrainRaceSoftmax_WithSwaDiagnostic_ReportsFiniteTrailingAverageMetrics()
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:HorseRacingDb"] = "Data Source=.\\SQLEXPRESS;Initial Catalog=HorseRacingML;Integrated Security=True;TrustServerCertificate=True",
+                    ["Training:Objective"] = "RaceSoftmax",
+                    ["Training:UseMarketOffset"] = "false",
+                    ["Training:MarketBlind"] = "false",
+                    ["Training:RaceBatchSize"] = "2",
+                    ["Training:UseMarketBlend"] = "false",
+                    ["Training:SwaEpochs"] = "2",
+                    ["Training:EnablePaceFeatures"] = "false",
+                    ["Training:FeatureBlocks"] = "None",
+                    ["Weather:Enabled"] = "false"
+                })
+                .Build();
+
+            var trainer = new HyperparameterTrainer(config);
+            var dataset = BuildDataset();
+            var parameter = new MLParameter
+            {
+                Units = 4,
+                Layers = 1,
+                Dropout = 0,
+                LearningRate = 0.01,
+                Epochs = 3,
+                BatchSize = 10,
+                RaceBatchSize = 2,
+                Folds = 1,
+                Objective = "RaceSoftmax",
+                MarketBlind = false,
+                Seed = 42,
+                FeatureBlocks = "None"
+            };
+
+            var result = trainer.Train(
+                parameter,
+                0,
+                1,
+                dataset,
+                persistWeights: false,
+                earlyStopOnValidation: true);
+
+            Assert.True(double.IsFinite(result.ValidationRaceLogLoss));
+            Assert.Equal(2, result.SwaEpochsAveraged);
+            Assert.NotNull(result.SwaValidationRaceLogLoss);
+            Assert.True(double.IsFinite(result.SwaValidationRaceLogLoss!.Value));
+            Assert.True(double.IsFinite(result.SwaValidationRunnerLogLoss!.Value));
+            Assert.True(double.IsFinite(result.SwaValidationBrier!.Value));
+            Assert.True(double.IsFinite(result.SwaValidationTemperature!.Value));
+            Assert.InRange(result.SwaValidationTop1Accuracy!.Value, 0.0, 1.0);
+            Assert.InRange(result.SwaValidationTop3Accuracy!.Value, 0.0, 1.0);
+        }
+
         private static HyperparameterTrainer.RaceExample BuildCategoricalRace(
             int raceId,
             float[] winnerFeatures)

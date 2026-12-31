@@ -1,4 +1,4 @@
-using Dapper;
+﻿using Dapper;
 using HorseRacingML.Models;
 using HorseRacingML.Services;
 using Microsoft.Data.SqlClient;
@@ -35,6 +35,13 @@ namespace HorseRacingML.ML
             // scored. This value is fixed for the lifetime of the state.
             private readonly FeatureBlocks _activeFeatureBlocks;
             private readonly Dictionary<int, List<HistoryEntry>> _horseHistory = new();
+            private readonly Dictionary<(int courseId, string surface), CourseGoingStats> _courseGoingStats = new();
+            private readonly Dictionary<int, JockeyStyleTracker> _jockeyStyleStats = new();
+            private readonly Dictionary<int, TrainerIntentStats> _trainerIntentStats = new();
+            // Collateral-form updates waiting for each rival's next run.
+            // Registered when a race is committed and consumed on that
+            // rival's next appearance, then discarded.
+            private readonly Dictionary<int, List<PendingCollateralUpdate>> _pendingCollateralUpdates = new();
             private readonly Dictionary<int, RollingStat> _trainerStats = new();
             private readonly Dictionary<int, RollingStat> _jockeyStats = new();
             private readonly Dictionary<(int trainerId, int jockeyId), (int starts, int wins)> _trainerJockeyStats = new();
@@ -179,7 +186,13 @@ namespace HorseRacingML.ML
                 string SireKey,
                 string DamKey,
                 string DamSireKey,
-                float? PerformanceRating);
+                float? PerformanceRating,
+                float? OfficialGoingIndex,
+                float? WeatherGoingIndex);
+
+            private readonly record struct PendingCollateralUpdate(
+                CollateralAccumulator Target,
+                float? OpponentRatingAtRace);
 
             private readonly record struct SectionalResultInfo(
                 bool HasSectional,
@@ -392,26 +405,25 @@ namespace HorseRacingML.ML
 
                 int anchorMinutes = _trainer._marketAnchorMinutes;
                 DateTime? raceCutoff = null;
+                foreach (var row in rows)
+                {
+                    var cutoff = ExternalMarketFeatureCalculator.ResolveCutoffUtc(row, anchorMinutes);
+                    if (cutoff.HasValue)
+                    {
+                        raceCutoff = cutoff;
+                        break;
+                    }
+                }
+
                 if (marketBookEnabled)
                 {
                     foreach (var row in rows)
                     {
                         var cutoff = ExternalMarketFeatureCalculator.ResolveCutoffUtc(row, anchorMinutes);
-                        if (!cutoff.HasValue)
-                        {
-                            cutoff = DateTime.UtcNow;
-                        }
-                        raceCutoff ??= cutoff;
-                        ExternalMarketFeatureCalculator.ApplyMarketBookAndLiquidity(row, _externalLookup, cutoff.Value);
-                    }
-                }
-                else if (bookmakerOddsEnabled)
-                {
-                    // Bookmaker odds features still need the race cutoff.
-                    foreach (var row in rows)
-                    {
-                        var cutoff = ExternalMarketFeatureCalculator.ResolveCutoffUtc(row, anchorMinutes);
-                        raceCutoff ??= cutoff ?? DateTime.UtcNow;
+                        ExternalMarketFeatureCalculator.ApplyMarketBookAndLiquidity(
+                            row,
+                            _externalLookup,
+                            cutoff ?? DateTime.UtcNow);
                     }
                 }
 
@@ -424,7 +436,10 @@ namespace HorseRacingML.ML
                 }
                 if (independentRatingsEnabled)
                 {
-                    ExternalMarketFeatureCalculator.ApplyIndependentRatingFeatures(rows, _externalLookup);
+                    ExternalMarketFeatureCalculator.ApplyIndependentRatingFeatures(
+                        rows,
+                        _externalLookup,
+                        raceCutoff ?? DateTime.UtcNow);
                 }
             }
 
@@ -540,6 +555,9 @@ namespace HorseRacingML.ML
                 bool overseasFormEnabled = IsBlockEnabled(FeatureBlocks.OverseasForm);
                 bool beatenLengthsEnabled = IsBlockEnabled(FeatureBlocks.BeatenLengths);
                 bool tripAdjustedEnabled = IsBlockEnabled(FeatureBlocks.TripAdjustedPerformance);
+                bool collateralFormEnabled = IsBlockEnabled(FeatureBlocks.CollateralForm);
+                bool courseGoingResponseEnabled = IsBlockEnabled(FeatureBlocks.CourseGoingResponse);
+                bool jockeyEquipmentEnabled = IsBlockEnabled(FeatureBlocks.JockeyEquipmentIntent);
                 bool trackGeometryEnabled = IsBlockEnabled(FeatureBlocks.TrackGeometry);
                 bool deepFormEnabled = IsBlockEnabled(FeatureBlocks.DeepForm);
                 bool sectionalsEnabled = IsBlockEnabled(FeatureBlocks.Sectionals);
@@ -1582,6 +1600,30 @@ namespace HorseRacingML.ML
                             {
                                 AddTripAdjustedPerformanceFeatures(row, history);
                             }
+                            if (collateralFormEnabled)
+                            {
+                                AddCollateralFormFeatures(
+                                    row,
+                                    history,
+                                    RowFloat(row, "FieldRatingMean"));
+                            }
+                            if (courseGoingResponseEnabled)
+                            {
+                                AddCourseGoingResponseFeatures(
+                                    row,
+                                    courseId,
+                                    surface,
+                                    goingOrdinal,
+                                    RowNullableFloat(row, "WeatherGoingIndex"));
+                            }
+                            if (jockeyEquipmentEnabled)
+                            {
+                                AddJockeyEquipmentIntentFeatures(
+                                    row,
+                                    history,
+                                    trainerId,
+                                    jockeyId);
+                            }
                             if (trackGeometryEnabled)
                             {
                                 AddTrackGeometryFeatures(
@@ -1981,11 +2023,30 @@ namespace HorseRacingML.ML
                                 pedigreeInfo.SireKey,
                                 pedigreeInfo.DamKey,
                                 pedigreeInfo.DamSireKey,
-                                performanceRating));
+                                performanceRating,
+                                goingOrdinal.HasValue ? (float?)goingOrdinal.Value : null,
+                                RowNullableFloat(row, "WeatherGoingIndex")));
                         }
                     }
                 var updates = new List<RunnerUpdate>(rows.Count);
-                ProcessRows(updates);
+                if (!includeRace)
+                {
+                    // Historical state replay only advances rolling state; none
+                    // of this race's feature vectors are ever read back, so skip
+                    // the expensive per-runner feature dictionary construction.
+                    ProcessRowsForStateOnly(
+                        rows,
+                        updates,
+                        raceStat,
+                        marketProbabilities,
+                        marketUsable,
+                        pricedRunners,
+                        contestedRacePace);
+                }
+                else
+                {
+                    ProcessRows(updates);
+                }
 
                 if (_activeFeatureBlocks.HasFlag(FeatureBlocks.MarketMovement))
                 {
@@ -2069,6 +2130,207 @@ namespace HorseRacingML.ML
                 }
 
                 return deferredCommit;
+            }
+
+            /// <summary>
+            /// Fast path for chronological history that only advances rolling
+            /// state (includeRace=false). It extracts exactly the result/context
+            /// fields needed to build <see cref="RunnerUpdate"/> values and skips
+            /// writing the hundreds of per-runner feature columns, which speeds
+            /// up live-state warm-up on a full history database.
+            /// </summary>
+            private void ProcessRowsForStateOnly(
+                List<Dictionary<string, object?>> rows,
+                List<RunnerUpdate> updates,
+                RaceStats raceStat,
+                float[] marketProbabilities,
+                bool marketUsable,
+                int pricedRunners,
+                bool contestedRacePace)
+            {
+                bool sectionalsEnabled = IsBlockEnabled(FeatureBlocks.Sectionals);
+                bool breedingEnabled = IsBlockEnabled(FeatureBlocks.Breeding);
+                bool tripAdjustedEnabled = IsBlockEnabled(FeatureBlocks.TripAdjustedPerformance);
+                int rowCount = rows.Count;
+
+                for (int rowIndex = 0; rowIndex < rowCount; rowIndex++)
+                {
+                    var row = rows[rowIndex];
+                    int horseId = PreparedDataset.GetRequiredInt32(row, "HorseId");
+                    DateTime date = row["RaceDate"] is DateTime raceDateValue ? raceDateValue : default;
+                    var paceInfo = ReadRunStyleInfo(row);
+                    short? finish = row["FinishPos"] != null
+                        ? (short?)Convert.ToInt16(row["FinishPos"])
+                        : null;
+                    int runnerCount = row.TryGetValue("RunnerCount", out var runnerCountObj) &&
+                                      PreparedDataset.TryConvertToInt32(runnerCountObj, out var runnerValue)
+                        ? runnerValue
+                        : raceStat.RunnerCount;
+                    int? trainerId = row.TryGetValue("TrainerId", out var tObj) &&
+                                     PreparedDataset.TryConvertToInt32(tObj, out var trainerValue)
+                        ? trainerValue
+                        : (int?)null;
+                    int? jockeyId = row.TryGetValue("JockeyId", out var jObj) &&
+                                    PreparedDataset.TryConvertToInt32(jObj, out var jockeyValue)
+                        ? jockeyValue
+                        : (int?)null;
+
+                    bool drawMissing = row["Draw"] == null;
+                    int draw = 0;
+                    if (!drawMissing && !PreparedDataset.TryConvertToInt32(row["Draw"], out draw))
+                    {
+                        drawMissing = true;
+                    }
+
+                    bool weightMissing = row["WeightLbs"] == null;
+                    float weight = weightMissing ? 0f : Convert.ToSingle(row["WeightLbs"]);
+                    bool ratingMissing = !(row.TryGetValue("OfficialRating", out var ratingObj) &&
+                                           ratingObj != null);
+                    float rating = ratingMissing ? raceStat.AvgRating : Convert.ToSingle(ratingObj);
+                    int age = row.TryGetValue("Age", out var ageObj) &&
+                              PreparedDataset.TryConvertToInt32(ageObj, out var ageValue)
+                        ? ageValue
+                        : 0;
+                    int classVal = row.TryGetValue("Class", out var classObj) &&
+                                   PreparedDataset.TryConvertToInt32(classObj, out var classValue)
+                        ? classValue
+                        : 0;
+
+                    string going = FeatureText.NormalizeGoing(row["Going"] as string);
+                    var goingOrdinal = WeatherFeatureCalculator.GoingIndex(going);
+                    string surface = FeatureText.NormalizeSurface(row["Surface"] as string);
+                    int courseId = row.TryGetValue("CourseId", out var courseObj) &&
+                                   PreparedDataset.TryConvertToInt32(courseObj, out var courseIdValue)
+                        ? courseIdValue
+                        : 0;
+                    string ageRes = FeatureText.NormalizeAgeRestriction(row["AgeRestriction"] as string);
+                    int distanceYards = row.TryGetValue("DistanceYards", out var distanceObj) &&
+                                        PreparedDataset.TryConvertToInt32(distanceObj, out var distanceValue)
+                        ? distanceValue
+                        : 0;
+                    int winningMs = row.TryGetValue("WinningTimeMs", out var winningObj) &&
+                                    PreparedDataset.TryConvertToInt32(winningObj, out var winningValue)
+                        ? winningValue
+                        : 0;
+                    bool speedMissing = winningMs <= 0;
+                    float raceSpeed = speedMissing ? 0f : distanceYards / (float)winningMs;
+                    float runnerSpeed = 0f;
+                    if (!speedMissing)
+                    {
+                        float beaten = row["DistanceBeatenLengths"] != null
+                            ? Convert.ToSingle(row["DistanceBeatenLengths"])
+                            : 0f;
+                        float runnerTime = winningMs + beaten * MsPerLength;
+                        runnerSpeed = runnerTime > 0f ? distanceYards / runnerTime : 0f;
+                    }
+
+                    float speedDiff = runnerSpeed - raceSpeed;
+                    string bucket = DistanceBucket(distanceYards);
+                    var sectionalResult = (sectionalsEnabled || tripAdjustedEnabled)
+                        ? ReadSectionalResultInfo(row)
+                        : SectionalResultInfo.Empty;
+                    var pedigreeInfo = breedingEnabled
+                        ? ReadPedigreeInfo(row)
+                        : RunnerPedigreeInfo.Empty;
+                    float normFinish = (finish.HasValue && runnerCount > 1)
+                        ? (runnerCount - finish.Value) / (float)(runnerCount - 1)
+                        : 0f;
+                    bool beatenLengthsKnown = RowBool(row, "DistanceBeatenKnown") ||
+                                              (finish.HasValue && finish.Value == 1);
+                    float beatenLengths = beatenLengthsKnown
+                        ? RowFloat(row, "DistanceBeatenLengths")
+                        : 0f;
+                    float? performanceRating = null;
+                    if (tripAdjustedEnabled)
+                    {
+                        float drawBias = 0f;
+                        if (!drawMissing)
+                        {
+                            var drawKey = (courseId, bucket, draw);
+                            _drawStats.TryGetValue(drawKey, out var drawStat);
+                            var baseKey = (courseId, bucket);
+                            _drawBaselineStats.TryGetValue(baseKey, out var baseStat);
+                            drawBias = _trainer.SmoothedWinRate(drawStat.wins, drawStat.starts) -
+                                       _trainer.SmoothedWinRate(baseStat.wins, baseStat.starts);
+                        }
+
+                        performanceRating = ComputeTripAdjustedPerformanceRating(
+                            finish,
+                            runnerCount,
+                            normFinish,
+                            beatenLengths,
+                            beatenLengthsKnown,
+                            distanceYards,
+                            sectionalResult.HasSectional,
+                            sectionalResult.Last3FPercentile,
+                            sectionalResult.FinishSpeedPct,
+                            sectionalResult.ClosingPositionNorm,
+                            paceInfo.TroubleInRunning,
+                            paceInfo.JumpError,
+                            paceInfo.SlowStart,
+                            paceInfo.Keen,
+                            paceInfo.Position,
+                            paceInfo.HeldUp,
+                            contestedRacePace,
+                            goingOrdinal,
+                            classVal,
+                            weightMissing,
+                            weight - raceStat.AvgWeight,
+                            drawMissing,
+                            drawBias);
+                    }
+
+                    bool marketProbabilityKnown = marketUsable &&
+                                                  pricedRunners == rowCount &&
+                                                  float.IsFinite(marketProbabilities[rowIndex]) &&
+                                                  marketProbabilities[rowIndex] > 0f &&
+                                                  marketProbabilities[rowIndex] <= 1f;
+                    float marketProbability = marketProbabilityKnown
+                        ? marketProbabilities[rowIndex]
+                        : 0f;
+                    updates.Add(new RunnerUpdate(
+                        horseId,
+                        date,
+                        finish,
+                        normFinish,
+                        finish.HasValue && finish.Value == 1,
+                        going,
+                        surface,
+                        courseId,
+                        bucket,
+                        classVal,
+                        ageRes,
+                        speedMissing ? (float?)null : runnerSpeed,
+                        speedMissing ? (float?)null : speedDiff,
+                        beatenLengths,
+                        beatenLengthsKnown,
+                        age,
+                        ratingMissing ? null : rating,
+                        weightMissing ? (float?)null : weight,
+                        distanceYards,
+                        draw,
+                        !drawMissing,
+                        trainerId,
+                        jockeyId,
+                        marketProbabilityKnown,
+                        marketProbability,
+                        paceInfo,
+                        RowString(row, "Headgear"),
+                        RowString(row, "Medication"),
+                        sectionalResult.HasSectional,
+                        sectionalResult.FinishSpeedPct,
+                        sectionalResult.Last3FPercentile,
+                        sectionalResult.Last3FSeconds,
+                        sectionalResult.EarlyPositionNorm,
+                        sectionalResult.ClosingPositionNorm,
+                        sectionalResult.PaceStyle,
+                        pedigreeInfo.SireKey,
+                        pedigreeInfo.DamKey,
+                        pedigreeInfo.DamSireKey,
+                        performanceRating,
+                        goingOrdinal.HasValue ? (float?)goingOrdinal.Value : null,
+                        RowNullableFloat(row, "WeatherGoingIndex")));
+                }
             }
 
             /// <summary>
@@ -2699,6 +2961,325 @@ namespace HorseRacingML.ML
             /// solely to advance history, so it can never leak into its own
             /// feature vector. Winners enter history as 0 lengths beaten.
             /// </summary>
+            private const double JockeyStylePriorStarts = 20d;
+            private const double JockeyStyleRecentPriorStarts = 10d;
+            private const double TrainerIntentPriorStarts = 10d;
+
+            private static float ShrunkBinaryRate(
+                int events,
+                int starts,
+                double priorRate,
+                double priorStarts)
+            {
+                return (float)((events + priorRate * priorStarts) / (starts + priorStarts));
+            }
+
+            private static string NormalizeEquipmentIntentText(string? value)
+            {
+                if (string.IsNullOrWhiteSpace(value))
+                {
+                    return string.Empty;
+                }
+
+                string normalized = FeatureText.NormalizeHeadgear(value);
+                return normalized == "unknown" ? string.Empty : normalized;
+            }
+
+            private void AddJockeyEquipmentIntentFeatures(
+                Dictionary<string, object?> row,
+                List<HistoryEntry> history,
+                int? trainerId,
+                int? jockeyId)
+            {
+                JockeyStyleTracker? jockey = null;
+                if (jockeyId.HasValue && jockeyId.Value > 0)
+                {
+                    _jockeyStyleStats.TryGetValue(jockeyId.Value, out jockey);
+                }
+
+                int jockeyStarts = jockey?.Starts ?? 0;
+                row["JockeyStyleHasHistory"] = jockeyStarts > 0;
+                row["JockeyStyleStarts"] = jockeyStarts;
+                float frontRate = ShrunkBinaryRate(
+                    jockey?.FrontRuns ?? 0, jockeyStarts, 0.10, JockeyStylePriorStarts);
+                float prominentRate = ShrunkBinaryRate(
+                    jockey?.ProminentRuns ?? 0, jockeyStarts, 0.25, JockeyStylePriorStarts);
+                float heldUpRate = ShrunkBinaryRate(
+                    jockey?.HeldUpRuns ?? 0, jockeyStarts, 0.12, JockeyStylePriorStarts);
+                row["JockeyStyleFrontRunRate"] = frontRate;
+                row["JockeyStyleProminentRate"] = prominentRate;
+                row["JockeyStyleHeldUpRate"] = heldUpRate;
+                row["JockeyStyleKeenRate"] = ShrunkBinaryRate(
+                    jockey?.KeenRuns ?? 0, jockeyStarts, 0.06, JockeyStylePriorStarts);
+                row["JockeyStyleSlowStartRate"] = ShrunkBinaryRate(
+                    jockey?.SlowStartRuns ?? 0, jockeyStarts, 0.05, JockeyStylePriorStarts);
+                int positionStarts = jockey?.PositionStarts ?? 0;
+                row["JockeyStyleAvgPaceScore"] = (float)(
+                    ((jockey?.SumPaceScore ?? 0d) + 0.5d * JockeyStylePriorStarts) /
+                    (positionStarts + JockeyStylePriorStarts));
+
+                int recentCount = 0;
+                int recentFront = 0;
+                int recentHeldUp = 0;
+                if (jockey is not null)
+                {
+                    foreach (var ride in jockey.Recent)
+                    {
+                        recentCount++;
+                        if (ride.front) recentFront++;
+                        if (ride.heldUp) recentHeldUp++;
+                    }
+                }
+                row["JockeyStyleRecentFrontRunRate"] = ShrunkBinaryRate(
+                    recentFront, recentCount, 0.10, JockeyStyleRecentPriorStarts);
+                row["JockeyStyleRecentHeldUpRate"] = ShrunkBinaryRate(
+                    recentHeldUp, recentCount, 0.12, JockeyStyleRecentPriorStarts);
+
+                float horseFront = RowFloat(row, "FrontRunRateLast5", 0.10f);
+                float horseHeldUp = RowFloat(row, "HeldUpRateLast5", 0.12f);
+                float horsePaceScore = RowFloat(row, "AvgPaceScoreLast5", 0.5f);
+                float jockeyPaceScore = Convert.ToSingle(row["JockeyStyleAvgPaceScore"]);
+                row["JockeyStyleFrontRunInteraction"] = frontRate * horseFront;
+                row["JockeyStyleHeldUpInteraction"] = heldUpRate * horseHeldUp;
+                row["JockeyStylePaceMismatch"] = Math.Abs(jockeyPaceScore - horsePaceScore);
+
+                string currentHeadgear = NormalizeEquipmentIntentText(RowString(row, "Headgear"));
+                bool currentNonEmpty = currentHeadgear.Length > 0;
+                bool hasHistory = history.Count > 0;
+                string priorHeadgear = hasHistory
+                    ? NormalizeEquipmentIntentText(history[^1].Headgear)
+                    : string.Empty;
+                bool priorNonEmpty = priorHeadgear.Length > 0;
+                bool added = hasHistory && currentNonEmpty && !priorNonEmpty;
+                bool removed = hasHistory && !currentNonEmpty && priorNonEmpty;
+                bool changed = added || removed ||
+                    (hasHistory && currentNonEmpty && priorNonEmpty &&
+                     !string.Equals(currentHeadgear, priorHeadgear, StringComparison.OrdinalIgnoreCase));
+                bool returning = false;
+                if (currentNonEmpty && history.Count > 1)
+                {
+                    for (int i = 0; i < history.Count - 1; i++)
+                    {
+                        if (string.Equals(
+                                NormalizeEquipmentIntentText(history[i].Headgear),
+                                currentHeadgear,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            returning = true;
+                            break;
+                        }
+                    }
+                }
+
+                row["EquipmentIntentCurrentNonEmpty"] = currentNonEmpty;
+                row["EquipmentIntentChangedFromLast"] = changed;
+                row["EquipmentIntentAddedFromLast"] = added;
+                row["EquipmentIntentRemovedFromLast"] = removed;
+                row["EquipmentIntentReturning"] = returning;
+
+                TrainerIntentStats? trainer = null;
+                if (trainerId.HasValue && trainerId.Value > 0)
+                {
+                    _trainerIntentStats.TryGetValue(trainerId.Value, out trainer);
+                }
+                int layoffStarts = trainer?.Layoff60Starts ?? 0;
+                row["EquipmentIntentTrainerLayoff60Starts"] = layoffStarts;
+                row["EquipmentIntentTrainerLayoff60WinRate"] = ShrunkBinaryRate(
+                    trainer?.Layoff60Wins ?? 0, layoffStarts, 0.10, TrainerIntentPriorStarts);
+                row["EquipmentIntentTrainerLayoff60PlaceRate"] = ShrunkBinaryRate(
+                    trainer?.Layoff60Placed ?? 0, layoffStarts, 0.30, TrainerIntentPriorStarts);
+                int headgearStarts = trainer?.FirstHeadgearStarts ?? 0;
+                row["EquipmentIntentTrainerFirstHeadgearStarts"] = headgearStarts;
+                row["EquipmentIntentTrainerFirstHeadgearWinRate"] = ShrunkBinaryRate(
+                    trainer?.FirstHeadgearWins ?? 0, headgearStarts, 0.10, TrainerIntentPriorStarts);
+                row["EquipmentIntentTrainerFirstHeadgearPlaceRate"] = ShrunkBinaryRate(
+                    trainer?.FirstHeadgearPlaced ?? 0, headgearStarts, 0.30, TrainerIntentPriorStarts);
+
+                bool jockeyRetained = hasHistory &&
+                                      jockeyId.HasValue &&
+                                      jockeyId.Value > 0 &&
+                                      history[^1].JockeyId == jockeyId.Value;
+                row["JockeyIntentRetainedFromLast"] = jockeyRetained;
+                row["JockeyIntentChangedFromLast"] = hasHistory && !jockeyRetained;
+            }
+
+            private const double CourseGoingPriorStarts = 5d;
+            private const double CourseGoingSlopePriorWeight = 10d;
+
+            private void AddCourseGoingResponseFeatures(
+                Dictionary<string, object?> row,
+                int courseId,
+                string surface,
+                int? officialGoingIndex,
+                float? weatherGoingIndex)
+            {
+                bool currentKnown = officialGoingIndex.HasValue &&
+                                    weatherGoingIndex.HasValue &&
+                                    float.IsFinite(weatherGoingIndex.Value);
+                row["CourseGoingResponseCurrentMissing"] = currentKnown ? 0f : 1f;
+
+                CourseGoingStats? stats = null;
+                if (courseId > 0 && !string.IsNullOrEmpty(surface))
+                {
+                    _courseGoingStats.TryGetValue((courseId, surface), out stats);
+                }
+                int count = stats?.Count ?? 0;
+                row["CourseGoingResponseHasHistory"] = count > 0;
+                row["CourseGoingResponseStarts"] = count;
+                if (stats is null || count == 0)
+                {
+                    row["CourseGoingResponseMeanResidual"] = 0f;
+                    row["CourseGoingResponseRecent3Residual"] = 0f;
+                    row["CourseGoingResponseResidualStdDev"] = 0f;
+                    row["CourseGoingResponseLastResidual"] = 0f;
+                    row["CourseGoingResponseSurprise"] = 0f;
+                    row["CourseGoingResponseSlope"] = 1f;
+                    row["CourseGoingResponsePredictedGoing"] = currentKnown
+                        ? weatherGoingIndex!.Value
+                        : 0f;
+                    row["CourseGoingResponseSlopeSurprise"] = 0f;
+                    return;
+                }
+
+                double shrunkMeanResidual = stats.SumResidual / (count + CourseGoingPriorStarts);
+                float recentMean = stats.RecentResiduals.Count > 0
+                    ? (float)stats.RecentResiduals.Average()
+                    : 0f;
+                double meanResidual = stats.SumResidual / count;
+                double variance = Math.Max(
+                    0d,
+                    stats.SumResidualSq / count - meanResidual * meanResidual);
+                float stdDev = (float)Math.Sqrt(variance);
+
+                double meanX = stats.SumX / count;
+                double meanY = stats.SumY / count;
+                double varianceX = stats.SumXX - stats.SumX * stats.SumX / count;
+                double covariance = stats.SumXY - stats.SumX * stats.SumY / count;
+                double rawSlope = 1d;
+                if (count >= 2 && varianceX > 1e-6)
+                {
+                    rawSlope = Math.Clamp(covariance / varianceX, 0d, 2d);
+                }
+                double slope = (count * rawSlope + CourseGoingSlopePriorWeight) /
+                               (count + CourseGoingSlopePriorWeight);
+                double intercept = meanY - slope * meanX;
+                float predictedGoing = currentKnown
+                    ? (float)Math.Clamp(intercept + slope * weatherGoingIndex!.Value, 0d, 5d)
+                    : 0f;
+                float currentDelta = currentKnown
+                    ? officialGoingIndex!.Value - weatherGoingIndex!.Value
+                    : 0f;
+
+                row["CourseGoingResponseMeanResidual"] = (float)shrunkMeanResidual;
+                row["CourseGoingResponseRecent3Residual"] = recentMean;
+                row["CourseGoingResponseResidualStdDev"] = stdDev;
+                row["CourseGoingResponseLastResidual"] = stats.LastResidual;
+                row["CourseGoingResponseSurprise"] = currentKnown
+                    ? (float)(currentDelta - shrunkMeanResidual)
+                    : 0f;
+                row["CourseGoingResponseSlope"] = (float)slope;
+                row["CourseGoingResponsePredictedGoing"] = predictedGoing;
+                row["CourseGoingResponseSlopeSurprise"] = currentKnown
+                    ? officialGoingIndex!.Value - predictedGoing
+                    : 0f;
+            }
+
+            private const double CollateralPriorStarts = 10d;
+
+            private static void AddCollateralFormFeatures(
+                Dictionary<string, object?> row,
+                List<HistoryEntry> history,
+                float todayFieldRating)
+            {
+                var accumulators = history
+                    .Where(entry => entry.Collateral != null)
+                    .Select(entry => entry.Collateral!)
+                    .ToList();
+                int count = accumulators.Count;
+
+                row["CollateralFormHasHistory"] = count > 0;
+                row["CollateralFormStarts"] = count;
+                if (count == 0)
+                {
+                    row["CollateralFormLastRaceFieldRating"] = 0f;
+                    row["CollateralFormLastRaceFieldRatingVsToday"] = 0f;
+                    row["CollateralFormLastRaceOpponentCount"] = 0;
+                    row["CollateralFormLastRaceOpponentNextStarts"] = 0;
+                    row["CollateralFormLastRaceCoverage"] = 0f;
+                    WriteCollateralMetrics(row, "LastRace", Array.Empty<CollateralAccumulator>(), includePlace: true);
+                    WriteCollateralMetrics(row, "Last3", Array.Empty<CollateralAccumulator>(), includePlace: true);
+                    WriteCollateralMetrics(row, "Last5", Array.Empty<CollateralAccumulator>(), includePlace: false);
+                    row["CollateralFormLast5RaceFieldRating"] = 0f;
+                    return;
+                }
+
+                var last = accumulators[^1];
+                int opponents = last.OpponentsCount;
+                row["CollateralFormLastRaceFieldRating"] = last.FieldRatingMean;
+                row["CollateralFormLastRaceFieldRatingVsToday"] =
+                    last.FieldRatingMean > 0f && todayFieldRating > 0f
+                        ? last.FieldRatingMean - todayFieldRating
+                        : 0f;
+                row["CollateralFormLastRaceOpponentCount"] = opponents;
+                row["CollateralFormLastRaceOpponentNextStarts"] = last.NextStartsKnown;
+                row["CollateralFormLastRaceCoverage"] = opponents > 0
+                    ? Math.Min(1f, last.NextStartsKnown / (float)opponents)
+                    : 0f;
+
+                WriteCollateralMetrics(
+                    row,
+                    "LastRace",
+                    new[] { last },
+                    includePlace: true);
+                var recent3 = accumulators.Skip(Math.Max(0, count - 3)).ToList();
+                var recent5 = accumulators.Skip(Math.Max(0, count - 5)).ToList();
+                WriteCollateralMetrics(row, "Last3", recent3, includePlace: true);
+                WriteCollateralMetrics(row, "Last5", recent5, includePlace: false);
+
+                var knownFieldRatings = recent5
+                    .Where(accumulator => accumulator.FieldRatingMean > 0f)
+                    .Select(accumulator => accumulator.FieldRatingMean)
+                    .ToList();
+                row["CollateralFormLast5RaceFieldRating"] = knownFieldRatings.Count > 0
+                    ? knownFieldRatings.Average()
+                    : 0f;
+            }
+
+            private static void WriteCollateralMetrics(
+                Dictionary<string, object?> row,
+                string suffix,
+                IEnumerable<CollateralAccumulator> accumulators,
+                bool includePlace)
+            {
+                int nextStarts = 0;
+                int nextWins = 0;
+                int nextPlaced = 0;
+                int ratingKnown = 0;
+                double sumNorm = 0d;
+                double sumRatingDelta = 0d;
+                foreach (var accumulator in accumulators)
+                {
+                    nextStarts += accumulator.NextStartsKnown;
+                    nextWins += accumulator.NextWins;
+                    nextPlaced += accumulator.NextPlaced;
+                    ratingKnown += accumulator.NextRatingKnown;
+                    sumNorm += accumulator.SumNextNorm;
+                    sumRatingDelta += accumulator.SumNextRatingDelta;
+                }
+
+                row[$"CollateralForm{suffix}OpponentNextWinRate"] =
+                    (float)((nextWins + 1d) / (nextStarts + CollateralPriorStarts));
+                if (includePlace)
+                {
+                    row[$"CollateralForm{suffix}OpponentNextPlaceRate"] =
+                        (float)((nextPlaced + 3d) / (nextStarts + CollateralPriorStarts));
+                }
+                row[$"CollateralForm{suffix}OpponentNextAvgNorm"] =
+                    (float)((sumNorm + 5d) / (nextStarts + CollateralPriorStarts));
+                row[$"CollateralForm{suffix}OpponentRatingDelta"] =
+                    (float)(sumRatingDelta / (ratingKnown + CollateralPriorStarts));
+            }
+
             private static void AddTripAdjustedPerformanceFeatures(
                 Dictionary<string, object?> row,
                 List<HistoryEntry> history)
@@ -3810,6 +4391,28 @@ namespace HorseRacingML.ML
                 bool breedingEnabled = IsBlockEnabled(FeatureBlocks.Breeding);
                 bool deepFormEnabled = IsBlockEnabled(FeatureBlocks.DeepForm);
                 bool raceContextEnabled = IsBlockEnabled(FeatureBlocks.RaceContext);
+                bool collateralFormEnabled = IsBlockEnabled(FeatureBlocks.CollateralForm);
+                bool courseGoingResponseEnabled = IsBlockEnabled(FeatureBlocks.CourseGoingResponse);
+                bool jockeyEquipmentEnabled = IsBlockEnabled(FeatureBlocks.JockeyEquipmentIntent);
+                double raceFieldRatingSum = 0d;
+                int raceFieldRatingCount = 0;
+                if (collateralFormEnabled)
+                {
+                    foreach (var ratingUpdate in updates)
+                    {
+                        if (ratingUpdate.Rating.HasValue)
+                        {
+                            raceFieldRatingSum += ratingUpdate.Rating.Value;
+                            raceFieldRatingCount++;
+                        }
+                    }
+                }
+                float raceFieldRatingMean = raceFieldRatingCount > 0
+                    ? (float)(raceFieldRatingSum / raceFieldRatingCount)
+                    : 0f;
+                var raceCollateralAccumulators = collateralFormEnabled
+                    ? new Dictionary<int, CollateralAccumulator>(updates.Count)
+                    : null;
 
                 foreach (var update in updates)
                 {
@@ -3829,6 +4432,23 @@ namespace HorseRacingML.ML
                     int distanceYards = update.DistanceYards;
                     int? trainerId = update.TrainerId;
                     int? jockeyId = update.JockeyId;
+
+                    // Consume any collateral links waiting for this horse's
+                    // next run. Each rival's next start updates the accumulator
+                    // of the earlier race in which it opposed the current
+                    // runner; links are removed immediately afterwards.
+                    if (_pendingCollateralUpdates.TryGetValue(horseId, out var pendingCollateral))
+                    {
+                        foreach (var pending in pendingCollateral)
+                        {
+                            pending.Target.RecordOpponentNextRun(
+                                finish,
+                                normFinish,
+                                update.Rating,
+                                pending.OpponentRatingAtRace);
+                        }
+                        _pendingCollateralUpdates.Remove(horseId);
+                    }
 
                     // Update market-adjusted connection skill only for races
                     // where the complete field had a coherent pre-off market
@@ -3972,6 +4592,53 @@ namespace HorseRacingML.ML
                         _horseHistory[horseId] = history;
                     }
 
+                    if (jockeyEquipmentEnabled)
+                    {
+                        if (jockeyId.HasValue && jockeyId.Value > 0 && update.RunStyle.HasComment)
+                        {
+                            if (!_jockeyStyleStats.TryGetValue(jockeyId.Value, out var jockeyStyle))
+                            {
+                                jockeyStyle = new JockeyStyleTracker();
+                                _jockeyStyleStats[jockeyId.Value] = jockeyStyle;
+                            }
+                            jockeyStyle.Add(update.RunStyle);
+                        }
+
+                        if (trainerId.HasValue && trainerId.Value > 0 && history.Count > 0)
+                        {
+                            bool firstHeadgear =
+                                !string.IsNullOrWhiteSpace(update.Headgear) &&
+                                string.IsNullOrWhiteSpace(history[^1].Headgear);
+                            bool layoff60 = (date - history[^1].Date).TotalDays >= 60d;
+                            if (firstHeadgear || layoff60)
+                            {
+                                if (!_trainerIntentStats.TryGetValue(trainerId.Value, out var trainerIntent))
+                                {
+                                    trainerIntent = new TrainerIntentStats();
+                                    _trainerIntentStats[trainerId.Value] = trainerIntent;
+                                }
+                                bool placed = finish.HasValue && finish.Value >= 1 && finish.Value <= 3;
+                                trainerIntent.Add(
+                                    firstHeadgear,
+                                    layoff60,
+                                    won,
+                                    placed,
+                                    completedNormFinish);
+                            }
+                        }
+                    }
+
+                    CollateralAccumulator? collateral = null;
+                    if (collateralFormEnabled)
+                    {
+                        collateral = new CollateralAccumulator
+                        {
+                            OpponentsCount = Math.Max(0, updates.Count - 1),
+                            FieldRatingMean = raceFieldRatingMean
+                        };
+                        raceCollateralAccumulators![horseId] = collateral;
+                    }
+
                     history.Add(new HistoryEntry(
                         date,
                         normFinish,
@@ -4003,7 +4670,8 @@ namespace HorseRacingML.ML
                         update.SectionalEarlyPositionNorm,
                         update.SectionalClosingPositionNorm,
                         update.SectionalPaceStyle,
-                        update.PerformanceRating));
+                        update.PerformanceRating,
+                        collateral));
                     if (history.Count > HistoryLength)
                     {
                         history.RemoveAt(0);
@@ -4346,6 +5014,57 @@ namespace HorseRacingML.ML
                     }
                 }
 
+                if (courseGoingResponseEnabled && updates.Count > 0)
+                {
+                    var race = updates[0];
+                    if (race.CourseId > 0 &&
+                        !string.IsNullOrEmpty(race.Surface) &&
+                        race.OfficialGoingIndex.HasValue &&
+                        race.WeatherGoingIndex.HasValue &&
+                        float.IsFinite(race.WeatherGoingIndex.Value))
+                    {
+                        var goingKey = (race.CourseId, race.Surface);
+                        if (!_courseGoingStats.TryGetValue(goingKey, out var goingStats))
+                        {
+                            goingStats = new CourseGoingStats();
+                            _courseGoingStats[goingKey] = goingStats;
+                        }
+                        goingStats.Add(
+                            race.WeatherGoingIndex.Value,
+                            race.OfficialGoingIndex.Value);
+                    }
+                }
+
+                if (collateralFormEnabled && updates.Count > 1)
+                {
+                    // Register one next-run link for every ordered pair of
+                    // rivals in this race. The link is held against the rival
+                    // and consumed only when that rival next runs.
+                    foreach (var target in updates)
+                    {
+                        var targetAccumulator = raceCollateralAccumulators![target.HorseId];
+                        foreach (var opponent in updates)
+                        {
+                            if (opponent.HorseId == target.HorseId)
+                            {
+                                continue;
+                            }
+
+                            if (!_pendingCollateralUpdates.TryGetValue(
+                                    opponent.HorseId,
+                                    out var links))
+                            {
+                                links = new List<PendingCollateralUpdate>();
+                                _pendingCollateralUpdates[opponent.HorseId] = links;
+                            }
+
+                            links.Add(new PendingCollateralUpdate(
+                                targetAccumulator,
+                                opponent.Rating));
+                        }
+                    }
+                }
+
                 if (deepFormEnabled)
                 {
                     for (int i = 0; i < updates.Count; i++)
@@ -4363,23 +5082,11 @@ namespace HorseRacingML.ML
 
             private static bool TryGetTimeOfDay(Dictionary<string, object?> row, out TimeSpan timeOfDay)
             {
-                if (TryReadTimeValue(row, "ScheduledOff", out timeOfDay) ||
-                    TryReadTimeValue(row, "ActualOff", out timeOfDay))
+                // Only the scheduled off time is known before the race. ActualOff
+                // is a post-off timestamp and must not feed pre-race features.
+                if (TryReadTimeValue(row, "ScheduledOff", out timeOfDay))
                 {
                     return true;
-                }
-
-                if (row.TryGetValue("RaceDate", out var dateObj) && dateObj != null)
-                {
-                    switch (dateObj)
-                    {
-                        case DateTime dt:
-                            timeOfDay = dt.TimeOfDay;
-                            return true;
-                        case DateTimeOffset dto:
-                            timeOfDay = dto.TimeOfDay;
-                            return true;
-                    }
                 }
 
                 timeOfDay = default;
@@ -4520,3 +5227,4 @@ namespace HorseRacingML.ML
         }
     }
 }
+

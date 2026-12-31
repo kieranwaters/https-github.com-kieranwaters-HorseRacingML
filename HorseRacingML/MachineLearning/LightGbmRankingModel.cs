@@ -61,7 +61,7 @@ namespace HorseRacingML.ML
             return mlContext.Ranking.Trainers.LightGbm(options).Fit(data);
         }
 
-        public static float[] PredictProbabilities(
+        public static float[] PredictScores(
             MLContext mlContext,
             ITransformer model,
             IReadOnlyList<HyperparameterTrainer.RaceExample> races)
@@ -82,11 +82,26 @@ namespace HorseRacingML.ML
                 new VectorDataViewType(NumberDataViewType.Single, featureCount);
             var data = mlContext.Data.LoadFromEnumerable(BuildRows(races), schema);
             var scored = model.Transform(data);
-            var scores = mlContext.Data
+            return mlContext.Data
                 .CreateEnumerable<RankingPrediction>(scored, reuseRowObject: false)
                 .Select(row => row.Score)
                 .ToArray();
+        }
 
+        public static float[] PredictProbabilities(
+            MLContext mlContext,
+            ITransformer model,
+            IReadOnlyList<HyperparameterTrainer.RaceExample> races)
+        {
+            if (mlContext is null) throw new ArgumentNullException(nameof(mlContext));
+            if (model is null) throw new ArgumentNullException(nameof(model));
+            if (races is null) throw new ArgumentNullException(nameof(races));
+            if (races.Count == 0)
+            {
+                return Array.Empty<float>();
+            }
+
+            var scores = PredictScores(mlContext, model, races);
             var probabilities = new float[scores.Length];
             int runnerIndex = 0;
             foreach (var race in races)
@@ -197,10 +212,14 @@ namespace HorseRacingML.ML
                 // fieldSize-1 for the winner down to 0 for the last finisher.
                 // Missing/non-finisher winners still fall back to the binary
                 // winner label below.
-                return fieldSize - runner.FinishPosition.Value;
+                // LightGBM LambdaRank uses a default label_gain table with
+                // only 31 entries, so raw finishing positions can exceed the
+                // supported range on large fields. Cap relevance at 10 while
+                // preserving the graded ordering for normal-sized fields.
+                return Math.Min(10, fieldSize - runner.FinishPosition.Value);
             }
 
-            return runner.Label > 0f ? Math.Max(1, fieldSize - 1) : 0f;
+            return runner.Label > 0f ? Math.Min(10, Math.Max(1, fieldSize - 1)) : 0f;
         }
 
         public static List<RankingRow> BuildPredictionRows(

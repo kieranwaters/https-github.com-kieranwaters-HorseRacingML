@@ -23,8 +23,8 @@ namespace HorseRacingML.ML
         private readonly Dictionary<string, List<MarketBookSnapshot>> _marketBookByFixtureHorse = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, List<BookmakerOddsSnapshot>> _oddsByRaceHorse = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, List<BookmakerOddsSnapshot>> _oddsByFixtureHorse = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, RunnerRatingSnapshot> _ratingByRaceHorse = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, RunnerRatingSnapshot> _ratingByFixtureHorse = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<RunnerRatingSnapshot>> _ratingByRaceHorse = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<RunnerRatingSnapshot>> _ratingByFixtureHorse = new(StringComparer.OrdinalIgnoreCase);
 
         public static ExternalMarketFeatureLookup Empty { get; } = new();
 
@@ -154,12 +154,12 @@ namespace HorseRacingML.ML
                         }
                         if (row.RaceId.HasValue)
                         {
-                            lookup._ratingByRaceHorse[$"{row.RaceId.Value}|{horse}"] = row;
+                            Add(lookup._ratingByRaceHorse, $"{row.RaceId.Value}|{horse}", row);
                         }
                         string fixtureKey = BuildFixtureKey(row.FixtureDate, row.CourseName, row.ScheduledOff, horse);
                         if (!string.IsNullOrEmpty(fixtureKey))
                         {
-                            lookup._ratingByFixtureHorse[fixtureKey] = row;
+                            Add(lookup._ratingByFixtureHorse, fixtureKey, row);
                         }
                     }
                 }
@@ -311,7 +311,9 @@ namespace HorseRacingML.ML
             return Array.Empty<BookmakerOddsSnapshot>();
         }
 
-        internal RunnerRatingSnapshot? GetRating(Dictionary<string, object?> row)
+        internal RunnerRatingSnapshot? GetRating(
+            Dictionary<string, object?> row,
+            DateTime? cutoffUtc = null)
         {
             string horse = NormalizeHorse(RowString(row, "HorseName"));
             if (string.IsNullOrEmpty(horse))
@@ -322,7 +324,7 @@ namespace HorseRacingML.ML
                 raceId > 0 &&
                 _ratingByRaceHorse.TryGetValue($"{raceId}|{horse}", out var byRace))
             {
-                return byRace;
+                return SelectLatestRating(byRace, cutoffUtc);
             }
             if (TryRowDate(row, "RaceDate", out var raceDate) &&
                 TryRowTime(row, "ScheduledOff", out var scheduledOff))
@@ -330,10 +332,36 @@ namespace HorseRacingML.ML
                 string key = BuildFixtureKey(raceDate, RowString(row, "CourseName"), scheduledOff, horse);
                 if (_ratingByFixtureHorse.TryGetValue(key, out var byFixture))
                 {
-                    return byFixture;
+                    return SelectLatestRating(byFixture, cutoffUtc);
                 }
             }
             return null;
+        }
+
+        private static RunnerRatingSnapshot? SelectLatestRating(
+            IReadOnlyList<RunnerRatingSnapshot> snapshots,
+            DateTime? cutoffUtc)
+        {
+            RunnerRatingSnapshot? best = null;
+            foreach (var snapshot in snapshots)
+            {
+                if (snapshot is null)
+                {
+                    continue;
+                }
+                if (cutoffUtc.HasValue && snapshot.CapturedUtc > cutoffUtc.Value)
+                {
+                    continue;
+                }
+                if (best is null ||
+                    snapshot.CapturedUtc > best.CapturedUtc ||
+                    (snapshot.CapturedUtc == best.CapturedUtc &&
+                     snapshot.RunnerRatingSnapshotId > best.RunnerRatingSnapshotId))
+                {
+                    best = snapshot;
+                }
+            }
+            return best;
         }
 
         internal static string RowString(Dictionary<string, object?> row, string key)
@@ -390,6 +418,54 @@ namespace HorseRacingML.ML
             return TimeZoneInfo.Local;
         });
 
+        private static readonly Dictionary<string, string> TimeZoneAliases = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Europe/London"] = "GMT Standard Time",
+            ["Europe/Dublin"] = "GMT Standard Time",
+            ["Europe/Paris"] = "Romance Standard Time",
+            ["America/New_York"] = "Eastern Standard Time",
+            ["America/Chicago"] = "Central Standard Time",
+            ["America/Denver"] = "Mountain Standard Time",
+            ["America/Los_Angeles"] = "Pacific Standard Time",
+            ["Australia/Sydney"] = "AUS Eastern Standard Time",
+            ["Australia/Melbourne"] = "AUS Eastern Standard Time",
+            ["Asia/Tokyo"] = "Tokyo Standard Time"
+        };
+
+        private static TimeZoneInfo ResolveCourseTimeZone(string? timeZoneId)
+        {
+            if (!string.IsNullOrWhiteSpace(timeZoneId))
+            {
+                string trimmed = timeZoneId.Trim();
+                try
+                {
+                    return TimeZoneInfo.FindSystemTimeZoneById(trimmed);
+                }
+                catch (TimeZoneNotFoundException)
+                {
+                }
+                catch (InvalidTimeZoneException)
+                {
+                }
+
+                if (TimeZoneAliases.TryGetValue(trimmed, out string? windowsId))
+                {
+                    try
+                    {
+                        return TimeZoneInfo.FindSystemTimeZoneById(windowsId);
+                    }
+                    catch (TimeZoneNotFoundException)
+                    {
+                    }
+                    catch (InvalidTimeZoneException)
+                    {
+                    }
+                }
+            }
+
+            return UkZone.Value;
+        }
+
         public static DateTime? ResolveCutoffUtc(Dictionary<string, object?> row, int anchorMinutes)
         {
             if (!ExternalMarketFeatureLookup.TryRowDate(row, "RaceDate", out var date) ||
@@ -400,7 +476,8 @@ namespace HorseRacingML.ML
             DateTime local = DateTime.SpecifyKind(date.Date + off, DateTimeKind.Unspecified);
             try
             {
-                DateTime offUtc = TimeZoneInfo.ConvertTimeToUtc(local, UkZone.Value);
+                var zone = ResolveCourseTimeZone(ExternalMarketFeatureLookup.RowString(row, "CourseTimeZoneId"));
+                DateTime offUtc = TimeZoneInfo.ConvertTimeToUtc(local, zone);
                 return offUtc.AddMinutes(-Math.Max(0, anchorMinutes));
             }
             catch
@@ -790,7 +867,8 @@ namespace HorseRacingML.ML
 
         public static void ApplyIndependentRatingFeatures(
             List<Dictionary<string, object?>> rows,
-            ExternalMarketFeatureLookup lookup)
+            ExternalMarketFeatureLookup lookup,
+            DateTime? cutoffUtc = null)
         {
             if (rows.Count == 0)
             {
@@ -802,7 +880,7 @@ namespace HorseRacingML.ML
             var rating123 = new int?[rows.Count];
             for (int i = 0; i < rows.Count; i++)
             {
-                var rating = lookup.GetRating(rows[i]);
+                var rating = lookup.GetRating(rows[i], cutoffUtc);
                 if (rating is null)
                 {
                     continue;

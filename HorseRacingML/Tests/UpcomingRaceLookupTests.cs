@@ -234,7 +234,11 @@ namespace HorseRacingML.Tests
                 return _dataset;
             }
 
-            public override PreparedRace? PrepareUpcomingRace(UpcomingRace upcoming, IReadOnlyList<RunnerFlow> flows)
+            public override PreparedRace? PrepareUpcomingRace(
+                UpcomingRace upcoming,
+                IReadOnlyList<RunnerFlow> flows,
+                Action<string>? reportProgress = null,
+                System.Threading.CancellationToken cancellationToken = default)
             {
                 return _upcomingRace;
             }

@@ -1127,16 +1127,26 @@ namespace HorseRacingML.Scraping
             HyperparameterTrainer trainer,
             IReadOnlyList<RacecardSnapshot>? bhaSnapshots = null,
             SimulatorFilterRequest? preFilter = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action<string, int?>? reportProgress = null)
         {
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                reportProgress?.Invoke("Logging in to Betfair...", 10);
                 await LoginCoreAsync().ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
+                reportProgress?.Invoke("Opening race markets...", 15);
                 await OpenHorseRaceMeetingsInNewTabsCoreAsync().ConfigureAwait(false);
-                return GenerateDayReportCore(repo, trainer, bhaSnapshots, preFilter, cancellationToken);
+                reportProgress?.Invoke("Scanning open race markets...", 20);
+                return GenerateDayReportCore(
+                    repo,
+                    trainer,
+                    bhaSnapshots,
+                    preFilter,
+                    cancellationToken,
+                    reportProgress);
             }
             finally
             {
@@ -1149,7 +1159,8 @@ namespace HorseRacingML.Scraping
             HyperparameterTrainer trainer,
             IReadOnlyList<RacecardSnapshot>? bhaSnapshots,
             SimulatorFilterRequest? preFilter = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Action<string, int?>? reportProgress = null)
         {
             var driver = Driver;
             string? baseHandle = null;
@@ -1166,7 +1177,10 @@ namespace HorseRacingML.Scraping
             {
                 var bankroll = GetEffectiveBankroll();
                 var scraper = CreateScraper(repo, trainer, bankroll, bhaSnapshots, preFilter);
-                var races = scraper.ScrapeOpenRaceTabsForReport(driver, cancellationToken);
+                var races = scraper.ScrapeOpenRaceTabsForReport(
+                    driver,
+                    cancellationToken,
+                    reportProgress);
                 return new DayReportViewModel
                 {
                     GeneratedAt = DateTime.UtcNow,

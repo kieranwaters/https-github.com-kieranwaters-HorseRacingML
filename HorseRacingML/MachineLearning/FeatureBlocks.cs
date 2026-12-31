@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -73,6 +73,26 @@ namespace HorseRacingML.ML
         /// features; the current race's rating is committed afterwards.
         /// </summary>
         TripAdjustedPerformance = 1 << 23,
+        /// <summary>
+        /// Race-strength and collateral form: strength of the fields a horse
+        /// has previously contested, plus how rivals from those races
+        /// performed on their next start. Only prior races and rival results
+        /// known before the target race enter the feature vector.
+        /// </summary>
+        CollateralForm = 1 << 24,
+        /// <summary>
+        /// Course-specific going response learned from prior races: shrunk
+        /// residual versus the global weather-implied going, recent residual,
+        /// volatility, and a shrunk regression of official going on the
+        /// weather-implied index for each course/surface.
+        /// </summary>
+        CourseGoingResponse = 1 << 25,
+        /// <summary>
+        /// Jockey pace-style tendencies from prior rides plus equipment /
+        /// trainer-intent signals (headgear transitions, trainer-specific
+        /// first-time headgear and 60+ day layoff records, jockey retention).
+        /// </summary>
+        JockeyEquipmentIntent = 1 << 26,
         Default = Pace
             | MarketMovement
             | RaceContext
@@ -82,7 +102,10 @@ namespace HorseRacingML.ML
             | Breeding
             | PaceScenario
             | OverseasForm
-            | MarketAdjustedConnections,
+            | TroubleInRunning
+            | MarketAdjustedConnections
+            | CollateralForm
+            | CourseGoingResponse,
     }
 
     public static class FeatureBlockNames
@@ -116,7 +139,10 @@ namespace HorseRacingML.ML
             | FeatureBlocks.MarketBook
             | FeatureBlocks.BookmakerOddsPanel
             | FeatureBlocks.IndependentRatings
-            | FeatureBlocks.TripAdjustedPerformance;
+            | FeatureBlocks.TripAdjustedPerformance
+            | FeatureBlocks.CollateralForm
+            | FeatureBlocks.CourseGoingResponse
+            | FeatureBlocks.JockeyEquipmentIntent;
 
         public static FeatureBlocks Parse(string? value, FeatureBlocks fallback = FeatureBlocks.Default)
         {
@@ -173,6 +199,9 @@ namespace HorseRacingML.ML
                     "bookmakeroddspanel" or "bookmakerodds" or "odds panel" or "oddspanel" or "multibookmaker" or "multibook" or "consensus" => FeatureBlocks.BookmakerOddsPanel,
                     "independentratings" or "independentrating" or "timeform" or "speedfigures" or "ratingspanel" or "externalratings" => FeatureBlocks.IndependentRatings,
                     "tripadjustedperformance" or "tripadjusted" or "performance" or "performancerating" or "triprating" or "trip" or "contextadjusted" => FeatureBlocks.TripAdjustedPerformance,
+                    "collateralform" or "collateral" or "racestrength" or "race-strength" or "raceformstrength" or "formstrength" => FeatureBlocks.CollateralForm,
+                    "coursegoingresponse" or "coursegoing" or "goingresponse" or "courseresponse" => FeatureBlocks.CourseGoingResponse,
+                    "jockeyequipmentintent" or "jockeyequipment" or "jockeyintent" or "jockeystyle" or "equipmentintent" or "equipment" or "intent" => FeatureBlocks.JockeyEquipmentIntent,
                     "form" or "formcontext" => FeatureBlocks.FormContext,
                     _ => FeatureBlocks.None
                 };
@@ -231,6 +260,9 @@ namespace HorseRacingML.ML
             if (blocks.HasFlag(FeatureBlocks.BookmakerOddsPanel)) names.Add("BookmakerOddsPanel");
             if (blocks.HasFlag(FeatureBlocks.IndependentRatings)) names.Add("IndependentRatings");
             if (blocks.HasFlag(FeatureBlocks.TripAdjustedPerformance)) names.Add("TripAdjustedPerformance");
+            if (blocks.HasFlag(FeatureBlocks.CollateralForm)) names.Add("CollateralForm");
+            if (blocks.HasFlag(FeatureBlocks.CourseGoingResponse)) names.Add("CourseGoingResponse");
+            if (blocks.HasFlag(FeatureBlocks.JockeyEquipmentIntent)) names.Add("JockeyEquipmentIntent");
             return string.Join(",", names);
         }
 
@@ -260,6 +292,9 @@ namespace HorseRacingML.ML
             yield return FeatureBlocks.BookmakerOddsPanel;
             yield return FeatureBlocks.IndependentRatings;
             yield return FeatureBlocks.TripAdjustedPerformance;
+            yield return FeatureBlocks.CollateralForm;
+            yield return FeatureBlocks.CourseGoingResponse;
+            yield return FeatureBlocks.JockeyEquipmentIntent;
         }
     }
 
@@ -835,5 +870,74 @@ namespace HorseRacingML.ML
             "TripAdjustedPerformanceConsistencyLast5",
             "TripAdjustedPerformanceLastMinusAvgLast5"
         };
+
+        public static readonly string[] CollateralForm =
+        {
+            "CollateralFormHasHistory",
+            "CollateralFormStarts",
+            "CollateralFormLastRaceFieldRating",
+            "CollateralFormLastRaceFieldRatingVsToday",
+            "CollateralFormLastRaceOpponentCount",
+            "CollateralFormLastRaceOpponentNextStarts",
+            "CollateralFormLastRaceCoverage",
+            "CollateralFormLastRaceOpponentNextWinRate",
+            "CollateralFormLastRaceOpponentNextPlaceRate",
+            "CollateralFormLastRaceOpponentNextAvgNorm",
+            "CollateralFormLastRaceOpponentRatingDelta",
+            "CollateralFormLast3OpponentNextWinRate",
+            "CollateralFormLast3OpponentNextPlaceRate",
+            "CollateralFormLast3OpponentNextAvgNorm",
+            "CollateralFormLast3OpponentRatingDelta",
+            "CollateralFormLast5OpponentNextWinRate",
+            "CollateralFormLast5OpponentNextAvgNorm",
+            "CollateralFormLast5OpponentRatingDelta",
+            "CollateralFormLast5RaceFieldRating"
+        };
+
+        public static readonly string[] CourseGoingResponse =
+        {
+            "CourseGoingResponseHasHistory",
+            "CourseGoingResponseStarts",
+            "CourseGoingResponseMeanResidual",
+            "CourseGoingResponseRecent3Residual",
+            "CourseGoingResponseResidualStdDev",
+            "CourseGoingResponseLastResidual",
+            "CourseGoingResponseSurprise",
+            "CourseGoingResponseSlope",
+            "CourseGoingResponsePredictedGoing",
+            "CourseGoingResponseSlopeSurprise",
+            "CourseGoingResponseCurrentMissing"
+        };
+
+        public static readonly string[] JockeyEquipmentIntent =
+        {
+            "JockeyStyleHasHistory",
+            "JockeyStyleStarts",
+            "JockeyStyleFrontRunRate",
+            "JockeyStyleProminentRate",
+            "JockeyStyleHeldUpRate",
+            "JockeyStyleKeenRate",
+            "JockeyStyleSlowStartRate",
+            "JockeyStyleAvgPaceScore",
+            "JockeyStyleRecentFrontRunRate",
+            "JockeyStyleRecentHeldUpRate",
+            "JockeyStyleFrontRunInteraction",
+            "JockeyStyleHeldUpInteraction",
+            "JockeyStylePaceMismatch",
+            "EquipmentIntentCurrentNonEmpty",
+            "EquipmentIntentChangedFromLast",
+            "EquipmentIntentAddedFromLast",
+            "EquipmentIntentRemovedFromLast",
+            "EquipmentIntentReturning",
+            "EquipmentIntentTrainerLayoff60Starts",
+            "EquipmentIntentTrainerLayoff60WinRate",
+            "EquipmentIntentTrainerLayoff60PlaceRate",
+            "EquipmentIntentTrainerFirstHeadgearStarts",
+            "EquipmentIntentTrainerFirstHeadgearWinRate",
+            "EquipmentIntentTrainerFirstHeadgearPlaceRate",
+            "JockeyIntentRetainedFromLast",
+            "JockeyIntentChangedFromLast"
+        };
     }
 }
+
